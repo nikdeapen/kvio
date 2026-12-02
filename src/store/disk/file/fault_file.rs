@@ -1,10 +1,12 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId, CrashWrite, MemoryFile};
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// A block file in memory for tests, with faults that a test stages.
 ///
 /// # Note
+/// - Writes, truncates and syncs can be made to fail. Writes can be made to never finish.
 /// - A crash can be staged before any write, truncate or sync.
 /// - The test gets the file as the staged crash left it, and the file itself goes on.
 /// - A clone is the same file, so a test keeps one to stage faults.
@@ -26,11 +28,27 @@ struct Faults {
     /// The number of writes, truncates and syncs so far.
     ops: u64,
 
+    /// The number of the op that fails, with every one after it.
+    failing_from: Option<u64>,
+
+    /// Whether writes never finish.
+    stalling: bool,
+
     /// The number of the op that the staged crash comes before, and the seed of its fates.
     staged: Option<(u64, u64)>,
 
     /// The file as the staged crash left it.
     crashed: Option<MemoryFile>,
+}
+
+impl FaultFile {
+    //! Constants
+
+    /// The error of an op that was made to fail.
+    pub(crate) const FAILED: Error = Error::Io {
+        kind: ErrorKind::Other,
+        os_code: None,
+    };
 }
 
 impl FaultFile {
@@ -70,6 +88,25 @@ impl FaultFile {
     pub(crate) fn ops(&self) -> u64 {
         self.faults().ops
     }
+
+    /// Checks if writes never finish.
+    fn is_stalling(&self) -> bool {
+        self.faults().stalling
+    }
+}
+
+impl FaultFile {
+    //! Faults
+
+    /// Makes the write, truncate or sync with the number `op` fail, and every one after it.
+    pub(crate) fn fail_from(&self, op: u64) {
+        self.faults().failing_from = Some(op);
+    }
+
+    /// Sets whether writes never finish.
+    pub(crate) fn stall_writes(&self, stalling: bool) {
+        self.faults().stalling = stalling;
+    }
 }
 
 impl FaultFile {
@@ -106,14 +143,22 @@ impl FaultFile {
     }
 
     /// Counts a write, truncate or sync, after the staged crash if it comes before it.
-    fn add_op(&self) {
+    ///
+    /// # Errors
+    /// - [FaultFile::FAILED] if the op fails.
+    fn add_op(&self) -> Result<(), Error> {
         let mut faults: MutexGuard<Faults> = self.faults();
-        if let Some((op, seed)) = faults.staged
-            && op == faults.ops
+        let op: u64 = faults.ops;
+        if let Some((staged, seed)) = faults.staged
+            && staged == op
         {
             faults.crashed = Some(self.crash(seed));
         }
         faults.ops += 1;
+        match faults.failing_from {
+            Some(failing) if op >= failing => Err(Self::FAILED),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -127,17 +172,20 @@ impl BlockFile for FaultFile {
     }
 
     async fn write(&self, first: BlockId, buffer: BlockBuf) -> Result<BlockBuf, Error> {
-        self.add_op();
+        if self.is_stalling() {
+            std::future::pending::<()>().await;
+        }
+        self.add_op()?;
         self.shared.file.write(first, buffer).await
     }
 
     async fn truncate(&self, end: BlockId) -> Result<(), Error> {
-        self.add_op();
+        self.add_op()?;
         self.shared.file.truncate(end).await
     }
 
     async fn sync(&self) -> Result<(), Error> {
-        self.add_op();
+        self.add_op()?;
         self.shared.file.sync().await
     }
 }
@@ -146,6 +194,8 @@ impl BlockFile for FaultFile {
 mod tests {
     use super::*;
     use crate::store::suite::block_on;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
 
     /// Writes a block of the `byte` to the `block`.
     fn write(file: &FaultFile, block: u64, byte: u8) {
@@ -205,6 +255,46 @@ mod tests {
         let bytes: Vec<Option<u8>> = first_bytes(&crashed, 64);
         assert!(bytes.contains(&Some(1)));
         assert!(bytes.contains(&Some(0)) || bytes.contains(&None));
+    }
+
+    #[test]
+    fn ops_fail_from_a_number_on() {
+        let file: FaultFile = FaultFile::new();
+        file.fail_from(2);
+        write(&file, 0, 1);
+        assert_eq!(block_on(file.sync()), Ok(()));
+        let buffer: BlockBuf = BlockBuf::new(1);
+        assert_eq!(
+            block_on(file.write(BlockId::new(0), buffer)).err(),
+            Some(FaultFile::FAILED)
+        );
+        assert_eq!(
+            block_on(file.truncate(BlockId::new(0))),
+            Err(FaultFile::FAILED)
+        );
+        assert_eq!(block_on(file.sync()), Err(FaultFile::FAILED));
+        assert_eq!(first_bytes(&file, 1), [Some(1)]);
+        file.fail_from(u64::MAX);
+        write(&file, 0, 3);
+        assert_eq!(file.ops(), 6);
+        assert_eq!(first_bytes(&file.crash(0), 1), [Some(1)]);
+    }
+
+    #[test]
+    fn writes_stall() {
+        let file: FaultFile = FaultFile::new();
+        file.stall_writes(true);
+        let mut context: Context = Context::from_waker(Waker::noop());
+        {
+            let mut stalled = pin!(file.write(BlockId::new(0), BlockBuf::new(1)));
+            assert!(stalled.as_mut().poll(&mut context).is_pending());
+            assert!(stalled.as_mut().poll(&mut context).is_pending());
+        }
+        assert_eq!(block_on(file.sync()), Ok(()));
+        file.stall_writes(false);
+        write(&file, 0, 1);
+        assert_eq!(file.ops(), 2);
+        assert_eq!(first_bytes(&file, 1), [Some(1)]);
     }
 
     #[test]

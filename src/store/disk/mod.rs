@@ -11,5 +11,7 @@ use log::*;
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod fault_tests;
 mod file;
 mod log;
