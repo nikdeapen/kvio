@@ -31,6 +31,12 @@ impl BlockId {
 impl BlockId {
     //! Properties
 
+    /// Gets the block's index in the file.
+    #[cfg(test)]
+    pub(crate) fn index(self) -> u64 {
+        self.index
+    }
+
     /// Gets the block's byte offset in the file.
     pub(crate) fn offset(self) -> u64 {
         self.index * BlockBuf::BLOCK_SIZE as u64
@@ -44,6 +50,7 @@ mod tests {
     #[test]
     fn offset() {
         assert_eq!(BlockId::new(0).offset(), 0);
+        assert_eq!(BlockId::new(3).index(), 3);
         assert_eq!(BlockId::new(3).offset(), 3 * 4096);
     }
 

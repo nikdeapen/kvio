@@ -9,5 +9,7 @@ mod disk_transaction;
 use file::*;
 use log::*;
 
+#[cfg(test)]
+mod crash_tests;
 mod file;
 mod log;

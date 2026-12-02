@@ -1,4 +1,4 @@
-use crate::disk::{DiskSnapshot, DiskTransaction, FileHeader, Log, LogRecord, StdFile};
+use crate::disk::{DiskSnapshot, DiskTransaction, FileHeader, Log, LogRecord, StdFile, StoreFile};
 use crate::memory::{KeyRange, KeyWrites, MemoryStore};
 use crate::transact::Isolation;
 use crate::{Error, Store};
@@ -16,7 +16,7 @@ use std::path::Path;
 #[derive(Debug)]
 pub struct DiskStore {
     store: MemoryStore,
-    log: Log<StdFile>,
+    log: Log<StoreFile>,
 }
 
 impl DiskStore {
@@ -31,6 +31,11 @@ impl DiskStore {
     /// - An I/O error with `AlreadyExists` if there is a file at the `path`.
     pub async fn create(path: impl AsRef<Path>) -> Result<Self, Error> {
         let file: StdFile = StdFile::create(path.as_ref())?;
+        Self::create_in(StoreFile::Std(file)).await
+    }
+
+    /// Creates the [DiskStore] in the `file`, which has no blocks.
+    pub(crate) async fn create_in(file: StoreFile) -> Result<Self, Error> {
         FileHeader::write(&file).await?;
         Ok(Self {
             store: MemoryStore::new(),
@@ -49,13 +54,21 @@ impl DiskStore {
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let file: StdFile = StdFile::open(path.as_ref())?;
+        Self::open_in(StoreFile::Std(file)).await
+    }
+
+    /// Opens the [DiskStore] in the `file`, with the commits of its log.
+    ///
+    /// # Errors
+    /// - [Error::UnknownFormat] if the file isn't a store.
+    pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
         FileHeader::check(&file).await?;
         let store: MemoryStore = MemoryStore::new();
         let replay = |record: LogRecord| {
             let (sequence, ranges, keys): (u64, Vec<KeyRange>, KeyWrites) = record.into_parts();
             store.replay(sequence, ranges, keys);
         };
-        let log: Log<StdFile> = Log::open(file, FileHeader::END, replay).await?;
+        let log: Log<StoreFile> = Log::open(file, FileHeader::END, replay).await?;
         Ok(Self { store, log })
     }
 }
@@ -99,7 +112,7 @@ impl Store for DiskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{BlockBuf, TempPath};
+    use crate::disk::{BlockBuf, FaultFile, TempPath};
     use crate::store::suite::block_on;
     use crate::transact::{Durability, Transaction};
     use crate::{Delete, DeleteRange, Direction, KeyValue, Scan, Set, SetStamped};
@@ -110,6 +123,12 @@ mod tests {
     fn new_store() -> DiskStore {
         let path: TempPath = TempPath::new("suite");
         block_on(DiskStore::create(path.path())).unwrap()
+    }
+
+    /// Creates a store in a new file in memory.
+    fn new_memory_store() -> DiskStore {
+        let file: StoreFile = StoreFile::Fault(FaultFile::new());
+        block_on(DiskStore::create_in(file)).unwrap()
     }
 
     /// Reads the number of blocks of the file at the `path`.
@@ -306,4 +325,10 @@ mod tests {
     }
 
     crate::store::suite::store_suite!(new_store());
+
+    mod in_memory {
+        use super::*;
+
+        crate::store::suite::store_suite!(new_memory_store());
+    }
 }

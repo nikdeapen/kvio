@@ -1,4 +1,4 @@
-use crate::disk::{Log, StdFile};
+use crate::disk::{Log, StoreFile};
 use crate::memory::MemoryTransaction;
 use crate::transact::{Durability, Isolation, Savepoint, Transaction};
 use crate::{
@@ -14,14 +14,14 @@ use std::ops::Bound;
 #[derive(Debug)]
 pub struct DiskTransaction<'a> {
     transaction: MemoryTransaction<'a>,
-    log: &'a Log<StdFile>,
+    log: &'a Log<StoreFile>,
 }
 
 impl<'a> DiskTransaction<'a> {
     //! Construction
 
     /// Creates the [DiskTransaction] of the `transaction` on the store's entries.
-    pub(super) fn new(transaction: MemoryTransaction<'a>, log: &'a Log<StdFile>) -> Self {
+    pub(super) fn new(transaction: MemoryTransaction<'a>, log: &'a Log<StoreFile>) -> Self {
         Self { transaction, log }
     }
 }
@@ -126,7 +126,7 @@ impl Transaction for DiskTransaction<'_> {
     }
 
     async fn commit_with_durability(self, durability: Durability) -> Result<u64, Error> {
-        let log: &Log<StdFile> = self.log;
+        let log: &Log<StoreFile> = self.log;
         let mut logged: bool = false;
         let sequence: u64 = self.transaction.commit_logged(|sequence, ranges, keys| {
             logged = true;
