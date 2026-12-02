@@ -1,8 +1,8 @@
 use crate::memory::{Entry, MemoryStore, Reads, State, Writes};
 use crate::transact::{Durability, Isolation, Transaction};
 use crate::{
-    Bounds, Buffers, CountRange, Delete, Direction, Error, Exists, Get, GetMany, KeyValue, Scan,
-    ScanKeys, Set,
+    Bounds, Buffers, CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany,
+    KeyValue, Scan, ScanKeys, Set,
 };
 use std::iter::Peekable;
 use std::ops::Bound;
@@ -89,7 +89,7 @@ impl MemoryTransaction<'_> {
 impl MemoryTransaction<'_> {
     //! Scans
 
-    /// Merges the `committed` entries with the `written` keys, up to the `limit`.
+    /// Merges the `committed` entries with the `written` keys of the `writes`, up to the `limit`.
     ///
     /// # Note
     /// - Both are in the order of the `direction`, and so are the merged entries.
@@ -98,6 +98,7 @@ impl MemoryTransaction<'_> {
         &self,
         committed: C,
         written: W,
+        writes: &Writes,
         direction: Direction,
         limit: usize,
         mut visit: impl FnMut(usize, &[u8], &[u8]),
@@ -129,6 +130,7 @@ impl MemoryTransaction<'_> {
             }
             let value: Option<&Vec<u8>> = match write {
                 Some(write) => write.as_ref(),
+                None if writes.is_range_deleted(key) => None,
                 None => entry.map(|entry| &entry.value),
             };
             if let Some(value) = value {
@@ -167,11 +169,12 @@ impl MemoryTransaction<'_> {
         // Walk the committed entries and the writes together, in the direction.
         let committed = state.range(start, end);
         let written = access.writes.range(start, end);
+        let writes: &Writes = &access.writes;
         let mut merged: Merged = match direction {
-            Direction::Forward => self.merge(committed, written, direction, limit, visit),
+            Direction::Forward => self.merge(committed, written, writes, direction, limit, visit),
             Direction::Reverse => {
                 let committed = committed.rev();
-                self.merge(committed, written.rev(), direction, limit, visit)
+                self.merge(committed, written.rev(), writes, direction, limit, visit)
             }
         };
 
@@ -230,6 +233,15 @@ impl Set for MemoryTransaction<'_> {
 impl Delete for MemoryTransaction<'_> {
     async fn delete(&self, key: &[u8]) -> Result<(), Error> {
         self.access().writes.add_delete(key);
+        Ok(())
+    }
+}
+
+impl DeleteRange for MemoryTransaction<'_> {
+    async fn delete_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<(), Error> {
+        if !Bounds::is_empty(start, end) {
+            self.access().writes.add_delete_range(start, end);
+        }
         Ok(())
     }
 }

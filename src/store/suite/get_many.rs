@@ -1,6 +1,7 @@
 use crate::store::suite::block_on;
 use crate::transact::Transaction;
-use crate::{Delete, Error, Get, GetMany, Set, Store};
+use crate::{Delete, DeleteRange, Error, Get, GetMany, Set, Store};
+use std::ops::Bound;
 
 /// Sets the keys `a`, `b` and `c` to `1`, `2` and `3`.
 fn set_three<S: Store>(store: &S) {
@@ -50,6 +51,17 @@ pub(crate) fn own_writes<S: Store>(store: &S) {
     let got: Result<Vec<Option<Vec<u8>>>, Error> =
         block_on(transaction.get_many(&[b"a", b"b", b"c", b"d"]));
     assert_eq!(got, Ok(values(&[Some("new"), None, Some("3"), Some("4")])));
+}
+
+pub(crate) fn own_delete_range<S: Store>(store: &S) {
+    set_three(store);
+    let transaction: S::Transaction<'_> = store.begin();
+    let deleted: Result<(), Error> =
+        block_on(transaction.delete_range(Bound::Included(b"a"), Bound::Included(b"b")));
+    assert_eq!(deleted, Ok(()));
+    let got: Result<Vec<Option<Vec<u8>>>, Error> =
+        block_on(transaction.get_many(&[b"a", b"b", b"c"]));
+    assert_eq!(got, Ok(values(&[None, None, Some("3")])));
 }
 
 pub(crate) fn changed_read_conflicts<S: Store>(store: &S) {

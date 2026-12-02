@@ -1,6 +1,6 @@
 use crate::store::suite::block_on;
 use crate::transact::Transaction;
-use crate::{Delete, Direction, Error, ScanKeys, Set, Store};
+use crate::{Delete, DeleteRange, Direction, Error, ScanKeys, Set, Store};
 use std::ops::Bound;
 
 /// Sets the keys `a`, `b`, `c` and `d` to their own names.
@@ -85,6 +85,19 @@ pub(crate) fn empty_range<S: Store>(store: &S) {
         10,
     ));
     assert_eq!(backwards, Ok(Vec::default()));
+}
+
+pub(crate) fn own_writes<S: Store>(store: &S) {
+    set_four(store);
+    let transaction: S::Transaction<'_> = store.begin();
+    assert_eq!(block_on(transaction.delete(b"a")), Ok(()));
+    assert_eq!(block_on(transaction.set(b"e", b"e")), Ok(()));
+    assert_eq!(scan_all(&transaction), Ok(keys(&["b", "c", "d", "e"])));
+    let deleted: Result<(), Error> =
+        block_on(transaction.delete_range(Bound::Included(b"c"), Bound::Included(b"d")));
+    assert_eq!(deleted, Ok(()));
+    assert_eq!(scan_all(&transaction), Ok(keys(&["b", "e"])));
+    assert_eq!(scan_all(store), Ok(keys(&["a", "b", "c", "d"])));
 }
 
 pub(crate) fn insert_conflicts<S: Store>(store: &S) {

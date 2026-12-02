@@ -8,6 +8,7 @@ mod store_suite;
 
 pub(crate) mod buffers;
 pub(crate) mod count_ranges;
+pub(crate) mod delete_ranges;
 pub(crate) mod exists;
 pub(crate) mod get_many;
 pub(crate) mod keys;

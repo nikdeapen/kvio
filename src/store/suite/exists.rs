@@ -1,6 +1,7 @@
 use crate::store::suite::block_on;
 use crate::transact::Transaction;
-use crate::{Delete, Error, Exists, Set, Store};
+use crate::{Delete, DeleteRange, Error, Exists, Set, Store};
+use std::ops::Bound;
 
 pub(crate) fn missing<S: Store>(store: &S) {
     assert_eq!(block_on(store.exists(b"key")), Ok(false));
@@ -34,6 +35,17 @@ pub(crate) fn own_writes<S: Store>(store: &S) {
     assert_eq!(block_on(transaction.exists(b"c")), Ok(true));
     assert_eq!(block_on(store.exists(b"a")), Ok(true));
     assert_eq!(block_on(store.exists(b"c")), Ok(false));
+}
+
+pub(crate) fn own_delete_range<S: Store>(store: &S) {
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
+    let transaction: S::Transaction<'_> = store.begin();
+    let deleted: Result<(), Error> =
+        block_on(transaction.delete_range(Bound::Unbounded, Bound::Excluded(b"b")));
+    assert_eq!(deleted, Ok(()));
+    assert_eq!(block_on(transaction.exists(b"a")), Ok(false));
+    assert_eq!(block_on(transaction.exists(b"b")), Ok(true));
 }
 
 pub(crate) fn set_conflicts<S: Store>(store: &S) {

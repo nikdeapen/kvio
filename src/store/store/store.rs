@@ -1,7 +1,7 @@
 use crate::transact::{Isolation, Transaction};
 use crate::{
-    CountRange, Delete, Direction, Error, Exists, Get, GetMany, KeyValue, Scan, ScanKeys, Set,
-    Snapshot,
+    CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan,
+    ScanKeys, Set, Snapshot,
 };
 use std::ops::Bound;
 
@@ -89,6 +89,15 @@ impl<S: Store> Delete for S {
     async fn delete(&self, key: &[u8]) -> Result<(), Error> {
         let transaction: S::Transaction<'_> = self.begin();
         transaction.delete(key).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
+impl<S: Store> DeleteRange for S {
+    async fn delete_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<(), Error> {
+        let transaction: S::Transaction<'_> = self.begin();
+        transaction.delete_range(start, end).await?;
         transaction.commit().await?;
         Ok(())
     }

@@ -1,13 +1,21 @@
+use crate::Bounds;
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::{Bound, RangeBounds};
+
+/// The bounds of a range of keys.
+pub(super) type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 /// The value written to each key. A deleted key has no value.
 pub(super) type KeyWrites = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// What a [MemoryTransaction](crate::memory::MemoryTransaction) wrote, to apply on commit.
+///
+/// # Note
+/// - A written key is newer than every deleted range that holds it.
 #[derive(Debug, Default)]
 pub(super) struct Writes {
     keys: KeyWrites,
+    ranges: Vec<KeyRange>,
 }
 
 impl Writes {
@@ -22,6 +30,21 @@ impl Writes {
     pub(super) fn add_delete(&mut self, key: &[u8]) {
         self.keys.insert(key.to_vec(), None);
     }
+
+    /// Adds the delete of the range between the `start` and the `end`.
+    ///
+    /// # Panics
+    /// - If the `start` is after the `end`, or they are equal and both excluded.
+    pub(super) fn add_delete_range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) {
+        debug_assert!(!Bounds::is_empty(start, end));
+
+        let older: Vec<Vec<u8>> = self.range(start, end).map(|(key, _)| key.clone()).collect();
+        for key in older {
+            self.keys.remove(&key);
+        }
+        self.ranges
+            .push((start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec)));
+    }
 }
 
 impl Writes {
@@ -29,7 +52,21 @@ impl Writes {
 
     /// Checks whether nothing was written.
     pub(super) fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.keys.is_empty() && self.ranges.is_empty()
+    }
+
+    /// Checks whether the `key` is in the `range`.
+    fn is_in_range(range: &KeyRange, key: &[u8]) -> bool {
+        let start: Bound<&[u8]> = range.0.as_ref().map(Vec::as_slice);
+        let end: Bound<&[u8]> = range.1.as_ref().map(Vec::as_slice);
+        RangeBounds::<[u8]>::contains(&(start, end), key)
+    }
+
+    /// Checks whether the `key` is in a deleted range.
+    pub(super) fn is_range_deleted(&self, key: &[u8]) -> bool {
+        self.ranges
+            .iter()
+            .any(|range| Self::is_in_range(range, key))
     }
 
     /// Gets what was written to the `key`.
@@ -37,10 +74,17 @@ impl Writes {
     /// # Note
     /// - A key that wasn't written gives nothing. A deleted key gives no value.
     pub(super) fn get(&self, key: &[u8]) -> Option<Option<&Vec<u8>>> {
-        self.keys.get(key).map(Option::as_ref)
+        match self.keys.get(key) {
+            Some(value) => Some(value.as_ref()),
+            None if self.is_range_deleted(key) => Some(None),
+            None => None,
+        }
     }
 
     /// Gets the written keys between the `start` and the `end`, in key order.
+    ///
+    /// # Note
+    /// - A key that is only in a deleted range isn't one of them.
     ///
     /// # Panics
     /// - If the `start` is after the `end`, or they are equal and both excluded.
@@ -56,8 +100,11 @@ impl Writes {
 impl Writes {
     //! Commit
 
-    /// Converts the writes to the written keys.
-    pub(super) fn into_keys(self) -> KeyWrites {
-        self.keys
+    /// Converts the writes to the deleted ranges and the written keys.
+    ///
+    /// # Note
+    /// - The ranges are deleted first, then the keys are written.
+    pub(super) fn into_parts(self) -> (Vec<KeyRange>, KeyWrites) {
+        (self.ranges, self.keys)
     }
 }

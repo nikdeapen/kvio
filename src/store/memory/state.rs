@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::memory::{KeyWrites, Reads, Writes};
+use crate::memory::{KeyRange, KeyWrites, Reads, Writes};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -79,7 +79,16 @@ impl State {
             return;
         }
         self.version += 1;
-        let keys: KeyWrites = writes.into_keys();
+        let (ranges, keys): (Vec<KeyRange>, KeyWrites) = writes.into_parts();
+        for (start, end) in ranges {
+            let start: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
+            let end: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
+            let deleted: Vec<Vec<u8>> =
+                self.range(start, end).map(|(key, _)| key.clone()).collect();
+            for key in deleted {
+                self.values.remove(&key);
+            }
+        }
         for (key, value) in keys {
             match value {
                 Some(value) => {

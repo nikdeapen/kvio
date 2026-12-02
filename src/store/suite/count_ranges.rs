@@ -1,6 +1,6 @@
 use crate::store::suite::block_on;
 use crate::transact::Transaction;
-use crate::{CountRange, Delete, Error, Set, Store};
+use crate::{CountRange, Delete, DeleteRange, Error, Set, Store};
 use std::ops::Bound;
 
 /// Sets the keys `a`, `b`, `c` and `d` to their own names.
@@ -52,6 +52,20 @@ pub(crate) fn without_keys<S: Store>(store: &S) {
     let counted: Result<u64, Error> =
         block_on(store.count_range(Bound::Included(b"b"), Bound::Unbounded));
     assert_eq!(counted, Ok(0));
+}
+
+pub(crate) fn own_writes<S: Store>(store: &S) {
+    set_four(store);
+    let transaction: S::Transaction<'_> = store.begin();
+    assert_eq!(block_on(transaction.delete(b"a")), Ok(()));
+    assert_eq!(block_on(transaction.set(b"b", b"new")), Ok(()));
+    assert_eq!(block_on(transaction.set(b"e", b"e")), Ok(()));
+    assert_eq!(count_all(&transaction), Ok(4));
+    let deleted: Result<(), Error> =
+        block_on(transaction.delete_range(Bound::Included(b"c"), Bound::Included(b"d")));
+    assert_eq!(deleted, Ok(()));
+    assert_eq!(count_all(&transaction), Ok(2));
+    assert_eq!(count_all(store), Ok(4));
 }
 
 pub(crate) fn insert_conflicts<S: Store>(store: &S) {

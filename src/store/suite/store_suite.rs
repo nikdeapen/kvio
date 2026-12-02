@@ -52,6 +52,7 @@ macro_rules! store_suite {
             no_keys,
             repeated_keys,
             own_writes,
+            own_delete_range,
             changed_read_conflicts,
             missing_read_conflicts,
             ignores_other_keys,
@@ -65,6 +66,7 @@ macro_rules! store_suite {
             empty_value,
             after_delete,
             own_writes,
+            own_delete_range,
             set_conflicts,
             delete_conflicts,
             ignores_other_keys,
@@ -136,6 +138,7 @@ macro_rules! store_suite {
             bounds,
             limit,
             empty_range,
+            own_writes,
             insert_conflicts,
             delete_conflicts,
             ignores_keys_outside_range,
@@ -148,10 +151,28 @@ macro_rules! store_suite {
             bounds,
             empty_range,
             without_keys,
+            own_writes,
             insert_conflicts,
             delete_conflicts,
             ignores_keys_outside_range,
             snapshot_keeps_count,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; delete_ranges;
+            in_range,
+            bounds,
+            empty_range,
+            without_keys,
+            own_delete_hides_keys,
+            hidden_until_commit,
+            drop_discards,
+            set_after_is_kept,
+            set_before_is_deleted,
+            deletes_keys_committed_before_it,
+            conflicts_with_get,
+            conflicts_with_scan,
+            ignores_reads_outside_range,
+            snapshot_keeps_keys,
         );
         $crate::store::suite::store_suite!(
             @topic $new; snapshots;
