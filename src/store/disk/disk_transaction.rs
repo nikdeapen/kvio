@@ -1,5 +1,4 @@
-use crate::disk::{Log, StoreFile};
-use crate::memory::MemoryIndex;
+use crate::disk::{Log, StoreFile, Tree};
 use crate::transact::{Durability, Isolation, Savepoint, Transaction};
 use crate::{
     CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, IndexTransaction,
@@ -13,7 +12,7 @@ use std::ops::Bound;
 /// - Its commit appends its writes to the store's log before it applies them.
 #[derive(Debug)]
 pub struct DiskTransaction<'a> {
-    transaction: IndexTransaction<'a, MemoryIndex>,
+    transaction: IndexTransaction<'a, Tree>,
     log: &'a Log<StoreFile>,
 }
 
@@ -21,10 +20,7 @@ impl<'a> DiskTransaction<'a> {
     //! Construction
 
     /// Creates the [DiskTransaction] of the `transaction` on the store's entries.
-    pub(super) fn new(
-        transaction: IndexTransaction<'a, MemoryIndex>,
-        log: &'a Log<StoreFile>,
-    ) -> Self {
+    pub(super) fn new(transaction: IndexTransaction<'a, Tree>, log: &'a Log<StoreFile>) -> Self {
         Self { transaction, log }
     }
 }

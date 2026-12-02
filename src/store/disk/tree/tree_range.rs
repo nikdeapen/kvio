@@ -1,0 +1,170 @@
+use crate::disk::{InnerPage, LeafEntry, LeafPage, Page, PageId, PageTable};
+use crate::{Direction, IndexEntry};
+use std::ops::Bound;
+
+/// The entries of a [Tree](crate::disk::Tree) between two bounds, in a direction.
+#[derive(Debug)]
+pub(crate) struct TreeRange<'a> {
+    pages: &'a PageTable,
+
+    /// The inner pages above the leaf, each with the index of the child the range is in.
+    steps: Vec<(&'a InnerPage, usize)>,
+
+    /// The entries of the leaf that the range has yet to give, in key order.
+    entries: &'a [LeafEntry],
+
+    /// The bound that the range stops at.
+    end: Bound<&'a [u8]>,
+
+    direction: Direction,
+}
+
+impl<'a> TreeRange<'a> {
+    //! Construction
+
+    /// Creates the [TreeRange] of the entries between the `start` and the `end`, in the
+    /// `direction`, under the `root`.
+    pub(crate) fn new(
+        pages: &'a PageTable,
+        root: PageId,
+        start: Bound<&'a [u8]>,
+        end: Bound<&'a [u8]>,
+        direction: Direction,
+    ) -> Self {
+        let (from, to): (Bound<&[u8]>, Bound<&[u8]>) = match direction {
+            Direction::Forward => (start, end),
+            Direction::Reverse => (end, start),
+        };
+        let mut range: Self = Self {
+            pages,
+            steps: Vec::default(),
+            entries: &[],
+            end: to,
+            direction,
+        };
+        range.descend(root, from);
+        range
+    }
+}
+
+impl<'a> TreeRange<'a> {
+    //! Moves
+
+    /// Goes down from the page with the `id` to the leaf where the entries from the `from` bound
+    /// on are, in the direction.
+    fn descend(&mut self, mut id: PageId, from: Bound<&[u8]>) {
+        loop {
+            match self.pages.page(id) {
+                Page::Inner(inner) => {
+                    let index: usize = self.child_index(inner, from);
+                    self.steps.push((inner, index));
+                    id = inner.children()[index];
+                }
+                Page::Leaf(leaf) => {
+                    self.entries = self.leaf_entries(leaf, from);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Moves to the next leaf in the direction. It gives whether there is one.
+    fn next_leaf(&mut self) -> bool {
+        while let Some((inner, index)) = self.steps.pop() {
+            let next: Option<usize> = match self.direction {
+                Direction::Forward => Some(index + 1).filter(|next| *next < inner.children().len()),
+                Direction::Reverse => index.checked_sub(1),
+            };
+            if let Some(next) = next {
+                self.steps.push((inner, next));
+                self.descend(inner.children()[next], Bound::Unbounded);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl<'a> TreeRange<'a> {
+    //! Bounds
+
+    /// Gets the index of the child of the `inner` page with the first entry from the `from`
+    /// bound on, in the direction.
+    fn child_index(&self, inner: &InnerPage, from: Bound<&[u8]>) -> usize {
+        let keys: &[Vec<u8>] = inner.keys();
+        match (self.direction, from) {
+            (Direction::Forward, Bound::Unbounded) => 0,
+            (Direction::Reverse, Bound::Unbounded) => keys.len(),
+            (Direction::Reverse, Bound::Excluded(key)) => {
+                keys.partition_point(|separator| separator.as_slice() < key)
+            }
+            (_, Bound::Included(key) | Bound::Excluded(key)) => inner.child_index(key),
+        }
+    }
+
+    /// Gets the entries of the `leaf` from the `from` bound on, in the direction.
+    fn leaf_entries(&self, leaf: &'a LeafPage, from: Bound<&[u8]>) -> &'a [LeafEntry] {
+        let entries: &[LeafEntry] = leaf.entries();
+        let below = |key: &[u8], inclusive: bool| {
+            entries.partition_point(|entry| match inclusive {
+                true => entry.key.as_slice() <= key,
+                false => entry.key.as_slice() < key,
+            })
+        };
+        match (self.direction, from) {
+            (_, Bound::Unbounded) => entries,
+            (Direction::Forward, Bound::Included(key)) => &entries[below(key, false)..],
+            (Direction::Forward, Bound::Excluded(key)) => &entries[below(key, true)..],
+            (Direction::Reverse, Bound::Included(key)) => &entries[..below(key, true)],
+            (Direction::Reverse, Bound::Excluded(key)) => &entries[..below(key, false)],
+        }
+    }
+
+    /// Checks whether the `key` comes before the end of the range, in the direction.
+    fn is_before_end(&self, key: &[u8]) -> bool {
+        match (self.direction, self.end) {
+            (_, Bound::Unbounded) => true,
+            (Direction::Forward, Bound::Included(end)) => key <= end,
+            (Direction::Forward, Bound::Excluded(end)) => key < end,
+            (Direction::Reverse, Bound::Included(end)) => key >= end,
+            (Direction::Reverse, Bound::Excluded(end)) => key > end,
+        }
+    }
+}
+
+impl<'a> TreeRange<'a> {
+    //! Entries
+
+    /// Takes the next entry of the leaves in the direction, even one past the end.
+    fn next_entry(&mut self) -> Option<&'a LeafEntry> {
+        loop {
+            let next: Option<(&LeafEntry, &[LeafEntry])> = match self.direction {
+                Direction::Forward => self.entries.split_first(),
+                Direction::Reverse => self.entries.split_last(),
+            };
+            match next {
+                Some((entry, rest)) => {
+                    self.entries = rest;
+                    return Some(entry);
+                }
+                None if self.next_leaf() => {}
+                None => return None,
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for TreeRange<'a> {
+    type Item = (&'a [u8], IndexEntry<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry: &LeafEntry = self.next_entry()?;
+        if self.is_before_end(&entry.key) {
+            Some((entry.key.as_slice(), entry.to_index_entry()))
+        } else {
+            self.steps.clear();
+            self.entries = &[];
+            None
+        }
+    }
+}

@@ -9,6 +9,7 @@ mod disk_transaction;
 use checkpoint::*;
 use file::*;
 use log::*;
+use tree::*;
 use waiters::*;
 
 mod checkpoint;
@@ -18,4 +19,5 @@ mod crash_tests;
 mod fault_tests;
 mod file;
 mod log;
+mod tree;
 mod waiters;

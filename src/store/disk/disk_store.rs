@@ -1,9 +1,8 @@
 use crate::disk::{
     BlockAllocator, BlockFile, BlockId, Checkpoint, CheckpointTurn, Checkpoints, DiskSnapshot,
     DiskTransaction, Log, LogPosition, LogRecord, LogSegment, StdFile, StoreFile, StoreHeader,
-    StoreImage,
+    StoreImage, Tree,
 };
-use crate::memory::MemoryIndex;
 use crate::transact::Isolation;
 use crate::{Error, IndexStore, KeyRange, KeyWrites, Store};
 use std::collections::BTreeMap;
@@ -25,7 +24,7 @@ use std::path::Path;
 /// - The reads of a failed store can see the commits whose log writes failed.
 #[derive(Debug)]
 pub struct DiskStore {
-    store: IndexStore<MemoryIndex>,
+    store: IndexStore<Tree>,
     log: Log<StoreFile>,
     checkpoints: Checkpoints,
 }
@@ -51,7 +50,7 @@ impl DiskStore {
         let values: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::default();
         let checkpoint: Checkpoint =
             Self::write_checkpoint(&file, &mut allocator, 0, 0, &values).await?;
-        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        let store: IndexStore<Tree> = IndexStore::default();
         Ok(Self::from_parts(store, file, allocator, checkpoint))
     }
 
@@ -78,8 +77,7 @@ impl DiskStore {
     pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
         let header: StoreHeader = StoreHeader::read(&file).await?;
         let (values, image) = StoreImage::read(&file, header.image).await?;
-        let store: IndexStore<MemoryIndex> =
-            IndexStore::new(MemoryIndex::new(header.sequence, values));
+        let store: IndexStore<Tree> = IndexStore::new(Tree::new(header.sequence, values));
         let segments: Vec<BlockId> = Self::replay(&file, header, &store).await?;
         let opened: Checkpoint = Checkpoint { header, image };
         let mut allocator: BlockAllocator =
@@ -96,7 +94,7 @@ impl DiskStore {
     async fn replay(
         file: &StoreFile,
         header: StoreHeader,
-        store: &IndexStore<MemoryIndex>,
+        store: &IndexStore<Tree>,
     ) -> Result<Vec<BlockId>, Error> {
         let replay = |record: LogRecord| {
             if record.sequence() > header.sequence {
@@ -112,7 +110,7 @@ impl DiskStore {
     /// # Panics
     /// - If the checkpoint's log doesn't start at its first segment.
     fn from_parts(
-        store: IndexStore<MemoryIndex>,
+        store: IndexStore<Tree>,
         file: StoreFile,
         allocator: BlockAllocator,
         checkpoint: Checkpoint,
@@ -258,7 +256,7 @@ impl DiskStore {
     async fn reopen(
         file: &StoreFile,
         allocator: &mut BlockAllocator,
-        store: &IndexStore<MemoryIndex>,
+        store: &IndexStore<Tree>,
         opened: Checkpoint,
         segments: &[BlockId],
     ) -> Result<Checkpoint, Error> {

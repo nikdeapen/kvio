@@ -1,0 +1,577 @@
+use crate::disk::{InnerPage, LeafPage, Page, PageId, PageTable, TreeRange};
+use crate::{Direction, Index, IndexEntry, KeyRange, KeyWrites};
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
+/// A B+tree of the committed entries of a store.
+///
+/// # Note
+/// - Its leaves hold the entries in key order. Its inner pages lead each key to one leaf.
+/// - Every leaf is at the same depth.
+/// - A page that grows too large for a block splits into pages of about the same length.
+/// - A page that shrinks to a quarter of a block merges with a sibling, if the two fit in one.
+#[derive(Debug)]
+pub(crate) struct Tree {
+    version: u64,
+    root: PageId,
+    pages: PageTable,
+}
+
+/// A step down a [Tree], as an inner page and the index of the child it goes to.
+#[derive(Copy, Clone, Debug)]
+struct Step {
+    page: PageId,
+    index: usize,
+}
+
+impl Tree {
+    //! Construction
+
+    /// Creates the [Tree] with the `values`, as of the commit with the `version`.
+    ///
+    /// # Note
+    /// - Each value has the `version`.
+    pub(crate) fn new(version: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        let mut pages: PageTable = PageTable::default();
+        let root: PageId = pages.add(Page::Leaf(LeafPage::default()));
+        let mut tree: Self = Self {
+            version,
+            root,
+            pages,
+        };
+        for (key, value) in values {
+            tree.write(key, Some(value));
+        }
+        tree
+    }
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self::new(0, BTreeMap::default())
+    }
+}
+
+impl Tree {
+    //! Search
+
+    /// Gets the leaf of the `key`.
+    fn leaf(&self, key: &[u8]) -> &LeafPage {
+        let mut page: &Page = self.pages.page(self.root);
+        loop {
+            match page {
+                Page::Inner(inner) => {
+                    page = self.pages.page(inner.children()[inner.child_index(key)]);
+                }
+                Page::Leaf(leaf) => return leaf,
+            }
+        }
+    }
+
+    /// Gets the steps down to the leaf of the `key`, with the leaf.
+    fn path(&self, key: &[u8]) -> (Vec<Step>, PageId) {
+        let mut steps: Vec<Step> = Vec::default();
+        let mut id: PageId = self.root;
+        while let Page::Inner(inner) = self.pages.page(id) {
+            let index: usize = inner.child_index(key);
+            steps.push(Step { page: id, index });
+            id = inner.children()[index];
+        }
+        (steps, id)
+    }
+}
+
+impl Index for Tree {
+    fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn get(&self, key: &[u8]) -> Option<IndexEntry<'_>> {
+        Some(self.leaf(key).get(key)?.to_index_entry())
+    }
+
+    fn range<'a>(
+        &'a self,
+        start: Bound<&'a [u8]>,
+        end: Bound<&'a [u8]>,
+        direction: Direction,
+    ) -> impl Iterator<Item = (&'a [u8], IndexEntry<'a>)> {
+        TreeRange::new(&self.pages, self.root, start, end, direction)
+    }
+
+    fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
+        debug_assert_eq!(sequence, self.version + 1);
+
+        self.version = sequence;
+        for (start, end) in ranges {
+            self.delete_range(
+                start.as_ref().map(Vec::as_slice),
+                end.as_ref().map(Vec::as_slice),
+            );
+        }
+        for (key, value) in keys {
+            self.write(key, value);
+        }
+    }
+}
+
+impl Tree {
+    //! Write
+
+    /// Writes the `value` of the `key` at the current version. No value deletes the key.
+    fn write(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let (steps, id): (Vec<Step>, PageId) = self.path(&key);
+        let version: u64 = self.version;
+        let is_changed: bool = match self.pages.page_mut(id) {
+            Page::Leaf(leaf) => leaf.write(key, version, value),
+            Page::Inner(_) => false,
+        };
+        if is_changed {
+            self.balance(steps, id);
+        }
+    }
+
+    /// Deletes the keys between the `start` and the `end`.
+    fn delete_range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) {
+        let keys: Vec<Vec<u8>> = self
+            .range(start, end, Direction::Forward)
+            .map(|(key, _)| key.to_vec())
+            .collect();
+        for key in keys {
+            self.write(key, None);
+        }
+    }
+}
+
+impl Tree {
+    //! Balance
+
+    /// Splits or merges the page with the `id` at the end of the `steps`, if it's too large or
+    /// too small.
+    fn balance(&mut self, steps: Vec<Step>, id: PageId) {
+        let page: &Page = self.pages.page(id);
+        let cuts: Vec<usize> = page.cuts();
+        if !cuts.is_empty() {
+            self.split(steps, id, &cuts);
+        } else if steps.is_empty() {
+            self.shrink_root();
+        } else if page.encoded_len() < Page::MIN_LEN {
+            self.merge(steps);
+        }
+    }
+
+    /// Splits the page with the `id` at the end of the `steps` at the `cuts`.
+    ///
+    /// # Note
+    /// - The new pages go after it in its parent. A new root is made for a root that splits.
+    fn split(&mut self, mut steps: Vec<Step>, id: PageId, cuts: &[usize]) {
+        let pages: Vec<(Vec<u8>, Page)> = self.pages.page_mut(id).split(cuts);
+        let children: Vec<(Vec<u8>, PageId)> = pages
+            .into_iter()
+            .map(|(key, page)| (key, self.pages.add(page)))
+            .collect();
+        let step: Step = steps.pop().unwrap_or_else(|| self.grow_root());
+        if let Page::Inner(parent) = self.pages.page_mut(step.page) {
+            parent.insert(step.index, children);
+        }
+        self.balance(steps, step.page);
+    }
+
+    /// Makes a new root with the old root as its only child, and gives the step down to it.
+    fn grow_root(&mut self) -> Step {
+        let root: Page = Page::Inner(InnerPage::new(self.root));
+        self.root = self.pages.add(root);
+        Step {
+            page: self.root,
+            index: 0,
+        }
+    }
+
+    /// Merges the page at the end of the `steps` with a sibling, if the two fit in one page.
+    fn merge(&mut self, mut steps: Vec<Step>) {
+        let Some(step) = steps.pop() else {
+            return;
+        };
+        let Some(index) = self.merge_index(step) else {
+            return;
+        };
+        let Page::Inner(parent) = self.pages.page_mut(step.page) else {
+            return;
+        };
+        let (key, right): (Vec<u8>, PageId) = parent.remove(index);
+        let left: PageId = parent.children()[index];
+        let right: Page = self.pages.remove(right);
+        self.pages.page_mut(left).merge(key, right);
+        self.balance(steps, step.page);
+    }
+
+    /// Gets the index of the child of the `step` that merges with the child after it.
+    ///
+    /// # Note
+    /// - It's the child of the step, unless that's the last child. Then it's the one before.
+    /// - It gives nothing if the parent has one child, or if the two don't fit in one page.
+    fn merge_index(&self, step: Step) -> Option<usize> {
+        let Page::Inner(parent) = self.pages.page(step.page) else {
+            return None;
+        };
+        let index: usize = step.index.min(parent.keys().len().checked_sub(1)?);
+        let left: &Page = self.pages.page(parent.children()[index]);
+        let right: &Page = self.pages.page(parent.children()[index + 1]);
+        let merged: usize = left.merged_len(&parent.keys()[index], right);
+        (merged <= Page::MAX_LEN).then_some(index)
+    }
+
+    /// Replaces the root with its child while the root is an inner page with one child.
+    fn shrink_root(&mut self) {
+        while let Page::Inner(root) = self.pages.page(self.root)
+            && root.children().len() == 1
+        {
+            let child: PageId = root.children()[0];
+            self.pages.remove(self.root);
+            self.root = child;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Bounds;
+    use crate::store::suite::Random;
+
+    /// The version and value of each key, as a tree should have them.
+    type Model = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
+
+    /// An entry as its key, version and value.
+    type Entry<'a> = (&'a [u8], u64, &'a [u8]);
+
+    /// Checks the pages under the page with the `id`, and gives their depth.
+    ///
+    /// # Note
+    /// - Each key is at least the `low` key and below the `high` key.
+    fn audit(tree: &Tree, id: PageId, low: Option<&[u8]>, high: Option<&[u8]>) -> usize {
+        let page: &Page = tree.pages.page(id);
+        assert!(page.cuts().is_empty(), "page: {id:?}");
+        let is_in =
+            |key: &[u8]| low.is_none_or(|low| key >= low) && high.is_none_or(|high| key < high);
+        match page {
+            Page::Leaf(leaf) => {
+                let keys: Vec<&[u8]> = leaf
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.key.as_slice())
+                    .collect();
+                assert!(keys.is_sorted_by(|a, b| a < b), "page: {id:?}");
+                assert!(keys.iter().all(|key| is_in(key)), "page: {id:?}");
+                1
+            }
+            Page::Inner(inner) => audit_inner(tree, inner, low, high) + 1,
+        }
+    }
+
+    /// Checks the children of the `inner` page and their pages, and gives their depth.
+    fn audit_inner(
+        tree: &Tree,
+        inner: &InnerPage,
+        low: Option<&[u8]>,
+        high: Option<&[u8]>,
+    ) -> usize {
+        let keys: &[Vec<u8>] = inner.keys();
+        assert_eq!(inner.children().len(), keys.len() + 1);
+        assert!(keys.is_sorted_by(|a, b| a < b));
+        let depths: Vec<usize> = (0..inner.children().len())
+            .map(|index| {
+                let low: Option<&[u8]> = index.checked_sub(1).map_or(low, |at| Some(&keys[at]));
+                let high: Option<&[u8]> = keys.get(index).map_or(high, |key| Some(key));
+                audit(tree, inner.children()[index], low, high)
+            })
+            .collect();
+        assert!(
+            depths.iter().all(|depth| *depth == depths[0]),
+            "depths: {depths:?}"
+        );
+        depths[0]
+    }
+
+    /// Gets the entries of the `model` between the `start` and the `end`, in the `direction`.
+    fn model_range<'a>(
+        model: &'a Model,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        direction: Direction,
+    ) -> Vec<Entry<'a>> {
+        let entries = model.range::<[u8], _>((start, end));
+        let entries =
+            entries.map(|(key, (version, value))| (key.as_slice(), *version, value.as_slice()));
+        match direction {
+            Direction::Forward => entries.collect(),
+            Direction::Reverse => entries.rev().collect(),
+        }
+    }
+
+    /// Gets the entries of the `tree` between the `start` and the `end`, in the `direction`.
+    fn tree_range<'a>(
+        tree: &'a Tree,
+        start: Bound<&'a [u8]>,
+        end: Bound<&'a [u8]>,
+        direction: Direction,
+    ) -> Vec<Entry<'a>> {
+        tree.range(start, end, direction)
+            .map(|(key, entry)| (key, entry.version, entry.value))
+            .collect()
+    }
+
+    /// Checks that the `tree` holds the entries of the `model`, in pages that are in order.
+    fn check(tree: &Tree, model: &Model) {
+        audit(tree, tree.root, None, None);
+        for direction in [Direction::Forward, Direction::Reverse] {
+            let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+            let expected: Vec<Entry> = model_range(model, start, end, direction);
+            assert_eq!(
+                tree_range(tree, start, end, direction),
+                expected,
+                "{direction:?}"
+            );
+        }
+        for (key, (version, value)) in model {
+            let expected: IndexEntry = IndexEntry {
+                version: *version,
+                value,
+            };
+            assert_eq!(tree.get(key), Some(expected), "key: {key:?}");
+        }
+    }
+
+    /// Applies a commit to the `model`. It deletes the `ranges`, then writes the `keys`.
+    fn apply_to_model(model: &mut Model, version: u64, ranges: &[KeyRange], keys: &KeyWrites) {
+        for range in ranges {
+            let deleted: Vec<Vec<u8>> = model
+                .range(range.clone())
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in deleted {
+                model.remove(&key);
+            }
+        }
+        for (key, value) in keys {
+            match value {
+                Some(value) => model.insert(key.clone(), (version, value.clone())),
+                None => model.remove(key),
+            };
+        }
+    }
+
+    /// Gets a random key of the `model`, unless it's empty.
+    fn model_key(random: &mut Random, model: &Model) -> Option<Vec<u8>> {
+        let index: usize = random.next_below(model.len().max(1));
+        model.keys().nth(index).cloned()
+    }
+
+    /// Makes a random key. It often starts with a key of the `model`, and is long now and then.
+    fn random_key(random: &mut Random, model: &Model) -> Vec<u8> {
+        let len: usize = match random.next_below(50) {
+            0 => 300 + random.next_below(3000),
+            _ => 1 + random.next_below(8),
+        };
+        let mut key: Vec<u8> = match random.next_below(2) {
+            0 => model_key(random, model).unwrap_or_default(),
+            _ => Vec::default(),
+        };
+        key.extend((0..len).map(|_| [0, 1, 2, 0xff][random.next_below(4)]));
+        key
+    }
+
+    /// Makes a random value, which is large now and then.
+    fn random_value(random: &mut Random) -> Vec<u8> {
+        let len: usize = match random.next_below(30) {
+            0 => 1000 + random.next_below(8000),
+            _ => random.next_below(120),
+        };
+        vec![random.next_below(256) as u8; len]
+    }
+
+    /// Makes a random commit, of deleted ranges and written keys.
+    fn random_commit(random: &mut Random, model: &Model) -> (Vec<KeyRange>, KeyWrites) {
+        let mut ranges: Vec<KeyRange> = Vec::default();
+        let mut keys: KeyWrites = KeyWrites::default();
+        for _ in 0..1 + random.next_below(20) {
+            match random.next_below(40) {
+                0 => ranges.extend(narrow_range(random, model)),
+                1..=6 => {
+                    let key: Vec<u8> = model_key(random, model).unwrap_or_default();
+                    keys.insert(key, None);
+                }
+                7..=14 => {
+                    let key: Vec<u8> = model_key(random, model).unwrap_or_default();
+                    keys.insert(key, Some(random_value(random)));
+                }
+                _ => {
+                    keys.insert(random_key(random, model), Some(random_value(random)));
+                }
+            }
+        }
+        (ranges, keys)
+    }
+
+    /// Makes a random range from a key of the `model` to one a few keys after it, if it has keys.
+    fn narrow_range(random: &mut Random, model: &Model) -> Option<KeyRange> {
+        let index: usize = random.next_below(model.len().max(1));
+        let mut keys = model.keys().skip(index);
+        let start: Vec<u8> = keys.next()?.clone();
+        let end: Vec<u8> = keys.nth(random.next_below(10))?.clone();
+        Some((Bound::Included(start), Bound::Excluded(end)))
+    }
+
+    /// Makes a random bound.
+    fn random_bound(random: &mut Random, model: &Model) -> Bound<Vec<u8>> {
+        let key: Vec<u8> = match random.next_below(2) {
+            0 => model_key(random, model).unwrap_or_default(),
+            _ => random_key(random, model),
+        };
+        match random.next_below(5) {
+            0 => Bound::Unbounded,
+            1 | 2 => Bound::Included(key),
+            _ => Bound::Excluded(key),
+        }
+    }
+
+    /// Makes a random range that isn't empty.
+    fn random_range(random: &mut Random, model: &Model) -> KeyRange {
+        loop {
+            let (start, end): KeyRange = (random_bound(random, model), random_bound(random, model));
+            if !Bounds::is_empty(
+                start.as_ref().map(Vec::as_slice),
+                end.as_ref().map(Vec::as_slice),
+            ) {
+                return (start, end);
+            }
+        }
+    }
+
+    #[test]
+    fn random_commits_match_a_map() {
+        let mut random: Random = Random::new(11);
+        let mut tree: Tree = Tree::default();
+        let mut model: Model = Model::default();
+        for version in 1..=400 {
+            let (ranges, keys): (Vec<KeyRange>, KeyWrites) = random_commit(&mut random, &model);
+            apply_to_model(&mut model, version, &ranges, &keys);
+            tree.apply(version, ranges, keys);
+            if version % 20 == 0 {
+                check(&tree, &model);
+                for _ in 0..20 {
+                    let (start, end): KeyRange = random_range(&mut random, &model);
+                    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (
+                        start.as_ref().map(Vec::as_slice),
+                        end.as_ref().map(Vec::as_slice),
+                    );
+                    for direction in [Direction::Forward, Direction::Reverse] {
+                        let expected: Vec<Entry> = model_range(&model, start, end, direction);
+                        let entries: Vec<Entry> = tree_range(&tree, start, end, direction);
+                        assert_eq!(entries, expected, "{start:?}..{end:?}, {direction:?}");
+                    }
+                }
+            }
+        }
+        assert!(model.len() > 1000, "keys: {}", model.len());
+        assert!(audit(&tree, tree.root, None, None) >= 3);
+    }
+
+    /// Makes the key of the `number`.
+    fn key(number: u64) -> Vec<u8> {
+        number.to_be_bytes().to_vec()
+    }
+
+    /// Makes a tree with the values of the `keys` at version one. Each value has 100 bytes.
+    fn tree_of(keys: impl Iterator<Item = u64>) -> (Tree, Model) {
+        let values: BTreeMap<Vec<u8>, Vec<u8>> =
+            keys.map(|number| (key(number), vec![7; 100])).collect();
+        let model: Model = values
+            .iter()
+            .map(|(key, value)| (key.clone(), (1, value.clone())))
+            .collect();
+        (Tree::new(1, values), model)
+    }
+
+    #[test]
+    fn ranges_from_each_bound() {
+        let (tree, model): (Tree, Model) = tree_of((0..3000).map(|number| number * 2));
+        let Page::Inner(root) = tree.pages.page(tree.root) else {
+            panic!("the root is a leaf");
+        };
+        let separators: &[Vec<u8>] = root.keys();
+        let mut keys: Vec<Vec<u8>> = [0, 1, separators.len() / 2, separators.len() - 1]
+            .map(|index| separators[index].clone())
+            .to_vec();
+        keys.extend([
+            key(0),
+            key(1),
+            key(100),
+            key(101),
+            key(5998),
+            key(5999),
+            key(9000),
+        ]);
+        let bounds: Vec<Bound<&[u8]>> = keys
+            .iter()
+            .flat_map(|key| {
+                [
+                    Bound::Included(key.as_slice()),
+                    Bound::Excluded(key.as_slice()),
+                ]
+            })
+            .chain([Bound::Unbounded])
+            .collect();
+        for start in &bounds {
+            for end in &bounds {
+                if Bounds::is_empty(*start, *end) {
+                    continue;
+                }
+                for direction in [Direction::Forward, Direction::Reverse] {
+                    let expected: Vec<Entry> = model_range(&model, *start, *end, direction);
+                    let entries: Vec<Entry> = tree_range(&tree, *start, *end, direction);
+                    assert_eq!(entries, expected, "{start:?}..{end:?}, {direction:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deleting_every_key_leaves_one_page() {
+        let (mut tree, mut model): (Tree, Model) = tree_of(0..3000);
+        assert!(audit(&tree, tree.root, None, None) >= 2);
+        let mut random: Random = Random::new(5);
+        for version in 2.. {
+            let mut keys: KeyWrites = KeyWrites::default();
+            for _ in 0..100 {
+                if let Some(key) = model_key(&mut random, &model) {
+                    keys.insert(key, None);
+                }
+            }
+            if keys.is_empty() {
+                break;
+            }
+            apply_to_model(&mut model, version, &[], &keys);
+            tree.apply(version, Vec::default(), keys);
+            check(&tree, &model);
+        }
+        assert_eq!(tree.pages.len(), 1);
+        assert!(tree.pages.page(tree.root).is_leaf());
+    }
+
+    #[test]
+    fn delete_range_merges_pages() {
+        let (mut tree, mut model): (Tree, Model) = tree_of(0..3000);
+        let pages: usize = tree.pages.len();
+        let ranges: Vec<KeyRange> = vec![(Bound::Included(key(100)), Bound::Excluded(key(2900)))];
+        apply_to_model(&mut model, 2, &ranges, &KeyWrites::default());
+        tree.apply(2, ranges, KeyWrites::default());
+        check(&tree, &model);
+        assert_eq!(model.len(), 200);
+        assert!(
+            tree.pages.len() * 10 < pages,
+            "pages: {}, before: {pages}",
+            tree.pages.len()
+        );
+    }
+}
