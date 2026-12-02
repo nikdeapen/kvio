@@ -53,3 +53,10 @@ impl Store for MemoryStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::store::suite::store_suite!(MemoryStore::new());
+}

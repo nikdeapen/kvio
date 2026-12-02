@@ -1,0 +1,100 @@
+/// Adds the shared store tests to a test module, in one module for each topic.
+///
+/// # Note
+/// - The expression makes a new, empty store. It runs once for each test.
+/// - A test is a function in the topic's file that is listed here.
+macro_rules! store_suite {
+    (@topic $new:expr; $topic:ident; $($test:ident),* $(,)?) => {
+        mod $topic {
+            use super::*;
+
+            $(
+                #[test]
+                fn $test() {
+                    $crate::store::suite::$topic::$test(&$new);
+                }
+            )*
+        }
+    };
+    ($new:expr) => {
+        $crate::store::suite::store_suite!(
+            @topic $new; keys;
+            get_missing,
+            set_then_get,
+            set_replaces,
+            set_empty_value,
+            delete,
+            delete_missing,
+            keys_are_separate,
+            empty_key,
+            zero_bytes,
+            every_byte,
+            large_value,
+            large_keys,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; buffers;
+            get_into_replaces,
+            get_into_reuses_allocation,
+            get_many_into_replaces,
+            get_many_into_reuses_allocations,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; get_many;
+            in_order_of_keys,
+            missing_keys,
+            no_keys,
+            repeated_keys,
+            own_writes,
+            changed_read_conflicts,
+            missing_read_conflicts,
+            ignores_other_keys,
+            is_consistent_with_earlier_reads,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; exists;
+            missing,
+            after_set,
+            empty_value,
+            after_delete,
+            own_writes,
+            set_conflicts,
+            delete_conflicts,
+            ignores_other_keys,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; transactions;
+            isolation,
+            get_own_set,
+            get_own_delete,
+            writes_are_hidden_until_commit,
+            drop_discards_writes,
+            changed_read_conflicts,
+            missing_read_conflicts,
+            deleted_read_conflicts,
+            reads_are_consistent,
+            get_after_unrelated_commit,
+            blind_writes_commit,
+            write_skew_conflicts,
+            read_only_commit_after_change,
+            deferred_commit,
+            deferred_commit_conflicts,
+            empty_commit_after_deferred,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; sequences;
+            commits_increase,
+            deferred_commits_increase,
+            of_store_ignores_open_transactions,
+            of_transaction,
+            of_transaction_before_its_commit,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; syncs;
+            empty_store,
+            ignores_open_transactions,
+        );
+    };
+}
+
+pub(crate) use store_suite;
