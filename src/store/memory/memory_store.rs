@@ -1,6 +1,7 @@
 use crate::memory::{KeyRange, KeyWrites, MemorySnapshot, MemoryTransaction, State};
 use crate::transact::Isolation;
 use crate::{Error, Store};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -21,6 +22,17 @@ impl MemoryStore {
     /// Creates the [MemoryStore].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates the [MemoryStore] with the `values`, as of the commit with the `sequence` number.
+    ///
+    /// # Note
+    /// - It is for a store that loads an image of its entries.
+    pub(crate) fn from_values(sequence: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        Self {
+            state: RwLock::new(State::new(sequence, values)),
+            savepoints: AtomicU64::default(),
+        }
     }
 }
 

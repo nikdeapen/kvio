@@ -39,14 +39,6 @@ impl BlockFile for StoreFile {
         }
     }
 
-    async fn truncate(&self, end: BlockId) -> Result<(), Error> {
-        match self {
-            Self::Std(file) => file.truncate(end).await,
-            #[cfg(test)]
-            Self::Fault(file) => file.truncate(end).await,
-        }
-    }
-
     async fn sync(&self) -> Result<(), Error> {
         match self {
             Self::Std(file) => file.sync().await,

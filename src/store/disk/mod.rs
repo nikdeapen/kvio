@@ -6,9 +6,11 @@ mod disk_snapshot;
 mod disk_store;
 mod disk_transaction;
 
+use checkpoint::*;
 use file::*;
 use log::*;
 
+mod checkpoint;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]

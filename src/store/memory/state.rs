@@ -18,6 +18,22 @@ pub(super) struct Entry {
 }
 
 impl State {
+    //! Construction
+
+    /// Creates the [State] with the `values`, as of the commit with the `version`.
+    ///
+    /// # Note
+    /// - Each value has the `version`.
+    pub(super) fn new(version: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        let entry = |(key, value): (Vec<u8>, Vec<u8>)| (key, Entry { version, value });
+        Self {
+            version,
+            values: values.into_iter().map(entry).collect(),
+        }
+    }
+}
+
+impl State {
     //! Properties
 
     /// Gets the version of the last commit.

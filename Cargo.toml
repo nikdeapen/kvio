@@ -14,3 +14,4 @@ module_inception = "allow"
 
 [dependencies]
 crc32c = "0.6"
+getrandom = { version = "0.4", features = ["std"] }

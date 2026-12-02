@@ -32,7 +32,6 @@ impl BlockId {
     //! Properties
 
     /// Gets the block's index in the file.
-    #[cfg(test)]
     pub(crate) fn index(self) -> u64 {
         self.index
     }

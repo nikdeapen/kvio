@@ -9,12 +9,14 @@ use std::task::{Poll, Waker};
 ///
 /// # Note
 /// - A commit appends its record. A flush writes the records to new blocks, then syncs them.
+/// - Each log has its own salt, which its records' checksums start with.
 /// - A flush only writes blocks past the synced ones. So a torn write can't harm a durable record.
 /// - One task flushes at a time. The tasks that wait meanwhile share the next flush.
 /// - A failed flush fails the log for good.
 #[derive(Debug)]
 pub(crate) struct Log<F: BlockFile> {
     file: F,
+    salt: u64,
     state: Mutex<LogState>,
     failure: OnceLock<Error>,
 }
@@ -77,11 +79,11 @@ struct Batch {
 impl<F: BlockFile> Log<F> {
     //! Construction
 
-    /// Creates the [Log] in the `file`.
+    /// Creates the [Log] with the `salt` in the `file`.
     ///
     /// # Note
     /// - The durable records end at the record with the `sequence` number, before the `end` block.
-    pub(crate) fn new(file: F, end: u64, sequence: u64) -> Self {
+    pub(crate) fn new(file: F, end: u64, sequence: u64, salt: u64) -> Self {
         let state: LogState = LogState {
             appended: sequence,
             durable: sequence,
@@ -90,40 +92,41 @@ impl<F: BlockFile> Log<F> {
         };
         Self {
             file,
+            salt,
             state: Mutex::new(state),
             failure: OnceLock::new(),
         }
     }
+}
 
-    /// Opens the [Log] in the `file` from the `first` block on. Each record goes to the `replay`.
-    ///
-    /// # Note
-    /// - The file is cut off after the last record, and synced, before this returns.
-    pub(crate) async fn open(
-        file: F,
-        first: u64,
-        replay: impl FnMut(LogRecord),
-    ) -> Result<Self, Error> {
-        let (end, sequence): (u64, u64) = Self::replay(&file, first, replay).await?;
-        file.truncate(BlockId::new(end)).await?;
-        file.sync().await?;
-        Ok(Self::new(file, end, sequence))
+impl<F: BlockFile> Log<F> {
+    //! Properties
+
+    /// Gets the file.
+    pub(crate) fn file(&self) -> &F {
+        &self.file
     }
+}
 
-    /// Gives each record of the log in the `file`, from the `first` block on, to the `replay`.
+impl<F: BlockFile> Log<F> {
+    //! Replay
+
+    /// Gives each record of the log with the `salt` in the `file` to the `replay`, in order.
     ///
     /// # Note
-    /// - It gives the block after the last record, and the record's sequence number.
-    async fn replay(
+    /// - The log starts at the `first` block, with the record after the `sequence` number.
+    pub(crate) async fn replay(
         file: &F,
         first: u64,
+        salt: u64,
+        sequence: u64,
         mut replay: impl FnMut(LogRecord),
-    ) -> Result<(u64, u64), Error> {
-        let mut reader: LogReader<F> = LogReader::new(file, first).await?;
+    ) -> Result<(), Error> {
+        let mut reader: LogReader<F> = LogReader::new(file, first, salt, sequence).await?;
         while let Some(record) = reader.next_record().await? {
             replay(record);
         }
-        Ok((reader.end(), reader.sequence()))
+        Ok(())
     }
 }
 
@@ -159,7 +162,7 @@ impl<F: BlockFile> Log<F> {
         let mut state: MutexGuard<LogState> = self.state();
         debug_assert_eq!(sequence, state.appended + 1);
 
-        LogRecord::encode(&mut state.pending, sequence, ranges, keys);
+        LogRecord::encode(&mut state.pending, self.salt, sequence, ranges, keys);
         state.appended = sequence;
         Ok(())
     }
@@ -309,6 +312,9 @@ mod tests {
     use crate::disk::{StdFile, TempPath};
     use crate::store::suite::block_on;
 
+    /// The salt of the log.
+    const SALT: u64 = 0x5A17;
+
     /// Makes the written keys of a commit that sets the `key` to the `value`.
     fn set(key: &[u8], value: &[u8]) -> KeyWrites {
         let mut keys: KeyWrites = KeyWrites::default();
@@ -319,31 +325,22 @@ mod tests {
     /// Makes the record of the commit with the `sequence` number, which sets the `key`.
     fn record(sequence: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
         let mut record: Vec<u8> = Vec::default();
-        LogRecord::encode(&mut record, sequence, &[], &set(key, value));
+        LogRecord::encode(&mut record, SALT, sequence, &[], &set(key, value));
         record
     }
 
     /// Creates a log in a new file at the `path`, with no records.
     fn new_log(path: &TempPath) -> Log<StdFile> {
-        Log::new(StdFile::create(path.path()).unwrap(), 1, 0)
+        Log::new(StdFile::create(path.path()).unwrap(), 1, 0, SALT)
     }
 
-    /// Opens the log in the file at the `path`, and gives the sequence numbers of its records.
-    fn open_log(path: &TempPath) -> (Log<StdFile>, Vec<u64>) {
+    /// Replays the log in the file at the `path`, and gives the sequence numbers of its records.
+    fn replay(path: &TempPath) -> Vec<u64> {
         let file: StdFile = StdFile::open(path.path()).unwrap();
         let mut sequences: Vec<u64> = Vec::default();
         let replay = |record: LogRecord| sequences.push(record.sequence());
-        let log: Log<StdFile> = block_on(Log::open(file, 1, replay)).unwrap();
-        (log, sequences)
-    }
-
-    /// Appends the `bytes` to the file at the `path`.
-    fn append_bytes(path: &TempPath, bytes: &[u8]) {
-        let mut file: std::fs::File = std::fs::OpenOptions::new()
-            .append(true)
-            .open(path.path())
-            .unwrap();
-        std::io::Write::write_all(&mut file, bytes).unwrap();
+        block_on(Log::replay(&file, 1, SALT, 0, replay)).unwrap();
+        sequences
     }
 
     /// Reads the bytes of the file at the `path`.
@@ -410,35 +407,16 @@ mod tests {
     }
 
     #[test]
-    fn open_replays_records() {
-        let path: TempPath = TempPath::new("open_replays_records");
+    fn replay_reads_flushed_records() {
+        let path: TempPath = TempPath::new("replay_reads_flushed_records");
         let log: Log<StdFile> = new_log(&path);
         assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
         assert_eq!(block_on(log.sync()), Ok(()));
         assert_eq!(log.append(2, &[], &set(b"b", b"2")), Ok(()));
+        assert_eq!(log.append(3, &[], &set(b"c", b"3")), Ok(()));
         assert_eq!(block_on(log.sync()), Ok(()));
         drop(log);
-        let (_, sequences): (Log<StdFile>, Vec<u64>) = open_log(&path);
-        assert_eq!(sequences, [1, 2]);
-    }
-
-    #[test]
-    fn open_cuts_off_the_tail() {
-        let path: TempPath = TempPath::new("open_cuts_off_the_tail");
-        let log: Log<StdFile> = new_log(&path);
-        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
-        assert_eq!(block_on(log.sync()), Ok(()));
-        drop(log);
-        append_bytes(&path, &[0xff; BlockBuf::BLOCK_SIZE * 3 / 2]);
-        let (log, sequences): (Log<StdFile>, Vec<u64>) = open_log(&path);
-        assert_eq!(sequences, [1]);
-        assert_eq!(read(&path).len(), 2 * BlockBuf::BLOCK_SIZE);
-        assert_eq!(log.append(2, &[], &set(b"b", b"2")), Ok(()));
-        assert_eq!(block_on(log.sync()), Ok(()));
-        let records: [Vec<u8>; 1] = [record(2, b"b", b"2")];
-        assert_records(&read(&path), 2, &records);
-        drop(log);
-        assert_eq!(open_log(&path).1, [1, 2]);
+        assert_eq!(replay(&path), [1, 2, 3]);
     }
 
     #[test]

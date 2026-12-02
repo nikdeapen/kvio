@@ -24,6 +24,15 @@ impl MemorySnapshot {
     }
 }
 
+impl MemorySnapshot {
+    //! Conversion
+
+    /// Converts the snapshot into its sequence number and its copy of the entries.
+    pub(crate) fn into_parts(self) -> (u64, BTreeMap<Vec<u8>, Vec<u8>>) {
+        (self.sequence, self.values)
+    }
+}
+
 impl Snapshot for MemorySnapshot {
     fn sequence(&self) -> u64 {
         self.sequence

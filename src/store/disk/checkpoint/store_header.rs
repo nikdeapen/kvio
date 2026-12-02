@@ -1,0 +1,276 @@
+use crate::Error;
+use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding};
+
+/// The header of a store's file, which names the store's image and its log.
+///
+/// # Note
+/// - A file has two places for its header, in its first two blocks. A header's number picks one.
+/// - So a new header never overwrites the one before it, and a crash can only tear the new one.
+/// - The file's header is the whole one with the greater number.
+#[must_use]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) struct StoreHeader {
+    /// The number of the header. Each new header has the next one.
+    pub(crate) number: u64,
+
+    /// The sequence number of the last commit in the image.
+    pub(crate) sequence: u64,
+
+    /// The first block of the image.
+    pub(crate) image: BlockId,
+
+    /// The first block of the log, whose first record is the one after the image.
+    pub(crate) log: BlockId,
+
+    /// The salt of the log.
+    pub(crate) salt: u64,
+}
+
+impl StoreHeader {
+    //! Constants
+
+    /// The block after the places of the header.
+    pub(crate) const END: u64 = Self::PLACES;
+
+    /// The number of places of the header.
+    const PLACES: u64 = 2;
+
+    /// The mark at the start of a header.
+    const MARK: [u8; 4] = *b"kvio";
+
+    /// The version of the file's format.
+    const VERSION: u32 = 2;
+
+    /// The length of a header without its checksum.
+    const LEN: usize = 8 + 5 * 8;
+}
+
+impl StoreHeader {
+    //! Properties
+
+    /// Gets the block that the header goes in.
+    pub(crate) fn place(&self) -> BlockId {
+        BlockId::new(self.number % Self::PLACES)
+    }
+}
+
+impl StoreHeader {
+    //! Read & Write
+
+    /// Reads the header of the `file`.
+    ///
+    /// # Errors
+    /// - [Error::UnknownFormat] if neither place has a whole header.
+    pub(crate) async fn read(file: &impl BlockFile) -> Result<Self, Error> {
+        if file.blocks().await? < Self::PLACES {
+            return Err(Error::UnknownFormat);
+        }
+        let buffer: BlockBuf = BlockBuf::new(Self::PLACES as usize);
+        let buffer: BlockBuf = file.read(BlockId::new(0), buffer).await?;
+        let places = buffer.as_bytes().chunks_exact(BlockBuf::BLOCK_SIZE);
+        let headers = places
+            .zip(0..)
+            .filter_map(|(block, place)| Self::decode(block, place));
+        headers
+            .max_by_key(|header| header.number)
+            .ok_or(Error::UnknownFormat)
+    }
+
+    /// Writes the header to its place in the `file`, and syncs it.
+    pub(crate) async fn write(&self, file: &impl BlockFile) -> Result<(), Error> {
+        let mut buffer: BlockBuf = BlockBuf::new(1);
+        let bytes: Vec<u8> = self.encode();
+        buffer.as_bytes_mut()[..bytes.len()].copy_from_slice(&bytes);
+        file.write(self.place(), buffer).await?;
+        file.sync().await
+    }
+}
+
+impl StoreHeader {
+    //! Encoding
+
+    /// Encodes the header, then its checksum.
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes: Vec<u8> = Vec::default();
+        bytes.extend_from_slice(&Self::MARK);
+        bytes.extend_from_slice(&Self::VERSION.to_le_bytes());
+        let numbers: [u64; 5] = [
+            self.number,
+            self.sequence,
+            self.image.index(),
+            self.log.index(),
+            self.salt,
+        ];
+        for number in numbers {
+            Encoding::put_number(&mut bytes, number);
+        }
+        let checksum: u32 = crc32c::crc32c(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    /// Decodes the header in the `block` from the `place`.
+    ///
+    /// # Note
+    /// - It gives `None` unless the block has a whole header that belongs in the place.
+    fn decode(block: &[u8], place: u64) -> Option<Self> {
+        let (header, rest): (&[u8], &[u8]) = block.split_at_checked(Self::LEN)?;
+        let checksum: &[u8; 4] = rest.first_chunk()?;
+        if crc32c::crc32c(header) != u32::from_le_bytes(*checksum) {
+            return None;
+        }
+        let (start, numbers): (&[u8], &[u8]) = header.split_at(8);
+        let known: bool = start[..4] == Self::MARK && start[4..] == Self::VERSION.to_le_bytes();
+        let header: Self = Self::decode_numbers(numbers).filter(|_| known)?;
+        (header.place().index() == place).then_some(header)
+    }
+
+    /// Decodes the header's `numbers`.
+    fn decode_numbers(mut numbers: &[u8]) -> Option<Self> {
+        let mut number = || Encoding::take_number(&mut numbers);
+        Some(Self {
+            number: number()?,
+            sequence: number()?,
+            image: Self::block(number()?)?,
+            log: Self::block(number()?)?,
+            salt: number()?,
+        })
+    }
+
+    /// Gets the block with the `index`, if a file can have it.
+    fn block(index: u64) -> Option<BlockId> {
+        (index <= BlockId::MAX_INDEX).then(|| BlockId::new(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::{CrashWrite, MemoryFile};
+    use crate::store::suite::block_on;
+
+    /// Makes the header with the `number`, and other numbers that follow from it.
+    fn header(number: u64) -> StoreHeader {
+        StoreHeader {
+            number,
+            sequence: 10 * number,
+            image: BlockId::new(2 + number),
+            log: BlockId::new(3 + number),
+            salt: 0x5A17 + number,
+        }
+    }
+
+    /// Creates a file with the places of the header, and no header.
+    fn new_file() -> MemoryFile {
+        let file: MemoryFile = MemoryFile::new();
+        block_on(file.write(BlockId::new(0), BlockBuf::new(2))).unwrap();
+        block_on(file.sync()).unwrap();
+        file
+    }
+
+    /// Reads the header of the `file`.
+    fn read(file: &MemoryFile) -> Result<StoreHeader, Error> {
+        block_on(StoreHeader::read(file))
+    }
+
+    /// Writes the header to the `file`.
+    fn write(file: &MemoryFile, header: StoreHeader) {
+        block_on(header.write(file)).unwrap();
+    }
+
+    /// Writes the `bytes` to the `block` of the `file`, padded with zeros.
+    fn write_bytes(file: &MemoryFile, block: u64, bytes: &[u8]) {
+        let mut buffer: BlockBuf = BlockBuf::new(1);
+        buffer.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        block_on(file.write(BlockId::new(block), buffer)).unwrap();
+    }
+
+    #[test]
+    fn encode() {
+        let bytes: Vec<u8> = header(1).encode();
+        assert_eq!(bytes.len(), 52);
+        assert_eq!(&bytes[..8], b"kvio\x02\0\0\0");
+        assert_eq!(bytes[8..16], 1u64.to_le_bytes());
+        assert_eq!(bytes[48..], crc32c::crc32c(&bytes[..48]).to_le_bytes());
+    }
+
+    #[test]
+    fn decode_cases() {
+        let valid: Vec<u8> = header(1).encode();
+        let changed = |at: usize| -> Vec<u8> {
+            let mut bytes: Vec<u8> = valid.clone();
+            bytes[at] ^= 1;
+            bytes
+        };
+        let test_cases: &[(&str, Vec<u8>, u64, bool)] = &[
+            ("valid", valid.clone(), 1, true),
+            ("wrong place", valid.clone(), 0, false),
+            ("zeros", vec![0; 52], 0, false),
+            ("short", valid[..51].to_vec(), 1, false),
+            ("mark", changed(0), 1, false),
+            ("version", changed(4), 1, false),
+            ("number", changed(8), 1, false),
+            ("checksum", changed(48), 1, false),
+        ];
+        for (name, bytes, place, whole) in test_cases {
+            let decoded: Option<StoreHeader> = StoreHeader::decode(bytes, *place);
+            assert_eq!(decoded, whole.then(|| header(1)), "case: {name}");
+        }
+    }
+
+    #[test]
+    fn decode_a_block_past_the_max() {
+        let mut header: StoreHeader = header(0);
+        header.log = BlockId::new(BlockId::MAX_INDEX);
+        let mut bytes: Vec<u8> = header.encode();
+        assert_eq!(StoreHeader::decode(&bytes, 0), Some(header));
+        bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        let checksum: u32 = crc32c::crc32c(&bytes[..48]);
+        bytes[48..].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(StoreHeader::decode(&bytes, 0), None);
+    }
+
+    #[test]
+    fn read_the_newest() {
+        let file: MemoryFile = new_file();
+        assert_eq!(read(&file), Err(Error::UnknownFormat));
+        write(&file, header(0));
+        assert_eq!(read(&file), Ok(header(0)));
+        write(&file, header(1));
+        assert_eq!(read(&file), Ok(header(1)));
+        write(&file, header(2));
+        assert_eq!(read(&file), Ok(header(2)));
+        assert_eq!(header(2).place(), BlockId::new(0));
+    }
+
+    #[test]
+    fn read_the_older_of_a_torn_write() {
+        let file: MemoryFile = new_file();
+        write(&file, header(4));
+        write(&file, header(5));
+        write_bytes(&file, 0, &header(6).encode()[..30]);
+        assert_eq!(read(&file), Ok(header(5)));
+    }
+
+    #[test]
+    fn read_a_lost_write() {
+        let file: MemoryFile = new_file();
+        write(&file, header(0));
+        write_bytes(&file, 1, &header(1).encode());
+        let crashed: MemoryFile = file.crash(|_| CrashWrite::Lost);
+        assert_eq!(read(&crashed), Ok(header(0)));
+        assert_eq!(read(&file), Ok(header(1)));
+    }
+
+    #[test]
+    fn read_no_header() {
+        let file: MemoryFile = MemoryFile::new();
+        assert_eq!(read(&file), Err(Error::UnknownFormat));
+        write_bytes(&file, 0, &header(0).encode());
+        assert_eq!(read(&file), Err(Error::UnknownFormat));
+        write_bytes(&file, 1, b"kvio\x01\0\0\0");
+        assert_eq!(read(&file), Ok(header(0)));
+        write_bytes(&file, 0, b"kvio\x01\0\0\0");
+        assert_eq!(read(&file), Err(Error::UnknownFormat));
+    }
+}

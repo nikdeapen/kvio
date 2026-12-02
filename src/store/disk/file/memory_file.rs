@@ -9,7 +9,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 ///
 /// # Note
 /// - Only the last unsynced write to each block can survive a crash.
-/// - An unsynced truncate never survives a crash.
 /// - A block that was never written reads as zeros.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryFile {
@@ -30,9 +29,6 @@ struct Contents {
 
     /// The number of blocks.
     len: u64,
-
-    /// The fewest blocks since the last sync. The durable blocks from there on were cut off.
-    cut: u64,
 }
 
 impl MemoryFile {
@@ -69,7 +65,6 @@ impl MemoryFile {
         for (block, bytes) in &contents.written {
             crashed.add_crashed(*block, bytes, fate(*block));
         }
-        crashed.cut = crashed.durable_len;
         crashed.len = crashed.durable_len;
         Self {
             contents: Mutex::new(crashed),
@@ -99,29 +94,16 @@ impl Contents {
 
     /// Gets the bytes of the `block`, unless it was never written.
     fn block(&self, block: BlockId) -> Option<&Vec<u8>> {
-        let durable = || {
-            self.durable
-                .get(&block)
-                .filter(|_| block.index() < self.cut)
-        };
-        self.written.get(&block).or_else(durable)
+        self.written
+            .get(&block)
+            .or_else(|| self.durable.get(&block))
     }
 
-    /// Cuts the blocks off from the `end` on.
-    fn truncate(&mut self, end: u64) {
-        self.written.retain(|block, _| block.index() < end);
-        self.len = end;
-        self.cut = self.cut.min(end);
-    }
-
-    /// Makes every write and truncate durable.
+    /// Makes every write durable.
     fn sync(&mut self) {
-        let cut: u64 = self.cut;
-        self.durable.retain(|block, _| block.index() < cut);
         let written: BTreeMap<BlockId, Vec<u8>> = std::mem::take(&mut self.written);
         self.durable.extend(written);
         self.durable_len = self.len;
-        self.cut = self.len;
     }
 }
 
@@ -158,11 +140,6 @@ impl BlockFile for MemoryFile {
         Ok(buffer)
     }
 
-    async fn truncate(&self, end: BlockId) -> Result<(), Error> {
-        self.contents().truncate(end.index());
-        Ok(())
-    }
-
     async fn sync(&self) -> Result<(), Error> {
         self.contents().sync();
         Ok(())
@@ -193,11 +170,6 @@ mod tests {
     /// Writes blocks from the `first` on, each filled with its byte from the `bytes`.
     fn write(file: &MemoryFile, first: u64, bytes: &[u8]) {
         block_on(file.write(BlockId::new(first), filled(bytes))).unwrap();
-    }
-
-    /// Cuts the `file` off at the `end` block.
-    fn truncate(file: &MemoryFile, end: u64) {
-        block_on(file.truncate(BlockId::new(end))).unwrap();
     }
 
     /// Checks that the `file` is the blocks filled with their byte from the `bytes`.
@@ -241,19 +213,6 @@ mod tests {
     }
 
     #[test]
-    fn truncate_then_write() {
-        let file: MemoryFile = MemoryFile::new();
-        write(&file, 0, &[1, 2, 3]);
-        block_on(file.sync()).unwrap();
-        truncate(&file, 1);
-        assert_filled(&file, &[1]);
-        write(&file, 2, &[4]);
-        assert_filled(&file, &[1, 0, 4]);
-        block_on(file.sync()).unwrap();
-        assert_filled(&file.crash(|_| CrashWrite::Lost), &[1, 0, 4]);
-    }
-
-    #[test]
     fn crash_keeps_synced() {
         let file: MemoryFile = MemoryFile::new();
         write(&file, 0, &[1]);
@@ -269,17 +228,6 @@ mod tests {
         write(&file, 0, &[2, 2]);
         assert_filled(&file, &[2, 2]);
         assert_filled(&file.crash(|_| CrashWrite::Lost), &[1]);
-    }
-
-    #[test]
-    fn crash_loses_an_unsynced_truncate() {
-        let file: MemoryFile = MemoryFile::new();
-        write(&file, 0, &[1, 2, 3]);
-        block_on(file.sync()).unwrap();
-        truncate(&file, 1);
-        write(&file, 2, &[4]);
-        assert_filled(&file.crash(|_| CrashWrite::Lost), &[1, 2, 3]);
-        assert_filled(&file.crash(|_| CrashWrite::Kept), &[1, 2, 4]);
     }
 
     #[test]

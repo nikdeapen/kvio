@@ -1,12 +1,16 @@
+use crate::Error;
+use crate::disk::Encoding;
 use crate::memory::{KeyRange, KeyWrites};
 use std::ops::Bound;
 
 /// The record of a commit in a [Log](crate::disk::Log).
 ///
 /// # Note
-/// - A record is the length of its body, the crc32c of its body, then its body.
+/// - A record is the length of its body, the checksum of its body, then its body.
 /// - The body is the commit's sequence number, the ranges it deletes, then the keys it writes.
-/// - A list starts with its length, and so do bytes. Numbers are little-endian.
+/// - A list starts with its length. Numbers and bytes are in the [Encoding].
+/// - The checksum is the crc32c of the log's salt, then the body.
+/// - A record of another log, or bytes that a value holds, can't pass for a record without the salt.
 #[derive(Eq, PartialEq, Debug)]
 pub(crate) struct LogRecord {
     sequence: u64,
@@ -51,14 +55,28 @@ impl LogRecord {
 }
 
 impl LogRecord {
+    //! Salt
+
+    /// Makes a random salt for the records of a new log.
+    ///
+    /// # Errors
+    /// - An I/O error if the system gives no random bytes.
+    pub(crate) fn new_salt() -> Result<u64, Error> {
+        getrandom::u64().map_err(|error| Error::from(std::io::Error::from(error)))
+    }
+}
+
+impl LogRecord {
     //! Encode
 
     /// Appends the record of the commit with the `sequence` number to the `buffer`.
     ///
     /// # Note
     /// - The commit deletes the `ranges`, then writes the `keys`.
+    /// - The record is for the log with the `salt`.
     pub(crate) fn encode(
         buffer: &mut Vec<u8>,
+        salt: u64,
         sequence: u64,
         ranges: &[KeyRange],
         keys: &KeyWrites,
@@ -68,41 +86,35 @@ impl LogRecord {
         Self::encode_body(buffer, sequence, ranges, keys);
         let body: &[u8] = &buffer[start + Self::HEADER_LEN..];
         let len: u64 = body.len() as u64;
-        let checksum: u32 = crc32c::crc32c(body);
+        let checksum: u32 = Self::checksum(salt, body);
         buffer[start..start + 8].copy_from_slice(&len.to_le_bytes());
         buffer[start + 8..start + Self::HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
     }
 
+    /// Computes the checksum of the `body` of a record of the log with the `salt`.
+    fn checksum(salt: u64, body: &[u8]) -> u32 {
+        crc32c::crc32c_append(crc32c::crc32c(&salt.to_le_bytes()), body)
+    }
+
     /// Appends the body of a record to the `buffer`.
     fn encode_body(buffer: &mut Vec<u8>, sequence: u64, ranges: &[KeyRange], keys: &KeyWrites) {
-        Self::put_number(buffer, sequence);
-        Self::put_number(buffer, ranges.len() as u64);
+        Encoding::put_number(buffer, sequence);
+        Encoding::put_number(buffer, ranges.len() as u64);
         for (start, end) in ranges {
             Self::put_bound(buffer, start);
             Self::put_bound(buffer, end);
         }
-        Self::put_number(buffer, keys.len() as u64);
+        Encoding::put_number(buffer, keys.len() as u64);
         for (key, value) in keys {
-            Self::put_bytes(buffer, key);
+            Encoding::put_bytes(buffer, key);
             match value {
                 Some(value) => {
                     buffer.push(Self::SET);
-                    Self::put_bytes(buffer, value);
+                    Encoding::put_bytes(buffer, value);
                 }
                 None => buffer.push(Self::DELETED),
             }
         }
-    }
-
-    /// Appends the `number` to the `buffer`.
-    fn put_number(buffer: &mut Vec<u8>, number: u64) {
-        buffer.extend_from_slice(&number.to_le_bytes());
-    }
-
-    /// Appends the `bytes` to the `buffer`, after their length.
-    fn put_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) {
-        Self::put_number(buffer, bytes.len() as u64);
-        buffer.extend_from_slice(bytes);
     }
 
     /// Appends the `bound` to the `buffer`.
@@ -111,11 +123,11 @@ impl LogRecord {
             Bound::Unbounded => buffer.push(Self::UNBOUNDED),
             Bound::Included(key) => {
                 buffer.push(Self::INCLUDED);
-                Self::put_bytes(buffer, key);
+                Encoding::put_bytes(buffer, key);
             }
             Bound::Excluded(key) => {
                 buffer.push(Self::EXCLUDED);
-                Self::put_bytes(buffer, key);
+                Encoding::put_bytes(buffer, key);
             }
         }
     }
@@ -129,24 +141,24 @@ impl LogRecord {
     /// # Note
     /// - It gives `None` if the `bytes` are too short for a header, or the length overflows.
     pub(crate) fn record_len(mut bytes: &[u8]) -> Option<u64> {
-        Self::take_number(&mut bytes)?.checked_add(Self::HEADER_LEN as u64)
+        Encoding::take_number(&mut bytes)?.checked_add(Self::HEADER_LEN as u64)
     }
 
-    /// Decodes the `record`, which is its header then its body.
+    /// Decodes the `record` of the log with the `salt`. The record is its header then its body.
     ///
     /// # Note
     /// - It gives `None` if the record is invalid, or there are bytes after it.
-    pub(crate) fn decode(mut record: &[u8]) -> Option<Self> {
-        let len: u64 = Self::take_number(&mut record)?;
+    pub(crate) fn decode(mut record: &[u8], salt: u64) -> Option<Self> {
+        let len: u64 = Encoding::take_number(&mut record)?;
         let (checksum, body): (&[u8; 4], &[u8]) = record.split_first_chunk()?;
         let valid: bool =
-            body.len() as u64 == len && crc32c::crc32c(body) == u32::from_le_bytes(*checksum);
+            body.len() as u64 == len && Self::checksum(salt, body) == u32::from_le_bytes(*checksum);
         if valid { Self::decode_body(body) } else { None }
     }
 
     /// Decodes the `body` of a record.
     fn decode_body(mut body: &[u8]) -> Option<Self> {
-        let sequence: u64 = Self::take_number(&mut body)?;
+        let sequence: u64 = Encoding::take_number(&mut body)?;
         let ranges: Vec<KeyRange> = Self::take_list(&mut body, Self::take_range)?;
         let keys: KeyWrites = Self::take_list(&mut body, Self::take_key)?;
         body.is_empty().then_some(Self {
@@ -161,7 +173,7 @@ impl LogRecord {
         bytes: &mut &[u8],
         take: fn(&mut &[u8]) -> Option<T>,
     ) -> Option<C> {
-        let len: u64 = Self::take_number(bytes)?;
+        let len: u64 = Encoding::take_number(bytes)?;
         (0..len).map(|_| take(bytes)).collect()
     }
 
@@ -172,50 +184,31 @@ impl LogRecord {
 
     /// Takes a key and its value from the front of the `bytes`.
     fn take_key(bytes: &mut &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-        let key: Vec<u8> = Self::take_bytes(bytes)?;
-        match Self::take_tag(bytes)? {
+        let key: Vec<u8> = Encoding::take_bytes(bytes)?;
+        match Encoding::take_tag(bytes)? {
             Self::DELETED => Some((key, None)),
-            Self::SET => Some((key, Some(Self::take_bytes(bytes)?))),
+            Self::SET => Some((key, Some(Encoding::take_bytes(bytes)?))),
             _ => None,
         }
     }
 
     /// Takes a bound from the front of the `bytes`.
     fn take_bound(bytes: &mut &[u8]) -> Option<Bound<Vec<u8>>> {
-        match Self::take_tag(bytes)? {
+        match Encoding::take_tag(bytes)? {
             Self::UNBOUNDED => Some(Bound::Unbounded),
-            Self::INCLUDED => Some(Bound::Included(Self::take_bytes(bytes)?)),
-            Self::EXCLUDED => Some(Bound::Excluded(Self::take_bytes(bytes)?)),
+            Self::INCLUDED => Some(Bound::Included(Encoding::take_bytes(bytes)?)),
+            Self::EXCLUDED => Some(Bound::Excluded(Encoding::take_bytes(bytes)?)),
             _ => None,
         }
-    }
-
-    /// Takes bytes from the front of the `bytes`, after their length.
-    fn take_bytes(bytes: &mut &[u8]) -> Option<Vec<u8>> {
-        let len: usize = usize::try_from(Self::take_number(bytes)?).ok()?;
-        let (taken, rest): (&[u8], &[u8]) = bytes.split_at_checked(len)?;
-        *bytes = rest;
-        Some(taken.to_vec())
-    }
-
-    /// Takes a number from the front of the `bytes`.
-    fn take_number(bytes: &mut &[u8]) -> Option<u64> {
-        let (number, rest): (&[u8; 8], &[u8]) = bytes.split_first_chunk()?;
-        *bytes = rest;
-        Some(u64::from_le_bytes(*number))
-    }
-
-    /// Takes a tag from the front of the `bytes`.
-    fn take_tag(bytes: &mut &[u8]) -> Option<u8> {
-        let (tag, rest): (&u8, &[u8]) = bytes.split_first()?;
-        *bytes = rest;
-        Some(*tag)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The salt of the log of the records.
+    const SALT: u64 = 0x5A17;
 
     /// Makes the bytes of the `number`.
     fn number(number: u64) -> Vec<u8> {
@@ -226,7 +219,8 @@ mod tests {
     fn record(body: &[Vec<u8>]) -> Vec<u8> {
         let body: Vec<u8> = body.concat();
         let len: Vec<u8> = number(body.len() as u64);
-        let checksum: Vec<u8> = crc32c::crc32c(&body).to_le_bytes().to_vec();
+        let salted: Vec<u8> = [SALT.to_le_bytes().as_slice(), &body].concat();
+        let checksum: Vec<u8> = crc32c::crc32c(&salted).to_le_bytes().to_vec();
         [len, checksum, body].concat()
     }
 
@@ -236,7 +230,7 @@ mod tests {
         keys.insert(b"a".to_vec(), Some(b"bc".to_vec()));
         keys.insert(b"d".to_vec(), None);
         let mut buffer: Vec<u8> = Vec::default();
-        LogRecord::encode(&mut buffer, 7, &[], &keys);
+        LogRecord::encode(&mut buffer, SALT, 7, &[], &keys);
         let expected: Vec<u8> = record(&[
             number(7),
             number(0),
@@ -257,7 +251,7 @@ mod tests {
             (Bound::Unbounded, Bound::Unbounded),
         ];
         let mut buffer: Vec<u8> = Vec::default();
-        LogRecord::encode(&mut buffer, 1, &ranges, &KeyWrites::default());
+        LogRecord::encode(&mut buffer, SALT, 1, &ranges, &KeyWrites::default());
         let expected: Vec<u8> = record(&[
             number(1),
             number(2),
@@ -287,7 +281,7 @@ mod tests {
     /// Encodes the record of the commit with the `sequence` number.
     fn encode(sequence: u64, ranges: &[KeyRange], keys: &KeyWrites) -> Vec<u8> {
         let mut buffer: Vec<u8> = Vec::default();
-        LogRecord::encode(&mut buffer, sequence, ranges, keys);
+        LogRecord::encode(&mut buffer, SALT, sequence, ranges, keys);
         buffer
     }
 
@@ -308,7 +302,7 @@ mod tests {
         ];
         for (sequence, ranges, keys) in test_cases {
             let record: Vec<u8> = encode(*sequence, ranges, keys);
-            let decoded: LogRecord = LogRecord::decode(&record).unwrap();
+            let decoded: LogRecord = LogRecord::decode(&record, SALT).unwrap();
             assert_eq!(decoded.sequence(), *sequence);
             let parts: (u64, Vec<KeyRange>, KeyWrites) = (*sequence, ranges.clone(), keys.clone());
             assert_eq!(decoded.into_parts(), parts, "sequence: {sequence}");
@@ -354,8 +348,16 @@ mod tests {
             ),
         ];
         for (name, record) in test_cases {
-            assert_eq!(LogRecord::decode(record), None, "case: {name}");
+            assert_eq!(LogRecord::decode(record, SALT), None, "case: {name}");
         }
+    }
+
+    #[test]
+    fn decode_with_another_salt() {
+        let record: Vec<u8> = encode(1, &[], &keys(b"k", b"v", b"d"));
+        assert!(LogRecord::decode(&record, SALT).is_some());
+        assert_eq!(LogRecord::decode(&record, SALT + 1), None);
+        assert_eq!(LogRecord::decode(&record, 0), None);
     }
 
     #[test]
@@ -378,7 +380,7 @@ mod tests {
     #[test]
     fn encode_appends() {
         let mut buffer: Vec<u8> = b"old".to_vec();
-        LogRecord::encode(&mut buffer, 1, &[], &KeyWrites::default());
+        LogRecord::encode(&mut buffer, SALT, 1, &[], &KeyWrites::default());
         let expected: Vec<u8> = record(&[number(1), number(0), number(0)]);
         assert_eq!(&buffer[..3], b"old");
         assert_eq!(&buffer[3..], expected);

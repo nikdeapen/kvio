@@ -1,4 +1,6 @@
-use crate::disk::{BlockBuf, DiskStore, DiskTransaction, FaultFile, MemoryFile, StoreFile};
+use crate::disk::{
+    BlockBuf, DiskStore, DiskTransaction, FaultFile, MemoryFile, StoreFile, StoreHeader,
+};
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
 use crate::{Delete, DeleteRange, Direction, Error, KeyValue, Scan, Set, SetStamped, Store};
@@ -65,11 +67,18 @@ fn commit(store: &DiskStore, number: u64) -> bool {
     immediate
 }
 
-/// Syncs, or closes and opens, the `store` in the `file` after the commit with the `number`.
+/// Syncs, or reopens, the `store` in the `file` after the commit with the `number`.
 ///
 /// # Note
 /// - It gives the store, and whether it synced.
+/// - One reopen drops the store, so the open replays the log and writes an image.
+/// - Another reopen closes the store, so the open only reads the image.
 fn after_commit(store: DiskStore, file: &FaultFile, number: u64) -> (DiskStore, bool) {
+    if number == COMMITS / 3 {
+        assert_eq!(block_on(store.sync()), Ok(()));
+        drop(store);
+        return (open(file).unwrap(), true);
+    }
     if number == COMMITS / 2 {
         assert_eq!(block_on(store.close()), Ok(()));
         return (open(file).unwrap(), true);
@@ -141,13 +150,41 @@ fn check_goes_on(store: DiskStore, file: &FaultFile, case: &str) {
     assert_eq!(entries(&store), expected, "{case}");
 }
 
+/// Checks that a crash at each op of the open of the `crashed` file keeps the store it opens.
+///
+/// # Note
+/// - An open after a crash writes an image, so a crash can come in the middle of it.
+fn check_crashed_opens(crashed: MemoryFile, case: &str) {
+    let file: FaultFile = FaultFile::over(crashed);
+    let copy: FaultFile = FaultFile::over(file.crash(0));
+    let store: DiskStore = match open(&copy) {
+        Err(Error::UnknownFormat) => return,
+        opened => opened.unwrap(),
+    };
+    let expected: (u64, Vec<KeyValue>) = (store.sequence(), entries(&store));
+    for op in 0..copy.ops() {
+        for seed in SEEDS {
+            let copy: FaultFile = FaultFile::over(file.crash(0));
+            copy.crash_before(op, seed);
+            drop(open(&copy).unwrap());
+            let crashed: FaultFile = FaultFile::over(copy.take_crashed().unwrap());
+            let store: DiskStore = open(&crashed).unwrap();
+            let opened: (u64, Vec<KeyValue>) = (store.sequence(), entries(&store));
+            assert_eq!(opened, expected, "{case}, op: {op}, seed: {seed}");
+        }
+    }
+}
+
+/// Counts the writes and syncs of a run without a crash.
+fn ops_of_a_run() -> u64 {
+    let file: FaultFile = FaultFile::new();
+    run(&file, u64::MAX);
+    file.ops()
+}
+
 #[test]
 fn crash_before_each_write_and_sync() {
-    let ops: u64 = {
-        let file: FaultFile = FaultFile::new();
-        run(&file, u64::MAX);
-        file.ops()
-    };
+    let ops: u64 = ops_of_a_run();
     assert!(ops > COMMITS);
     for crash in 0..ops {
         for seed in SEEDS {
@@ -161,6 +198,19 @@ fn crash_before_each_write_and_sync() {
                 durable,
                 &format!("crash: {crash}, seed: {seed}"),
             );
+        }
+    }
+}
+
+#[test]
+fn crash_while_opening_after_a_crash() {
+    for crash in 0..ops_of_a_run() {
+        for seed in 0..4 {
+            let file: FaultFile = FaultFile::new();
+            file.crash_before(crash, seed);
+            run(&file, crash);
+            let crashed: MemoryFile = file.take_crashed().unwrap();
+            check_crashed_opens(crashed, &format!("crash: {crash}, seed: {seed}"));
         }
     }
 }
@@ -182,5 +232,5 @@ fn block_value_fills_a_block() {
     assert_eq!(block_on(store.set(b"k", &[1; BLOCK_VALUE])), Ok(()));
     assert_eq!(block_on(store.set(b"k", &[1; BLOCK_VALUE + 1])), Ok(()));
     let blocks: u64 = block_on(crate::disk::BlockFile::blocks(&file)).unwrap();
-    assert_eq!(blocks, 1 + 1 + 2);
+    assert_eq!(blocks, StoreHeader::END + 1 + 1 + 2);
 }
