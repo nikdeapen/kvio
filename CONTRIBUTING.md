@@ -21,6 +21,7 @@ The tag denotes the section of the codebase the commit is relevant to.
 - `[store]`: the key-value store interface and shared utilities.
 - `[store/suite]`: the store's shared test suite.
 - `[store/memory]`: the in-memory key-value store.
+- `[store/disk]`: the on-disk key-value store.
 
 ## Checks
 

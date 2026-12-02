@@ -1,4 +1,4 @@
-use crate::memory::{Entry, MemoryStore, Reads, State, Writes};
+use crate::memory::{Entry, KeyRange, KeyWrites, MemoryStore, Reads, State, Writes};
 use crate::transact::{Durability, Isolation, Savepoint, Transaction};
 use crate::{
     Bounds, Buffers, CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany,
@@ -200,6 +200,35 @@ impl MemoryTransaction<'_> {
     }
 }
 
+impl MemoryTransaction<'_> {
+    //! Commit
+
+    /// Commits the transaction, and hands its writes to the `log` before they apply.
+    ///
+    /// # Note
+    /// - A commit that wrote nothing isn't logged, and gets the sequence number it saw last.
+    ///
+    /// # Errors
+    /// - [Error::Conflict] if it conflicts with another transaction.
+    /// - The error of the `log`, in which case the commit doesn't happen.
+    pub(crate) fn commit_logged(
+        self,
+        log: impl FnOnce(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
+    ) -> Result<u64, Error> {
+        let access: AccessSet = self
+            .access
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if access.writes.is_empty() {
+            return Ok(access.version);
+        }
+        let mut state: RwLockWriteGuard<State> = self.store.write();
+        state.validate(access.version, &access.reads)?;
+        state.apply(access.writes, log)?;
+        Ok(state.version())
+    }
+}
+
 impl Get for MemoryTransaction<'_> {
     async fn get_into(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
         self.read(key, |bytes| Buffers::set_bytes(value, bytes))
@@ -328,16 +357,6 @@ impl Transaction for MemoryTransaction<'_> {
     }
 
     async fn commit_with_durability(self, _durability: Durability) -> Result<u64, Error> {
-        let access: AccessSet = self
-            .access
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        if access.writes.is_empty() {
-            return Ok(access.version);
-        }
-        let mut state: RwLockWriteGuard<State> = self.store.write();
-        state.validate(access.version, &access.reads)?;
-        state.apply(access.writes);
-        Ok(state.version())
+        self.commit_logged(|_, _, _| Ok(()))
     }
 }

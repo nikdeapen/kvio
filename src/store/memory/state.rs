@@ -73,13 +73,32 @@ impl State {
 impl State {
     //! Commit
 
-    /// Applies the `writes` as one commit.
-    pub(super) fn apply(&mut self, writes: Writes) {
+    /// Applies the `writes` as one commit, once the `log` takes them.
+    ///
+    /// # Note
+    /// - The `log` gets the commit's sequence number, its deleted ranges and its written keys.
+    ///
+    /// # Errors
+    /// - The error of the `log`, in which case the commit doesn't happen.
+    pub(super) fn apply(
+        &mut self,
+        writes: Writes,
+        log: impl FnOnce(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if writes.is_empty() {
-            return;
+            return Ok(());
         }
-        self.version += 1;
-        let (ranges, keys): (Vec<KeyRange>, KeyWrites) = writes.into_parts(self.version);
+        let sequence: u64 = self.version + 1;
+        let (ranges, keys): (Vec<KeyRange>, KeyWrites) = writes.into_parts(sequence);
+        log(sequence, &ranges, &keys)?;
+        self.version = sequence;
+        self.delete_ranges(ranges);
+        self.write_keys(keys);
+        Ok(())
+    }
+
+    /// Deletes the keys in each of the `ranges`.
+    fn delete_ranges(&mut self, ranges: Vec<KeyRange>) {
         for (start, end) in ranges {
             let start: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
             let end: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
@@ -89,6 +108,10 @@ impl State {
                 self.values.remove(&key);
             }
         }
+    }
+
+    /// Writes each of the `keys` at the current version. A key without a value is deleted.
+    fn write_keys(&mut self, keys: KeyWrites) {
         for (key, value) in keys {
             match value {
                 Some(value) => {

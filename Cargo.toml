@@ -11,3 +11,6 @@ license = "MIT"
 
 [lints.clippy]
 module_inception = "allow"
+
+[dependencies]
+crc32c = "0.6"

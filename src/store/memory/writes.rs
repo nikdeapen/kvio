@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
 
 /// The bounds of a range of keys.
-pub(super) type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+pub(crate) type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 /// The value written to each key. A deleted key has no value.
-pub(super) type KeyWrites = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+pub(crate) type KeyWrites = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// What a [MemoryTransaction](crate::memory::MemoryTransaction) wrote, to apply on commit.
 ///
