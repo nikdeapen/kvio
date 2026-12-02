@@ -10,6 +10,7 @@ pub use read::*;
 pub use scan::*;
 pub use scan_keys::*;
 pub use set::*;
+pub use snapshot::*;
 pub use store::*;
 pub use write::*;
 
@@ -25,5 +26,6 @@ mod read;
 mod scan;
 mod scan_keys;
 mod set;
+mod snapshot;
 mod store;
 mod write;

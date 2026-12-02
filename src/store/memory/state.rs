@@ -30,6 +30,14 @@ impl State {
         self.values.get(key)
     }
 
+    /// Gets a copy of every key with its value.
+    pub(super) fn entries(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        self.values
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.value.clone()))
+            .collect()
+    }
+
     /// Gets the entries between the `start` and the `end`, in key order.
     ///
     /// # Panics

@@ -1,6 +1,7 @@
 use crate::transact::{Isolation, Transaction};
 use crate::{
     CountRange, Delete, Direction, Error, Exists, Get, GetMany, KeyValue, Scan, ScanKeys, Set,
+    Snapshot,
 };
 use std::ops::Bound;
 
@@ -17,6 +18,11 @@ pub trait Store: Sync {
     where
         Self: 'a;
 
+    /// A view of the store as it was at one moment.
+    type Snapshot<'a>: Snapshot
+    where
+        Self: 'a;
+
     /// Begins a transaction with `Serializable` isolation.
     fn begin(&self) -> Self::Transaction<'_> {
         self.begin_with_isolation(Isolation::Serializable)
@@ -24,6 +30,13 @@ pub trait Store: Sync {
 
     /// Begins a transaction with the `isolation`.
     fn begin_with_isolation(&self, isolation: Isolation) -> Self::Transaction<'_>;
+
+    /// Takes a snapshot of the store as it is now.
+    ///
+    /// # Note
+    /// - It sees every commit that ended before it was taken, and none that started after.
+    /// - It never conflicts with a commit.
+    fn snapshot(&self) -> Self::Snapshot<'_>;
 
     /// Gets the sequence number of the last commit.
     fn sequence(&self) -> u64;

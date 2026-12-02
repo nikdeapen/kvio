@@ -83,3 +83,13 @@ pub(crate) fn ignores_keys_outside_range<S: Store>(store: &S) {
     assert_eq!(block_on(transaction.set(b"x", b"x")), Ok(()));
     assert!(block_on(transaction.commit()).is_ok());
 }
+
+pub(crate) fn snapshot_keeps_count<S: Store>(store: &S) {
+    set_four(store);
+    let snapshot: S::Snapshot<'_> = store.snapshot();
+    assert_eq!(block_on(store.delete(b"a")), Ok(()));
+    assert_eq!(block_on(store.delete(b"b")), Ok(()));
+    assert_eq!(block_on(store.set(b"e", b"e")), Ok(()));
+    assert_eq!(count_all(&snapshot), Ok(4));
+    assert_eq!(count_all(store), Ok(3));
+}

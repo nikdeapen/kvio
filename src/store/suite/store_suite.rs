@@ -43,6 +43,7 @@ macro_rules! store_suite {
             scan_keys_into_replaces,
             scan_keys_into_reuses_allocations,
             in_transaction,
+            on_snapshot,
         );
         $crate::store::suite::store_suite!(
             @topic $new; get_many;
@@ -55,6 +56,7 @@ macro_rules! store_suite {
             missing_read_conflicts,
             ignores_other_keys,
             is_consistent_with_earlier_reads,
+            snapshot_keeps_values,
         );
         $crate::store::suite::store_suite!(
             @topic $new; exists;
@@ -66,6 +68,7 @@ macro_rules! store_suite {
             set_conflicts,
             delete_conflicts,
             ignores_other_keys,
+            snapshot_keeps_keys,
         );
         $crate::store::suite::store_suite!(
             @topic $new; transactions;
@@ -90,6 +93,11 @@ macro_rules! store_suite {
             @topic $new; sequences;
             commits_increase,
             deferred_commits_increase,
+            store_writes_increase,
+            read_only_commit,
+            snapshot_has_last_commit,
+            snapshot_before_commit,
+            of_store,
             of_store_ignores_open_transactions,
             of_transaction,
             of_transaction_before_its_commit,
@@ -132,6 +140,7 @@ macro_rules! store_suite {
             delete_conflicts,
             ignores_keys_outside_range,
             ignores_keys_past_limit,
+            snapshot_keeps_keys,
         );
         $crate::store::suite::store_suite!(
             @topic $new; count_ranges;
@@ -142,10 +151,22 @@ macro_rules! store_suite {
             insert_conflicts,
             delete_conflicts,
             ignores_keys_outside_range,
+            snapshot_keeps_count,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; snapshots;
+            of_empty_store,
+            keeps_old_values,
+            hides_open_transactions,
+            are_separate,
+            scan_bounds_and_limit,
+            scan_reverse,
+            copies_in_pages,
         );
         $crate::store::suite::store_suite!(
             @topic $new; syncs;
             empty_store,
+            keeps_commits,
             ignores_open_transactions,
         );
     };

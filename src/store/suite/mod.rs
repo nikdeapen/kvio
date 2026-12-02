@@ -14,5 +14,6 @@ pub(crate) mod keys;
 pub(crate) mod scan_keys;
 pub(crate) mod scans;
 pub(crate) mod sequences;
+pub(crate) mod snapshots;
 pub(crate) mod syncs;
 pub(crate) mod transactions;

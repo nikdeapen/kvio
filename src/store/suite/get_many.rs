@@ -96,3 +96,20 @@ pub(crate) fn is_consistent_with_earlier_reads<S: Store>(store: &S) {
         Ok(got) => assert_eq!(got, values(&[Some("2"), Some("3")])),
     }
 }
+
+pub(crate) fn snapshot_keeps_values<S: Store>(store: &S) {
+    set_three(store);
+    let snapshot: S::Snapshot<'_> = store.snapshot();
+    assert_eq!(block_on(store.set(b"a", b"new")), Ok(()));
+    assert_eq!(block_on(store.delete(b"b")), Ok(()));
+    assert_eq!(block_on(store.set(b"d", b"4")), Ok(()));
+    let got: Result<Vec<Option<Vec<u8>>>, Error> =
+        block_on(snapshot.get_many(&[b"a", b"b", b"c", b"d"]));
+    assert_eq!(got, Ok(values(&[Some("1"), Some("2"), Some("3"), None])));
+    let stored: Result<Vec<Option<Vec<u8>>>, Error> =
+        block_on(store.get_many(&[b"a", b"b", b"c", b"d"]));
+    assert_eq!(
+        stored,
+        Ok(values(&[Some("new"), None, Some("3"), Some("4")]))
+    );
+}

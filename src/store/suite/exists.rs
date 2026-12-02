@@ -60,3 +60,12 @@ pub(crate) fn ignores_other_keys<S: Store>(store: &S) {
     assert_eq!(block_on(transaction.set(b"other", b"value")), Ok(()));
     assert!(block_on(transaction.commit()).is_ok());
 }
+
+pub(crate) fn snapshot_keeps_keys<S: Store>(store: &S) {
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    let snapshot: S::Snapshot<'_> = store.snapshot();
+    assert_eq!(block_on(store.delete(b"a")), Ok(()));
+    assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
+    assert_eq!(block_on(snapshot.exists(b"a")), Ok(true));
+    assert_eq!(block_on(snapshot.exists(b"b")), Ok(false));
+}

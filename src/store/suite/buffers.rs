@@ -180,3 +180,30 @@ pub(crate) fn in_transaction<S: Store>(store: &S) {
     assert_eq!(filled, Ok(()));
     assert_eq!(scanned, keys(&["d", "c"]));
 }
+
+pub(crate) fn on_snapshot<S: Store>(store: &S) {
+    set_three(store);
+    let all: Bound<&[u8]> = Bound::Unbounded;
+    let snapshot: S::Snapshot<'_> = store.snapshot();
+    assert_eq!(block_on(store.delete(b"a")), Ok(()));
+    assert_eq!(block_on(store.set(b"d", b"4")), Ok(()));
+    let mut value: Vec<u8> = b"old".to_vec();
+    assert_eq!(block_on(snapshot.get_into(b"a", &mut value)), Ok(true));
+    assert_eq!(value, b"1");
+    assert_eq!(block_on(snapshot.get_into(b"d", &mut value)), Ok(false));
+    assert_eq!(value, b"");
+    let mut got: Vec<Option<Vec<u8>>> = values(&[Some("old")]);
+    let filled: Result<(), Error> = block_on(snapshot.get_many_into(&[b"a", b"d"], &mut got));
+    assert_eq!(filled, Ok(()));
+    assert_eq!(got, values(&[Some("1"), None]));
+    let mut entries: Vec<KeyValue> = key_values(&[("old", "old")]);
+    let filled: Result<(), Error> =
+        block_on(snapshot.scan_into(all, all, Direction::Reverse, 2, &mut entries));
+    assert_eq!(filled, Ok(()));
+    assert_eq!(entries, key_values(&[("c", "3"), ("b", "2")]));
+    let mut scanned: Vec<Vec<u8>> = keys(&["old"]);
+    let filled: Result<(), Error> =
+        block_on(snapshot.scan_keys_into(all, all, Direction::Forward, 10, &mut scanned));
+    assert_eq!(filled, Ok(()));
+    assert_eq!(scanned, keys(&["a", "b", "c"]));
+}

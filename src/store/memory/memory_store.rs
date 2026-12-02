@@ -1,4 +1,4 @@
-use crate::memory::{MemoryTransaction, State};
+use crate::memory::{MemorySnapshot, MemoryTransaction, State};
 use crate::transact::Isolation;
 use crate::{Error, Store};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -38,11 +38,17 @@ impl MemoryStore {
 
 impl Store for MemoryStore {
     type Transaction<'a> = MemoryTransaction<'a>;
+    type Snapshot<'a> = MemorySnapshot;
 
     fn begin_with_isolation(&self, isolation: Isolation) -> MemoryTransaction<'_> {
         match isolation {
             Isolation::Serializable => MemoryTransaction::new(self, isolation),
         }
+    }
+
+    fn snapshot(&self) -> MemorySnapshot {
+        let state: RwLockReadGuard<State> = self.read();
+        MemorySnapshot::new(state.version(), state.entries())
     }
 
     fn sequence(&self) -> u64 {
