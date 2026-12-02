@@ -1,4 +1,4 @@
-use crate::transact::{Durability, Isolation};
+use crate::transact::{Durability, Isolation, Savepoint};
 use crate::{Error, Read, Write};
 
 /// A transaction on a [Store](crate::Store).
@@ -17,6 +17,19 @@ pub trait Transaction: Read + Write + Send + Sync {
 
     /// Gets the sequence number of the last commit it saw.
     fn sequence(&self) -> u64;
+
+    /// Makes a savepoint of the writes so far.
+    fn savepoint(&self) -> impl Future<Output = Result<Savepoint, Error>> + Send;
+
+    /// Discards the writes made after the `savepoint`.
+    ///
+    /// # Note
+    /// - The savepoints made after it are gone. It stays, and can be rolled back to again.
+    /// - The reads made after it still count: a change to what they read still conflicts.
+    ///
+    /// # Errors
+    /// - [Error::UnknownSavepoint] if the savepoint isn't in the transaction.
+    fn rollback_to(&self, savepoint: Savepoint) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Commits the transaction with `Immediate` durability and gives its sequence number.
     ///

@@ -13,7 +13,7 @@ pub(super) type KeyWrites = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 /// # Note
 /// - A written key is newer than every deleted range that holds it.
 /// - A stamped key isn't known until the commit, so it is kept apart from the written keys.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Writes {
     keys: KeyWrites,
     ranges: Vec<KeyRange>,
@@ -21,7 +21,7 @@ pub(super) struct Writes {
 }
 
 /// The set of a key that holds the sequence number of the commit.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StampedWrite {
     prefix: Vec<u8>,
     suffix: Vec<u8>,

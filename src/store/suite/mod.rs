@@ -12,6 +12,7 @@ pub(crate) mod delete_ranges;
 pub(crate) mod exists;
 pub(crate) mod get_many;
 pub(crate) mod keys;
+pub(crate) mod savepoints;
 pub(crate) mod scan_keys;
 pub(crate) mod scans;
 pub(crate) mod sequences;

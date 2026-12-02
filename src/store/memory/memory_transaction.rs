@@ -1,5 +1,5 @@
 use crate::memory::{Entry, MemoryStore, Reads, State, Writes};
-use crate::transact::{Durability, Isolation, Transaction};
+use crate::transact::{Durability, Isolation, Savepoint, Transaction};
 use crate::{
     Bounds, Buffers, CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany,
     KeyValue, Scan, ScanKeys, Set, SetStamped,
@@ -27,6 +27,9 @@ struct AccessSet {
 
     reads: Reads,
     writes: Writes,
+
+    /// Each savepoint with the writes as they were when it was made, oldest first.
+    savepoints: Vec<(Savepoint, Writes)>,
 }
 
 /// What a merge of the committed entries and the written keys gave.
@@ -302,6 +305,26 @@ impl Transaction for MemoryTransaction<'_> {
 
     fn sequence(&self) -> u64 {
         self.access().version
+    }
+
+    async fn savepoint(&self) -> Result<Savepoint, Error> {
+        let mut access: MutexGuard<AccessSet> = self.access();
+        let savepoint: Savepoint = Savepoint::new(self.store.next_savepoint_id());
+        let writes: Writes = access.writes.clone();
+        access.savepoints.push((savepoint, writes));
+        Ok(savepoint)
+    }
+
+    async fn rollback_to(&self, savepoint: Savepoint) -> Result<(), Error> {
+        let mut access: MutexGuard<AccessSet> = self.access();
+        let index: usize = access
+            .savepoints
+            .iter()
+            .position(|(saved, _)| *saved == savepoint)
+            .ok_or(Error::UnknownSavepoint)?;
+        access.savepoints.truncate(index + 1);
+        access.writes = access.savepoints[index].1.clone();
+        Ok(())
     }
 
     async fn commit_with_durability(self, _durability: Durability) -> Result<u64, Error> {

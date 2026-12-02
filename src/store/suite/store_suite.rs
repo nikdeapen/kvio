@@ -198,6 +198,19 @@ macro_rules! store_suite {
             on_the_store,
         );
         $crate::store::suite::store_suite!(
+            @topic $new; savepoints;
+            rollback_discards_later_writes,
+            rollback_without_later_writes,
+            writes_after_rollback,
+            rollback_again,
+            nested,
+            rollback_removes_later_savepoints,
+            savepoint_of_another_transaction,
+            range_delete_rolls_back,
+            stamped_set_rolls_back,
+            reads_still_conflict,
+        );
+        $crate::store::suite::store_suite!(
             @topic $new; syncs;
             empty_store,
             keeps_commits,

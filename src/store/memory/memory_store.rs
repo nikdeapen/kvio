@@ -1,6 +1,7 @@
 use crate::memory::{MemorySnapshot, MemoryTransaction, State};
 use crate::transact::Isolation;
 use crate::{Error, Store};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// A key-value store held in memory.
@@ -11,6 +12,7 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     state: RwLock<State>,
+    savepoints: AtomicU64,
 }
 
 impl MemoryStore {
@@ -33,6 +35,15 @@ impl MemoryStore {
     /// Locks the state for writing.
     pub(super) fn write(&self) -> RwLockWriteGuard<'_, State> {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl MemoryStore {
+    //! Savepoints
+
+    /// Makes the id of a new savepoint. No two savepoints of the store share an id.
+    pub(super) fn next_savepoint_id(&self) -> u64 {
+        self.savepoints.fetch_add(1, Ordering::Relaxed)
     }
 }
 
