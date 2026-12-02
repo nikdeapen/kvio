@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// A block file in memory for tests, with faults that a test stages.
 ///
 /// # Note
-/// - Writes and syncs can be made to fail. Writes can be made to never finish.
-/// - A crash can be staged before any write or sync.
+/// - Writes, truncates and syncs can be made to fail. Writes can be made to never finish.
+/// - A crash can be staged before any write, truncate or sync.
 /// - The test gets the file as the staged crash left it, and the file itself goes on.
 /// - A clone is the same file, so a test keeps one to stage faults.
 #[derive(Clone, Debug)]
@@ -25,7 +25,7 @@ struct Shared {
 /// The faults of a [FaultFile].
 #[derive(Debug, Default)]
 struct Faults {
-    /// The number of writes and syncs so far.
+    /// The number of writes, truncates and syncs so far.
     ops: u64,
 
     /// The number of the op that fails, with every one after it.
@@ -84,7 +84,7 @@ impl FaultFile {
 impl FaultFile {
     //! Properties
 
-    /// Gets the number of writes and syncs so far.
+    /// Gets the number of writes, truncates and syncs so far.
     pub(crate) fn ops(&self) -> u64 {
         self.faults().ops
     }
@@ -98,7 +98,7 @@ impl FaultFile {
 impl FaultFile {
     //! Faults
 
-    /// Makes the write or sync with the number `op` fail, and every one after it.
+    /// Makes the write, truncate or sync with the number `op` fail, and every one after it.
     pub(crate) fn fail_from(&self, op: u64) {
         self.faults().failing_from = Some(op);
     }
@@ -112,7 +112,7 @@ impl FaultFile {
 impl FaultFile {
     //! Crash
 
-    /// Stages a crash right before the write or sync with the number `op`.
+    /// Stages a crash right before the write, truncate or sync with the number `op`.
     ///
     /// # Note
     /// - The `seed` picks what becomes of each unsynced write, as [FaultFile::crash] has it.
@@ -142,7 +142,7 @@ impl FaultFile {
         })
     }
 
-    /// Counts a write or sync, after the staged crash if it comes before it.
+    /// Counts a write, truncate or sync, after the staged crash if it comes before it.
     ///
     /// # Errors
     /// - [FaultFile::FAILED] if the op fails.
@@ -177,6 +177,11 @@ impl BlockFile for FaultFile {
         }
         self.add_op()?;
         self.shared.file.write(first, buffer).await
+    }
+
+    async fn truncate(&self, end: BlockId) -> Result<(), Error> {
+        self.add_op()?;
+        self.shared.file.truncate(end).await
     }
 
     async fn sync(&self) -> Result<(), Error> {
@@ -263,11 +268,15 @@ mod tests {
             block_on(file.write(BlockId::new(0), buffer)).err(),
             Some(FaultFile::FAILED)
         );
+        assert_eq!(
+            block_on(file.truncate(BlockId::new(0))),
+            Err(FaultFile::FAILED)
+        );
         assert_eq!(block_on(file.sync()), Err(FaultFile::FAILED));
         assert_eq!(first_bytes(&file, 1), [Some(1)]);
         file.fail_from(u64::MAX);
         write(&file, 0, 3);
-        assert_eq!(file.ops(), 5);
+        assert_eq!(file.ops(), 6);
         assert_eq!(first_bytes(&file.crash(0), 1), [Some(1)]);
     }
 

@@ -1,13 +1,15 @@
 use crate::Error;
-use crate::disk::{BlockBuf, BlockFile, BlockId, LogRecord};
+use crate::disk::{BlockBuf, BlockFile, BlockId, LogRecord, LogSegment};
 
 /// Reads the records of a [Log](crate::disk::Log) from its file, in order.
 ///
 /// # Note
+/// - The blocks of records of the log's segments follow each other, as if they were in a row.
 /// - A flush starts at a block. Its records follow each other, then zeros pad its last block.
 /// - An invalid record ends its block. The log goes on at the next block if it starts a record.
 /// - A record that isn't the next in the sequence, or isn't of the log's salt, is invalid.
 /// - The log ends at an invalid record at the start of a block.
+/// - It also ends at a segment without a whole header, or past the end of the file.
 pub(crate) struct LogReader<'a, F: BlockFile> {
     file: &'a F,
     salt: u64,
@@ -15,13 +17,16 @@ pub(crate) struct LogReader<'a, F: BlockFile> {
     /// The number of whole blocks in the file.
     blocks: u64,
 
-    /// The bytes read from the `start` block on.
+    /// The first block of each segment whose header was read, then of the next segment.
+    segments: Vec<BlockId>,
+
+    /// The bytes read from the `start` block of records on.
     bytes: Vec<u8>,
 
-    /// The block of the first of the `bytes`.
+    /// The block of records of the first of the `bytes`, counted over the log's segments.
     start: u64,
 
-    /// The byte offset of the next record.
+    /// The byte offset of the next record, counted over the log's blocks of records.
     offset: u64,
 
     /// The sequence number of the last record read.
@@ -31,7 +36,7 @@ pub(crate) struct LogReader<'a, F: BlockFile> {
 impl<F: BlockFile> LogReader<'_, F> {
     //! Constants
 
-    /// The fewest blocks a read reads, unless the file ends first.
+    /// The fewest blocks a read reads, unless its segment or the file ends first.
     const CHUNK: u64 = 256;
 
     /// The size of a block.
@@ -41,13 +46,14 @@ impl<F: BlockFile> LogReader<'_, F> {
 impl<'a, F: BlockFile> LogReader<'a, F> {
     //! Construction
 
-    /// Creates the [LogReader] of the log with the `salt` in the `file`, from the `first` block on.
+    /// Creates the [LogReader] of the log with the `salt` in the `file`.
     ///
     /// # Note
+    /// - The log's first segment starts at the `first` block.
     /// - The log's first record is the one after the `sequence` number.
     pub(crate) async fn new(
         file: &'a F,
-        first: u64,
+        first: BlockId,
         salt: u64,
         sequence: u64,
     ) -> Result<Self, Error> {
@@ -55,11 +61,24 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
             file,
             salt,
             blocks: file.blocks().await?,
+            segments: vec![first],
             bytes: Vec::default(),
-            start: first,
-            offset: first * Self::BLOCK_SIZE,
+            start: 0,
+            offset: 0,
             sequence,
         })
+    }
+}
+
+impl<F: BlockFile> LogReader<'_, F> {
+    //! Conversion
+
+    /// Converts the reader into the first block of each segment it found.
+    ///
+    /// # Note
+    /// - They are the segments whose header it read, then the segment the last of them names.
+    pub(crate) fn into_segments(self) -> Vec<BlockId> {
+        self.segments
     }
 }
 
@@ -107,14 +126,16 @@ impl<F: BlockFile> LogReader<'_, F> {
 impl<F: BlockFile> LogReader<'_, F> {
     //! Bytes
 
-    /// Gets the `len` bytes from the offset on, or `None` if the file ends first.
+    /// Gets the `len` bytes from the offset on, or `None` if the log's blocks end first.
     async fn bytes(&mut self, len: u64) -> Result<Option<&[u8]>, Error> {
         let end: Option<u64> = self.offset.checked_add(len);
-        let Some(end) = end.filter(|end| *end <= self.blocks * Self::BLOCK_SIZE) else {
+        let Some(end) = end.filter(|end| end.div_ceil(Self::BLOCK_SIZE) <= self.blocks) else {
             return Ok(None);
         };
         self.discard_before(self.offset / Self::BLOCK_SIZE);
-        self.read_to(end.div_ceil(Self::BLOCK_SIZE)).await?;
+        if !self.read_to(end.div_ceil(Self::BLOCK_SIZE)).await? {
+            return Ok(None);
+        }
         let start: usize = (self.offset - self.start * Self::BLOCK_SIZE) as usize;
         Ok(Some(&self.bytes[start..start + len as usize]))
     }
@@ -132,17 +153,70 @@ impl<F: BlockFile> LogReader<'_, F> {
         self.start = block;
     }
 
-    /// Reads the blocks before the `end` block, unless they were read.
-    async fn read_to(&mut self, end: u64) -> Result<(), Error> {
-        let first: u64 = self.start + self.bytes.len() as u64 / Self::BLOCK_SIZE;
-        if end <= first {
-            return Ok(());
+    /// Reads the blocks of records before the `end` one, unless they were read.
+    ///
+    /// # Note
+    /// - It gives whether the log has them.
+    async fn read_to(&mut self, end: u64) -> Result<bool, Error> {
+        let mut first: u64 = self.start + self.bytes.len() as u64 / Self::BLOCK_SIZE;
+        while first < end {
+            match self.read_at(first).await? {
+                Some(count) => first += count,
+                None => return Ok(false),
+            }
         }
-        let blocks: u64 = (end - first).max(Self::CHUNK).min(self.blocks - first);
-        let buffer: BlockBuf = BlockBuf::new(blocks as usize);
-        let buffer: BlockBuf = self.file.read(BlockId::new(first), buffer).await?;
+        Ok(true)
+    }
+
+    /// Reads blocks of records from the `first` on, up to the end of its segment.
+    ///
+    /// # Note
+    /// - It gives the number of blocks read, or `None` if the log doesn't have the first one.
+    async fn read_at(&mut self, first: u64) -> Result<Option<u64>, Error> {
+        let (number, at): (u64, u64) = (
+            first / LogSegment::RECORD_BLOCKS,
+            first % LogSegment::RECORD_BLOCKS,
+        );
+        let Some(segment) = self.segment(number).await? else {
+            return Ok(None);
+        };
+        let block: u64 = segment.index() + 1 + at;
+        let count: u64 = (LogSegment::RECORD_BLOCKS - at)
+            .min(Self::CHUNK)
+            .min(self.blocks.saturating_sub(block));
+        if count == 0 {
+            return Ok(None);
+        }
+        let buffer: BlockBuf = BlockBuf::new(count as usize);
+        let buffer: BlockBuf = self.file.read(BlockId::new(block), buffer).await?;
         self.bytes.extend_from_slice(buffer.as_bytes());
-        Ok(())
+        Ok(Some(count))
+    }
+
+    /// Gets the first block of the segment with the `number`, reading its header if it wasn't read.
+    ///
+    /// # Note
+    /// - It gives `None` if the segment doesn't have a whole header of the log.
+    ///
+    /// # Panics
+    /// - If a segment before it doesn't have its header read.
+    async fn segment(&mut self, number: u64) -> Result<Option<BlockId>, Error> {
+        let read: u64 = self.segments.len() as u64 - 1;
+        debug_assert!(number <= read);
+
+        let segment: BlockId = self.segments[number as usize];
+        if number < read {
+            return Ok(Some(segment));
+        }
+        if segment.index() >= self.blocks {
+            return Ok(None);
+        }
+        let block: BlockBuf = self.file.read(segment, BlockBuf::new(1)).await?;
+        let Some(header) = LogSegment::decode(block.as_bytes(), self.salt, number) else {
+            return Ok(None);
+        };
+        self.segments.push(header.next);
+        Ok(Some(segment))
     }
 }
 
@@ -193,26 +267,58 @@ mod tests {
         record
     }
 
-    /// Reads the log of a file with the `bytes` from the `first` block on, after the `sequence`.
+    /// Makes a file with a log of the blocks of `records`, from the `first` block on.
     ///
     /// # Note
-    /// - It gives the sequence numbers of the records read.
-    fn read_after(bytes: &[u8], first: u64, sequence: u64) -> Vec<u64> {
+    /// - The log's segments are in a row. Zeros come before the first one.
+    fn log_file(first: u64, records: &[u8]) -> Vec<u8> {
+        let segment_len: usize = LogSegment::RECORD_BLOCKS as usize * BLOCK;
+        let mut file: Vec<u8> = vec![0; first as usize * BLOCK];
+        for (number, part) in records.chunks(segment_len).enumerate() {
+            let start: u64 = first + number as u64 * LogSegment::BLOCKS;
+            let next: BlockId = BlockId::new(start + LogSegment::BLOCKS);
+            let segment: LogSegment = LogSegment {
+                salt: SALT,
+                number: number as u64,
+                next,
+            };
+            file.extend_from_slice(segment.to_block().as_bytes());
+            file.extend_from_slice(part);
+        }
+        file
+    }
+
+    /// Reads the log of the file with the `bytes`, after the `sequence`.
+    ///
+    /// # Note
+    /// - The log starts at the `first` block.
+    /// - It gives the sequence numbers of the records read, and the segments found.
+    fn read_file(bytes: &[u8], first: u64, sequence: u64) -> (Vec<u64>, Vec<BlockId>) {
         let path: TempPath = TempPath::new("read");
         std::fs::write(path.path(), bytes).unwrap();
         let file: StdFile = StdFile::open(path.path()).unwrap();
-        let reader = LogReader::new(&file, first, SALT, sequence);
+        let reader = LogReader::new(&file, BlockId::new(first), SALT, sequence);
         let mut reader: LogReader<StdFile> = block_on(reader).unwrap();
         let mut sequences: Vec<u64> = Vec::default();
         while let Some(record) = block_on(reader.next_record()).unwrap() {
             sequences.push(record.sequence());
         }
-        sequences
+        (sequences, reader.into_segments())
     }
 
-    /// Reads the log of a file with the `bytes`, from the `first` block on.
-    fn read(bytes: &[u8], first: u64) -> Vec<u64> {
-        read_after(bytes, first, 0)
+    /// Reads the log of the blocks of `records`, after the `sequence`.
+    fn read_after(records: &[u8], sequence: u64) -> Vec<u64> {
+        read_file(&log_file(0, records), 0, sequence).0
+    }
+
+    /// Reads the log of the blocks of `records`.
+    fn read(records: &[u8]) -> Vec<u64> {
+        read_after(records, 0)
+    }
+
+    /// Gets the blocks with the `indexes`.
+    fn blocks(indexes: &[u64]) -> Vec<BlockId> {
+        indexes.iter().copied().map(BlockId::new).collect()
     }
 
     #[test]
@@ -288,32 +394,59 @@ mod tests {
             ),
         ];
         for (name, bytes, sequences) in test_cases {
-            assert_eq!(read(bytes, 0), *sequences, "case: {name}");
+            assert_eq!(read(bytes), *sequences, "case: {name}");
         }
     }
 
     #[test]
     fn next_record_after_a_sequence() {
-        let bytes: Vec<u8> = flush(&[small(5), small(6)]);
-        assert_eq!(read_after(&bytes, 0, 4), [5, 6]);
-        assert_eq!(read_after(&bytes, 0, 5), Vec::<u64>::default());
+        let records: Vec<u8> = flush(&[small(5), small(6)]);
+        assert_eq!(read_after(&records, 4), [5, 6]);
+        assert_eq!(read_after(&records, 5), Vec::<u64>::default());
     }
 
     #[test]
     fn next_record_from_first() {
-        let bytes: Vec<u8> = [flush(&[small(9)]), flush(&[small(1), small(2)])].concat();
-        assert_eq!(read(&bytes, 1), [1, 2]);
-        assert_eq!(read(&bytes, 2), Vec::<u64>::default());
+        let bytes: Vec<u8> = log_file(3, &flush(&[small(1), small(2)]));
+        assert_eq!(read_file(&bytes, 3, 0), (vec![1, 2], blocks(&[3, 259])));
+        assert_eq!(read_file(&bytes, 0, 0), (Vec::default(), blocks(&[0])));
     }
 
     #[test]
-    fn next_record_past_a_chunk() {
+    fn next_record_across_segments() {
         let mut records: Vec<Vec<u8>> = Vec::default();
         for sequence in 1..=400 {
             records.push(flush(&[record(sequence, &[1; BLOCK / 2])]));
         }
-        records.push(flush(&[record(401, &[2; 300 * BLOCK])]));
-        let sequences: Vec<u64> = read(&records.concat(), 0);
-        assert_eq!(sequences, (1..=401).collect::<Vec<u64>>());
+        records.push(flush(&[record(401, &[2; 300 * BLOCK]), small(402)]));
+        let (sequences, segments) = read_file(&log_file(0, &records.concat()), 0, 0);
+        assert_eq!(sequences, (1..=402).collect::<Vec<u64>>());
+        assert_eq!(segments, blocks(&[0, 256, 512, 768]));
+    }
+
+    #[test]
+    fn next_record_up_to_a_bad_segment() {
+        let mut records: Vec<Vec<u8>> = Vec::default();
+        for sequence in 1..=300 {
+            records.push(flush(&[small(sequence)]));
+        }
+        let mut bytes: Vec<u8> = log_file(0, &records.concat());
+        let header: usize = LogSegment::BLOCKS as usize * BLOCK;
+        let test_cases: &[(&str, usize)] = &[("checksum", header + 30), ("salt", header + 4)];
+        for (name, at) in test_cases {
+            bytes[*at] ^= 1;
+            let (sequences, segments) = read_file(&bytes, 0, 0);
+            assert_eq!(sequences, (1..=255).collect::<Vec<u64>>(), "case: {name}");
+            assert_eq!(segments, blocks(&[0, 256]), "case: {name}");
+            bytes[*at] ^= 1;
+        }
+        let whole: (Vec<u64>, Vec<BlockId>) = read_file(&bytes, 0, 0);
+        assert_eq!(whole, ((1..=300).collect(), blocks(&[0, 256, 512])));
+    }
+
+    #[test]
+    fn next_record_past_the_end_of_the_file() {
+        let bytes: Vec<u8> = log_file(0, &flush(&[small(1)]));
+        assert_eq!(read_file(&bytes, 2, 0), (Vec::default(), blocks(&[2])));
     }
 }

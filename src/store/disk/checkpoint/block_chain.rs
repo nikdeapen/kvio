@@ -115,25 +115,30 @@ impl BlockChain {
 impl BlockChain {
     //! Read
 
-    /// Reads the bytes of the chain that starts at the `first` block of the `file`.
+    /// Reads the chain that starts at the `first` block of the `file`.
+    ///
+    /// # Note
+    /// - It gives the chain's bytes, and its blocks in order.
     ///
     /// # Errors
     /// - [BlockChain::CORRUPT] if the chain isn't whole, or leaves the file, or loops.
-    pub(crate) async fn read<F: BlockFile>(file: &F, first: BlockId) -> Result<Vec<u8>, Error> {
-        let blocks: u64 = file.blocks().await?;
+    pub(crate) async fn read<F: BlockFile>(
+        file: &F,
+        first: BlockId,
+    ) -> Result<(Vec<u8>, Vec<BlockId>), Error> {
+        let len: u64 = file.blocks().await?;
         let mut bytes: Vec<u8> = Vec::default();
+        let mut blocks: Vec<BlockId> = Vec::default();
         let mut next: u64 = first.index();
-        for _ in 0..blocks {
-            if next >= blocks {
+        while next != Self::END {
+            if next >= len || blocks.len() as u64 >= len {
                 return Err(Self::CORRUPT);
             }
+            blocks.push(BlockId::new(next));
             let block: BlockBuf = file.read(BlockId::new(next), BlockBuf::new(1)).await?;
             next = Self::part(block.as_bytes(), &mut bytes).ok_or(Self::CORRUPT)?;
-            if next == Self::END {
-                return Ok(bytes);
-            }
         }
-        Err(Self::CORRUPT)
+        Ok((bytes, blocks))
     }
 
     /// Appends the part of the `block` to the `bytes`, and gives the next block.
@@ -215,8 +220,8 @@ mod tests {
             let file: MemoryFile = MemoryFile::new();
             let bytes: Vec<u8> = bytes(len as u64, len);
             let written: Vec<BlockId> = write(&file, 2, &bytes);
-            let read: Result<Vec<u8>, Error> = block_on(BlockChain::read(&file, written[0]));
-            assert_eq!(read, Ok(bytes), "len: {len}");
+            let read = block_on(BlockChain::read(&file, written[0]));
+            assert_eq!(read, Ok((bytes, written)), "len: {len}");
         }
     }
 
@@ -226,8 +231,8 @@ mod tests {
         let bytes: Vec<u8> = bytes(6, 5 * BlockChain::PART_LEN);
         let scattered: Vec<BlockId> = blocks([7, 3, 4, 5, 1]);
         block_on(BlockChain::write(&file, &scattered, &bytes)).unwrap();
-        let read: Result<Vec<u8>, Error> = block_on(BlockChain::read(&file, scattered[0]));
-        assert_eq!(read, Ok(bytes));
+        let read = block_on(BlockChain::read(&file, scattered[0]));
+        assert_eq!(read, Ok((bytes, scattered)));
     }
 
     #[test]
@@ -237,8 +242,8 @@ mod tests {
         let scattered: Vec<BlockId> = blocks((0..300).chain(400..700));
         block_on(BlockChain::write(&file, &scattered, &bytes)).unwrap();
         assert_eq!(file.ops(), 4);
-        let read: Result<Vec<u8>, Error> = block_on(BlockChain::read(&file, scattered[0]));
-        assert_eq!(read, Ok(bytes));
+        let read = block_on(BlockChain::read(&file, scattered[0]));
+        assert_eq!(read, Ok((bytes, scattered)));
     }
 
     #[test]

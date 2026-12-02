@@ -9,35 +9,22 @@ use std::collections::BTreeMap;
 pub(crate) struct StoreImage;
 
 impl StoreImage {
-    //! Read & Write
+    //! Read
 
-    /// Writes the image of the `values` to the blocks of the `file` from the `first` on.
+    /// Reads the image that starts at the `first` block of the `file`.
     ///
     /// # Note
-    /// - It gives the block after the image.
-    /// - The image isn't durable until the file is synced.
-    pub(crate) async fn write(
-        file: &impl BlockFile,
-        first: BlockId,
-        values: &BTreeMap<Vec<u8>, Vec<u8>>,
-    ) -> Result<BlockId, Error> {
-        let bytes: Vec<u8> = Self::encode(values);
-        let end: u64 = first.index() + BlockChain::blocks_for(bytes.len()) as u64;
-        let blocks: Vec<BlockId> = (first.index()..end).map(BlockId::new).collect();
-        BlockChain::write(file, &blocks, &bytes).await?;
-        Ok(BlockId::new(end))
-    }
-
-    /// Reads the values of the image that starts at the `first` block of the `file`.
+    /// - It gives the image's values, and its blocks.
     ///
     /// # Errors
     /// - [BlockChain::CORRUPT] if the image isn't whole.
     pub(crate) async fn read(
         file: &impl BlockFile,
         first: BlockId,
-    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
-        let bytes: Vec<u8> = BlockChain::read(file, first).await?;
-        Self::decode(&bytes).ok_or(BlockChain::CORRUPT)
+    ) -> Result<(BTreeMap<Vec<u8>, Vec<u8>>, Vec<BlockId>), Error> {
+        let (bytes, blocks): (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
+        let values: BTreeMap<Vec<u8>, Vec<u8>> = Self::decode(&bytes).ok_or(BlockChain::CORRUPT)?;
+        Ok((values, blocks))
     }
 }
 
@@ -45,7 +32,7 @@ impl StoreImage {
     //! Encoding
 
     /// Encodes the image of the `values`.
-    fn encode(values: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
+    pub(crate) fn encode(values: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
         let mut bytes: Vec<u8> = Vec::default();
         Encoding::put_number(&mut bytes, values.len() as u64);
         for (key, value) in values {
@@ -129,17 +116,15 @@ mod tests {
     }
 
     #[test]
-    fn write_then_read() {
+    fn read_a_written_image() {
         let file: MemoryFile = MemoryFile::new();
         let large: Vec<u8> = vec![7; 3 * BlockChain::PART_LEN];
         let values: BTreeMap<Vec<u8>, Vec<u8>> = values(&[(b"a", b"1"), (b"b", &large)]);
-        let end: BlockId = block_on(StoreImage::write(&file, BlockId::new(5), &values)).unwrap();
-        assert_eq!(end, BlockId::new(5 + 4));
-        assert_eq!(block_on(file.blocks()), Ok(9));
-        assert_eq!(
-            block_on(StoreImage::read(&file, BlockId::new(5))),
-            Ok(values)
-        );
+        let bytes: Vec<u8> = StoreImage::encode(&values);
+        let blocks: Vec<BlockId> = (5..9).map(BlockId::new).collect();
+        block_on(BlockChain::write(&file, &blocks, &bytes)).unwrap();
+        let read = block_on(StoreImage::read(&file, BlockId::new(5)));
+        assert_eq!(read, Ok((values, blocks)));
     }
 
     #[test]

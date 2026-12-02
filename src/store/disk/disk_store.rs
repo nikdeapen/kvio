@@ -1,11 +1,12 @@
 use crate::disk::{
-    BlockFile, BlockId, DiskSnapshot, DiskTransaction, Log, LogRecord, StdFile, StoreFile,
-    StoreHeader, StoreImage,
+    BlockAllocator, BlockChain, BlockFile, BlockId, DiskSnapshot, DiskTransaction, Log, LogRecord,
+    LogSegment, StdFile, StoreFile, StoreHeader, StoreImage,
 };
 use crate::memory::{KeyRange, KeyWrites, MemoryStore};
 use crate::transact::Isolation;
 use crate::{Error, Store};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 
 /// A key-value store in a file.
@@ -14,9 +15,9 @@ use std::path::Path;
 /// - The file holds an image of the entries, and a log of the commits after the image.
 /// - A commit appends its writes to the log.
 /// - Closing the store writes a new image. So does opening it, if its log has commits.
+/// - The new image and log take free blocks of the file. The old ones are freed after them.
+/// - The file grows when too few blocks are free, and shrinks when the blocks at its end are.
 /// - The store keeps every entry in memory as well, so they must fit there.
-/// - The file only grows.
-/// - Each close with commits adds an image, and so does each open after a crash.
 /// - A file is open in one store at a time.
 /// - A failed write to the log fails the store for good. A failed store still reads.
 /// - The reads of a failed store can see the commits whose log writes failed.
@@ -25,6 +26,17 @@ pub struct DiskStore {
     store: MemoryStore,
     log: Log<StoreFile>,
     header: StoreHeader,
+    image: Vec<BlockId>,
+}
+
+/// An image of a store's entries, and the durable header that names it and a log.
+#[derive(Debug)]
+struct Checkpoint {
+    /// The header that names the image and the log.
+    header: StoreHeader,
+
+    /// The blocks of the image.
+    image: Vec<BlockId>,
 }
 
 impl DiskStore {
@@ -44,8 +56,15 @@ impl DiskStore {
 
     /// Creates the [DiskStore] in the `file`, which has no blocks.
     pub(crate) async fn create_in(file: StoreFile) -> Result<Self, Error> {
-        let header: StoreHeader = Self::checkpoint(&file, 0, 0, &BTreeMap::default()).await?;
-        Ok(Self::from_parts(MemoryStore::new(), file, header))
+        let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
+        let values: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::default();
+        let checkpoint: Checkpoint = Self::checkpoint(&file, &mut allocator, 0, 0, &values).await?;
+        Ok(Self::from_parts(
+            MemoryStore::new(),
+            file,
+            allocator,
+            checkpoint,
+        ))
     }
 
     /// Opens the [DiskStore] in the file at the `path`, with the entries of its image and log.
@@ -70,77 +89,150 @@ impl DiskStore {
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
         let header: StoreHeader = StoreHeader::read(&file).await?;
-        let values: BTreeMap<Vec<u8>, Vec<u8>> = StoreImage::read(&file, header.image).await?;
+        let (values, image) = StoreImage::read(&file, header.image).await?;
         let store: MemoryStore = MemoryStore::from_values(header.sequence, values);
         let replay = |record: LogRecord| {
             let (sequence, ranges, keys): (u64, Vec<KeyRange>, KeyWrites) = record.into_parts();
             store.replay(sequence, ranges, keys);
         };
-        let first: u64 = header.log.index();
-        Log::replay(&file, first, header.salt, header.sequence, replay).await?;
-        let header: StoreHeader = Self::reopen(&file, &store, header).await?;
-        Ok(Self::from_parts(store, file, header))
+        let segments: Vec<BlockId> =
+            Log::replay(&file, header.log, header.salt, header.sequence, replay).await?;
+        let opened: Checkpoint = Checkpoint { header, image };
+        let mut allocator: BlockAllocator =
+            BlockAllocator::with_held(StoreHeader::END, Self::held(&opened, &segments));
+        let checkpoint: Checkpoint =
+            Self::reopen(&file, &mut allocator, &store, opened, &segments).await?;
+        Ok(Self::from_parts(store, file, allocator, checkpoint))
     }
 
-    /// Creates the [DiskStore] of the `store`, with the log in the `file` that the `header` names.
-    fn from_parts(store: MemoryStore, file: StoreFile, header: StoreHeader) -> Self {
-        let log: Log<StoreFile> = Log::new(file, header.log.index(), header.sequence, header.salt);
-        Self { store, log, header }
+    /// Creates the [DiskStore] of the `store`, in the `file` with the `checkpoint`.
+    fn from_parts(
+        store: MemoryStore,
+        file: StoreFile,
+        allocator: BlockAllocator,
+        checkpoint: Checkpoint,
+    ) -> Self {
+        let header: StoreHeader = checkpoint.header;
+        let log: Log<StoreFile> =
+            Log::new(file, allocator, header.log, header.salt, header.sequence);
+        Self {
+            store,
+            log,
+            header,
+            image: checkpoint.image,
+        }
+    }
+
+    /// Gets the runs of blocks that the image of the `checkpoint` and the log's `segments` hold.
+    fn held(checkpoint: &Checkpoint, segments: &[BlockId]) -> Vec<Range<u64>> {
+        let image = checkpoint
+            .image
+            .iter()
+            .map(|block| block.index()..block.index() + 1);
+        let log = segments.iter().map(|segment| Self::segment_run(*segment));
+        image.chain(log).collect()
+    }
+
+    /// Gets the run of blocks of the segment that starts at the `first` block.
+    fn segment_run(first: BlockId) -> Range<u64> {
+        first.index()..first.index() + LogSegment::BLOCKS
     }
 }
 
 impl DiskStore {
     //! Checkpoints
 
-    /// Writes an image of the `values` as of the `sequence` to the end of the `file`.
+    /// Writes an image of the `values` as of the `sequence`, then the header with the `number`.
     ///
     /// # Note
-    /// - It gives the header with the `number`, which names the image and an empty log after it.
+    /// - The header names the image and a new log. They take free blocks of the `allocator`.
     /// - The image is synced before the header is written. Then the header is synced.
     async fn checkpoint(
         file: &StoreFile,
+        allocator: &mut BlockAllocator,
         number: u64,
         sequence: u64,
         values: &BTreeMap<Vec<u8>, Vec<u8>>,
-    ) -> Result<StoreHeader, Error> {
-        let image: BlockId = BlockId::new(file.blocks().await?.max(StoreHeader::END));
-        let log: BlockId = StoreImage::write(file, image, values).await?;
+    ) -> Result<Checkpoint, Error> {
+        let bytes: Vec<u8> = StoreImage::encode(values);
+        let image: Vec<BlockId> = allocator.alloc(BlockChain::blocks_for(bytes.len()) as u64);
+        BlockChain::write(file, &image, &bytes).await?;
         file.sync().await?;
-        let salt: u64 = LogRecord::new_salt()?;
+        let header: StoreHeader =
+            Self::write_header(file, allocator, number, sequence, image[0]).await?;
+        Ok(Checkpoint { header, image })
+    }
+
+    /// Writes the header with the `number`, which names the `image` as of the `sequence`.
+    ///
+    /// # Note
+    /// - The header also names a new log, whose first segment takes free blocks of the `allocator`.
+    /// - The header is synced.
+    async fn write_header(
+        file: &StoreFile,
+        allocator: &mut BlockAllocator,
+        number: u64,
+        sequence: u64,
+        image: BlockId,
+    ) -> Result<StoreHeader, Error> {
         let header: StoreHeader = StoreHeader {
             number,
             sequence,
             image,
-            log,
-            salt,
+            log: allocator.alloc_run(LogSegment::BLOCKS),
+            salt: LogRecord::new_salt()?,
         };
         header.write(file).await?;
         Ok(header)
     }
 
-    /// Writes the header of a new log for the `store` in the `file`, after the `header`.
+    /// Writes the header of a new log for the `store`, after the `opened` checkpoint.
     ///
     /// # Note
-    /// - If the old log had commits, it writes an image of the `store` first.
-    /// - Otherwise the new log takes the old one's blocks. Its salt keeps the old records out.
+    /// - If the old log has commits, it writes an image of the `store` first.
+    /// - Then it frees the old log's `segments`, with the old image if there is a new one.
     async fn reopen(
         file: &StoreFile,
+        allocator: &mut BlockAllocator,
         store: &MemoryStore,
-        header: StoreHeader,
-    ) -> Result<StoreHeader, Error> {
-        if store.sequence() > header.sequence {
-            let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) =
-                store.snapshot().into_parts();
-            return Self::checkpoint(file, header.number + 1, sequence, &values).await;
+        opened: Checkpoint,
+        segments: &[BlockId],
+    ) -> Result<Checkpoint, Error> {
+        let number: u64 = opened.header.number + 1;
+        if store.sequence() == opened.header.sequence {
+            let (sequence, image): (u64, BlockId) = (opened.header.sequence, opened.header.image);
+            let header: StoreHeader =
+                Self::write_header(file, allocator, number, sequence, image).await?;
+            Self::free(file, allocator, &[], segments).await?;
+            return Ok(Checkpoint { header, ..opened });
         }
-        let salt: u64 = LogRecord::new_salt()?;
-        let header: StoreHeader = StoreHeader {
-            number: header.number + 1,
-            salt,
-            ..header
-        };
-        header.write(file).await?;
-        Ok(header)
+        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = store.snapshot().into_parts();
+        let checkpoint: Checkpoint =
+            Self::checkpoint(file, allocator, number, sequence, &values).await?;
+        Self::free(file, allocator, &opened.image, segments).await?;
+        Ok(checkpoint)
+    }
+
+    /// Frees the blocks of an old `image` and the `segments` of an old log.
+    ///
+    /// # Note
+    /// - Then it cuts the free blocks at the end off the `file`.
+    async fn free(
+        file: &StoreFile,
+        allocator: &mut BlockAllocator,
+        image: &[BlockId],
+        segments: &[BlockId],
+    ) -> Result<(), Error> {
+        for block in image {
+            allocator.free_run(block.index()..block.index() + 1);
+        }
+        for segment in segments {
+            allocator.free_run(Self::segment_run(*segment));
+        }
+        if file.blocks().await? > allocator.len() {
+            file.truncate(BlockId::new(allocator.len())).await?;
+        }
+        Ok(())
     }
 }
 
@@ -163,9 +255,10 @@ impl DiskStore {
         }
         let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) =
             self.store.snapshot().into_parts();
+        let (file, mut allocator, segments) = self.log.into_parts();
         let number: u64 = self.header.number + 1;
-        let header = Self::checkpoint(self.log.file(), number, sequence, &values).await;
-        header.map(drop)
+        Self::checkpoint(&file, &mut allocator, number, sequence, &values).await?;
+        Self::free(&file, &mut allocator, &self.image, &segments).await
     }
 }
 
@@ -197,7 +290,7 @@ mod tests {
     use crate::memory::KeyWrites;
     use crate::store::suite::block_on;
     use crate::transact::{Durability, Transaction};
-    use crate::{Delete, DeleteRange, Direction, KeyValue, Scan, Set, SetStamped};
+    use crate::{Delete, DeleteRange, Direction, Get, KeyValue, Scan, Set, SetStamped};
     use std::io::ErrorKind;
     use std::ops::Bound;
 
@@ -287,7 +380,7 @@ mod tests {
         let path: TempPath = TempPath::new("immediate_commit_is_logged");
         let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
         assert_eq!(block_on(store.set(b"key", b"value")), Ok(()));
-        assert_eq!(blocks(&path), 4);
+        assert_eq!(blocks(&path), 5);
     }
 
     #[test]
@@ -299,7 +392,7 @@ mod tests {
         assert!(block_on(transaction.commit_with_durability(Durability::Deferred)).is_ok());
         assert_eq!(blocks(&path), 3);
         assert_eq!(block_on(store.sync()), Ok(()));
-        assert_eq!(blocks(&path), 4);
+        assert_eq!(blocks(&path), 5);
     }
 
     #[test]
@@ -390,6 +483,61 @@ mod tests {
         assert_eq!(entries(&store), vec![entry(b"a", b"1"), entry(b"b", b"2")]);
     }
 
+    /// Opens the store at the `path` for the `cycle`, makes a commit, then closes or drops it.
+    ///
+    /// # Note
+    /// - Every third cycle makes no commit.
+    fn cycle(path: &TempPath, cycle: u64) {
+        let store: DiskStore = match cycle {
+            0 => block_on(DiskStore::create(path.path())).unwrap(),
+            _ => open(path).unwrap(),
+        };
+        if cycle % 3 != 2 {
+            let transaction: DiskTransaction<'_> = store.begin();
+            for key in 0..20 {
+                let value: Vec<u8> = vec![cycle as u8; 1000 + (cycle as usize * 997) % 3000];
+                assert_eq!(block_on(transaction.set(&[key], &value)), Ok(()));
+            }
+            assert!(block_on(transaction.commit()).is_ok());
+        }
+        match cycle % 2 {
+            0 => assert_eq!(block_on(store.close()), Ok(())),
+            _ => drop(store),
+        }
+    }
+
+    #[test]
+    fn the_file_stays_bounded() {
+        let path: TempPath = TempPath::new("the_file_stays_bounded");
+        for number in 0..60 {
+            cycle(&path, number);
+            let len: usize = blocks(&path);
+            let bound: usize = 3 * LogSegment::BLOCKS as usize;
+            assert!(len <= bound, "cycle: {number}, len: {len}");
+        }
+        let store: DiskStore = open(&path).unwrap();
+        let value: Vec<u8> = block_on(store.get(&[19])).unwrap().unwrap();
+        assert_eq!((value.len(), value[0]), (1000 + (58 * 997) % 3000, 58));
+    }
+
+    #[test]
+    fn close_cuts_off_the_free_blocks() {
+        let path: TempPath = TempPath::new("close_cuts_off_the_free_blocks");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        let large: Vec<u8> = vec![1; 2 * LogSegment::RECORD_BLOCKS as usize * BlockBuf::BLOCK_SIZE];
+        assert_eq!(block_on(store.set(b"a", &large)), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        let before: usize = blocks(&path);
+        assert!(before > 3 * LogSegment::BLOCKS as usize, "before: {before}");
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(block_on(store.delete(b"a")), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        let after: usize = blocks(&path);
+        assert!(after < before, "before: {before}, after: {after}");
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(entries(&store), Vec::<KeyValue>::default());
+    }
+
     #[test]
     fn open_skips_a_torn_tail() {
         let path: TempPath = TempPath::new("open_skips_a_torn_tail");
@@ -420,7 +568,7 @@ mod tests {
         LogRecord::encode(&mut fake, 0, 2, &[], &keys);
         let value: Vec<u8> = [vec![1; BlockBuf::BLOCK_SIZE - 55 - 54], fake].concat();
         assert_eq!(block_on(store.set(b"v", &value)), Ok(()));
-        tear(&file, store.header.log, 55 + 54);
+        tear(&file, store.records(), 55 + 54);
         drop(store);
         let store: DiskStore = block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap();
         assert_eq!(
@@ -441,7 +589,7 @@ mod tests {
         );
         assert!(block_on(first.commit_with_durability(Durability::Deferred)).is_ok());
         assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
-        tear(&file, store.header.log, 100);
+        tear(&file, store.records(), 100);
         drop(store);
         let store: DiskStore =
             block_on(DiskStore::open_in(StoreFile::Fault(file.clone()))).unwrap();
@@ -453,6 +601,13 @@ mod tests {
             (store.sequence(), entries(&store)),
             (1, vec![entry(b"c", b"3")])
         );
+    }
+
+    impl DiskStore {
+        /// Gets the first block of records of the store's log.
+        fn records(&self) -> BlockId {
+            BlockId::new(self.header.log.index() + 1)
+        }
     }
 
     /// Changes the byte at the `at` offset of the `block` in the `file`, and syncs it.

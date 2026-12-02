@@ -1,6 +1,8 @@
+pub(crate) use block_allocator::*;
 pub(crate) use block_buf::*;
 pub(crate) use block_file::*;
 pub(crate) use block_id::*;
+pub(crate) use block_runs::*;
 #[cfg(test)]
 pub(crate) use crash_write::*;
 pub(crate) use encoding::*;
@@ -13,9 +15,11 @@ pub(crate) use store_file::*;
 #[cfg(test)]
 pub(crate) use temp_path::*;
 
+mod block_allocator;
 mod block_buf;
 mod block_file;
 mod block_id;
+mod block_runs;
 #[cfg(test)]
 mod crash_write;
 mod encoding;

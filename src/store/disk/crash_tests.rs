@@ -1,5 +1,6 @@
 use crate::disk::{
-    BlockBuf, DiskStore, DiskTransaction, FaultFile, MemoryFile, StoreFile, StoreHeader,
+    BlockBuf, BlockFile, BlockId, DiskStore, DiskTransaction, FaultFile, LogRecord, LogSegment,
+    MemoryFile, StoreFile, StoreHeader,
 };
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
@@ -14,6 +15,25 @@ const SEEDS: Range<u64> = 0..12;
 
 /// The value length at which the record of a commit that only sets a one-byte key fills a block.
 const BLOCK_VALUE: usize = BlockBuf::BLOCK_SIZE - 54;
+
+/// The bytes of records of a log segment.
+const SEGMENT_LEN: usize = LogSegment::RECORD_BLOCKS as usize * BlockBuf::BLOCK_SIZE;
+
+/// The value length and durability of each commit of a run across log segments.
+///
+/// # Note
+/// - The first two commits fill the first segment. So the third one starts the second segment.
+/// - The last two commits are flushed together, and the last one crosses into the third segment.
+const ACROSS_SEGMENTS: [(usize, Durability); 5] = [
+    (0, Durability::Immediate),
+    (
+        SEGMENT_LEN - BlockBuf::BLOCK_SIZE - 54,
+        Durability::Immediate,
+    ),
+    (0, Durability::Immediate),
+    (SEGMENT_LEN / 2, Durability::Deferred),
+    (SEGMENT_LEN / 2, Durability::Immediate),
+];
 
 /// Gets every entry of the `store`.
 fn entries(store: &DiskStore) -> Vec<KeyValue> {
@@ -96,16 +116,50 @@ fn after_commit(store: DiskStore, file: &FaultFile, number: u64) -> (DiskStore, 
 /// - It gives the entries after each number of commits, from none on.
 /// - It also gives the number of commits that were durable before the `crash` op, if the store was.
 fn run(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
+    run_commits(file, crash, COMMITS, |store, number| {
+        let immediate: bool = commit(&store, number);
+        let (store, synced): (DiskStore, bool) = after_commit(store, file, number);
+        (store, immediate || synced)
+    })
+}
+
+/// Runs the commits of [ACROSS_SEGMENTS] on a store in the `file`.
+///
+/// # Note
+/// - It gives what [run] gives.
+fn run_across_segments(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
+    let commits: u64 = ACROSS_SEGMENTS.len() as u64;
+    run_commits(file, crash, commits, |store, number| {
+        let (len, durability): (usize, Durability) = ACROSS_SEGMENTS[number as usize];
+        let transaction: DiskTransaction<'_> = store.begin();
+        let key: [u8; 1] = [b'a' + (number % 2) as u8];
+        let value: Vec<u8> = vec![number as u8; len];
+        assert_eq!(block_on(transaction.set(&key, &value)), Ok(()));
+        assert!(block_on(transaction.commit_with_durability(durability)).is_ok());
+        (store, durability == Durability::Immediate)
+    })
+}
+
+/// Runs the number of `commits` on a store in the `file`, each with the `commit`.
+///
+/// # Note
+/// - The `commit` gets the store and the commit's number. It gives the store and if it is durable.
+/// - It gives what [run] gives.
+fn run_commits(
+    file: &FaultFile,
+    crash: u64,
+    commits: u64,
+    mut commit: impl FnMut(DiskStore, u64) -> (DiskStore, bool),
+) -> (Vec<Vec<KeyValue>>, Option<u64>) {
     let created = DiskStore::create_in(StoreFile::Fault(file.clone()));
     let mut store: DiskStore = block_on(created).unwrap();
     let mut states: Vec<Vec<KeyValue>> = vec![Vec::default()];
     let mut durable: Option<u64> = (file.ops() <= crash).then_some(0);
-    for number in 0..COMMITS {
-        let immediate: bool = commit(&store, number);
+    for number in 0..commits {
+        let is_durable: bool;
+        (store, is_durable) = commit(store, number);
         states.push(entries(&store));
-        let synced: bool;
-        (store, synced) = after_commit(store, file, number);
-        if (immediate || synced) && file.ops() <= crash {
+        if is_durable && file.ops() <= crash {
             durable = Some(store.sequence());
         }
     }
@@ -216,6 +270,50 @@ fn crash_while_opening_after_a_crash() {
 }
 
 #[test]
+fn crash_across_segments() {
+    let ops: u64 = {
+        let file: FaultFile = FaultFile::new();
+        run_across_segments(&file, u64::MAX);
+        file.ops()
+    };
+    for crash in 0..ops {
+        for seed in SEEDS {
+            let file: FaultFile = FaultFile::new();
+            file.crash_before(crash, seed);
+            let (states, durable): (Vec<Vec<KeyValue>>, Option<u64>) =
+                run_across_segments(&file, crash);
+            let crashed: MemoryFile = file.take_crashed().unwrap();
+            check(
+                crashed,
+                &states,
+                durable,
+                &format!("crash: {crash}, seed: {seed}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn across_segments_starts_and_crosses_segments() {
+    let file: FaultFile = FaultFile::new();
+    run_across_segments(&file, u64::MAX);
+    let salt: u64 = block_on(StoreHeader::read(&file)).unwrap().salt;
+    let read = |block: u64| -> BlockBuf {
+        block_on(file.read(BlockId::new(block), BlockBuf::new(1))).unwrap()
+    };
+    let first: u64 = StoreHeader::END + 1;
+    for number in [1, 2] {
+        let header: BlockBuf = read(first + number * LogSegment::BLOCKS);
+        let segment: Option<LogSegment> = LogSegment::decode(header.as_bytes(), salt, number);
+        assert!(segment.is_some(), "number: {number}");
+    }
+    let records: BlockBuf = read(first + LogSegment::BLOCKS + 1);
+    let len: u64 = LogRecord::record_len(records.as_bytes()).unwrap();
+    let record: LogRecord = LogRecord::decode(&records.as_bytes()[..len as usize], salt).unwrap();
+    assert_eq!(record.sequence(), 3);
+}
+
+#[test]
 fn crash_after_every_op() {
     for seed in SEEDS {
         let file: FaultFile = FaultFile::new();
@@ -231,6 +329,6 @@ fn block_value_fills_a_block() {
     let store: DiskStore = block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
     assert_eq!(block_on(store.set(b"k", &[1; BLOCK_VALUE])), Ok(()));
     assert_eq!(block_on(store.set(b"k", &[1; BLOCK_VALUE + 1])), Ok(()));
-    let blocks: u64 = block_on(crate::disk::BlockFile::blocks(&file)).unwrap();
-    assert_eq!(blocks, StoreHeader::END + 1 + 1 + 2);
+    let blocks: u64 = block_on(file.blocks()).unwrap();
+    assert_eq!(blocks, StoreHeader::END + 1 + 1 + 1 + 2);
 }

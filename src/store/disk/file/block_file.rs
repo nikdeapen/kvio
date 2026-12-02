@@ -4,7 +4,7 @@ use crate::disk::{BlockBuf, BlockId};
 /// A file of blocks.
 ///
 /// # Contract
-/// - A write isn't durable until a sync that starts after it finishes.
+/// - A write or truncate isn't durable until a sync that starts after it finishes.
 /// - A crash during a write can leave each of its blocks old, new, or a mix of both.
 /// - A block that was never written reads as unspecified bytes, or as an error past the end.
 ///
@@ -28,6 +28,9 @@ pub(crate) trait BlockFile: Send + Sync {
         buffer: BlockBuf,
     ) -> impl Future<Output = Result<BlockBuf, Error>> + Send;
 
-    /// Makes the writes that finished before it durable.
+    /// Cuts the file off before the `end` block.
+    fn truncate(&self, end: BlockId) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Makes the writes and truncates that finished before it durable.
     fn sync(&self) -> impl Future<Output = Result<(), Error>> + Send;
 }

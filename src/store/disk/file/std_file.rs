@@ -84,6 +84,11 @@ impl BlockFile for StdFile {
         Ok(buffer)
     }
 
+    async fn truncate(&self, end: BlockId) -> Result<(), Error> {
+        self.file.set_len(end.offset())?;
+        Ok(())
+    }
+
     async fn sync(&self) -> Result<(), Error> {
         self.file.sync_data()?;
         Ok(())
@@ -145,6 +150,17 @@ mod tests {
         std::fs::write(path.path(), [7; BlockBuf::BLOCK_SIZE * 3 / 2]).unwrap();
         let file: StdFile = StdFile::open(path.path()).unwrap();
         assert_eq!(block_on(file.blocks()), Ok(1));
+    }
+
+    #[test]
+    fn truncate() {
+        let path: TempPath = TempPath::new("truncate");
+        let file: StdFile = StdFile::create(path.path()).unwrap();
+        block_on(file.write(BlockId::new(0), filled(3, 1))).unwrap();
+        assert_eq!(block_on(file.truncate(BlockId::new(1))), Ok(()));
+        assert_eq!(block_on(file.blocks()), Ok(1));
+        let past: Error = read(&file, 1, 1).unwrap_err();
+        assert_eq!(kind(past), Some(ErrorKind::UnexpectedEof));
     }
 
     #[test]

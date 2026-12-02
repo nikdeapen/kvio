@@ -41,6 +41,7 @@ impl BlockBuf {
     //! Properties
 
     /// Gets the number of blocks.
+    #[cfg(test)]
     pub(crate) fn blocks(&self) -> usize {
         self.blocks.len()
     }
