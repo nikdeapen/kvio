@@ -1,4 +1,4 @@
-use crate::memory::{MemorySnapshot, MemoryTransaction, State};
+use crate::memory::{KeyRange, KeyWrites, MemorySnapshot, MemoryTransaction, State};
 use crate::transact::Isolation;
 use crate::{Error, Store};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +44,21 @@ impl MemoryStore {
     /// Makes the id of a new savepoint. No two savepoints of the store share an id.
     pub(super) fn next_savepoint_id(&self) -> u64 {
         self.savepoints.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+impl MemoryStore {
+    //! Replay
+
+    /// Applies a commit at the `sequence` number. It deletes the `ranges`, then writes the `keys`.
+    ///
+    /// # Note
+    /// - It is for a store that replays the commits of its log.
+    ///
+    /// # Panics
+    /// - If the `sequence` isn't the one after the last commit.
+    pub(crate) fn replay(&self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
+        self.write().apply_parts(sequence, ranges, keys);
     }
 }
 

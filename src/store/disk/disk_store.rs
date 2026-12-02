@@ -1,5 +1,5 @@
-use crate::disk::{DiskSnapshot, DiskTransaction, FileHeader, Log, StdFile};
-use crate::memory::MemoryStore;
+use crate::disk::{DiskSnapshot, DiskTransaction, FileHeader, Log, LogRecord, StdFile};
+use crate::memory::{KeyRange, KeyWrites, MemoryStore};
 use crate::transact::Isolation;
 use crate::{Error, Store};
 use std::path::Path;
@@ -37,6 +37,42 @@ impl DiskStore {
             log: Log::new(file, FileHeader::END, 0),
         })
     }
+
+    /// Opens the [DiskStore] in the file at the `path`, with the commits of its log.
+    ///
+    /// # Note
+    /// - A crash can cut the log short. Then the commits before the cut are kept, and no others.
+    ///
+    /// # Errors
+    /// - An I/O error with `NotFound` if there is no file at the `path`.
+    /// - [Error::FileInUse] if the file is open in another store.
+    /// - [Error::UnknownFormat] if the file isn't a store.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let file: StdFile = StdFile::open(path.as_ref())?;
+        FileHeader::check(&file).await?;
+        let store: MemoryStore = MemoryStore::new();
+        let replay = |record: LogRecord| {
+            let (sequence, ranges, keys): (u64, Vec<KeyRange>, KeyWrites) = record.into_parts();
+            store.replay(sequence, ranges, keys);
+        };
+        let log: Log<StdFile> = Log::open(file, FileHeader::END, replay).await?;
+        Ok(Self { store, log })
+    }
+}
+
+impl DiskStore {
+    //! Close
+
+    /// Makes every commit durable, then closes the store's file.
+    ///
+    /// # Note
+    /// - The file is closed, and free for another store, even if this gives an error.
+    ///
+    /// # Errors
+    /// - The error that failed the store, unless every commit was durable before it failed.
+    pub async fn close(self) -> Result<(), Error> {
+        self.log.sync().await
+    }
 }
 
 impl Store for DiskStore {
@@ -63,11 +99,12 @@ impl Store for DiskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Set;
     use crate::disk::{BlockBuf, TempPath};
     use crate::store::suite::block_on;
     use crate::transact::{Durability, Transaction};
+    use crate::{Delete, DeleteRange, Direction, KeyValue, Scan, Set, SetStamped};
     use std::io::ErrorKind;
+    use std::ops::Bound;
 
     /// Creates a store in a new file whose path is gone, so the file goes with the store.
     fn new_store() -> DiskStore {
@@ -78,6 +115,44 @@ mod tests {
     /// Reads the number of blocks of the file at the `path`.
     fn blocks(path: &TempPath) -> usize {
         std::fs::read(path.path()).unwrap().len() / BlockBuf::BLOCK_SIZE
+    }
+
+    /// Gets every entry of the `store`.
+    fn entries(store: &DiskStore) -> Vec<KeyValue> {
+        let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+        block_on(store.scan(start, end, Direction::Forward, usize::MAX)).unwrap()
+    }
+
+    /// Makes an entry of the `key` and the `value`.
+    fn entry(key: &[u8], value: &[u8]) -> KeyValue {
+        (key.to_vec(), value.to_vec())
+    }
+
+    /// Opens the store in the file at the `path`.
+    fn open(path: &TempPath) -> Result<DiskStore, Error> {
+        block_on(DiskStore::open(path.path()))
+    }
+
+    /// Gets the kind of the I/O `error`.
+    fn kind(error: Error) -> Option<ErrorKind> {
+        match error {
+            Error::Io { kind, .. } => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Makes commits of each kind of write in the `store`. The last one isn't durable.
+    fn write_each_kind(store: &DiskStore) {
+        for key in [b"a", b"b", b"c", b"d"] {
+            assert_eq!(block_on(store.set(key, b"1")), Ok(()));
+        }
+        assert_eq!(block_on(store.delete(b"a")), Ok(()));
+        let range: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Excluded(b"b"), Bound::Included(b"c"));
+        assert_eq!(block_on(store.delete_range(range.0, range.1)), Ok(()));
+        assert_eq!(block_on(store.set_stamped(b"s", b"", b"2")), Ok(()));
+        let transaction: DiskTransaction<'_> = store.begin();
+        assert_eq!(block_on(transaction.set(b"e", b"3")), Ok(()));
+        assert!(block_on(transaction.commit_with_durability(Durability::Deferred)).is_ok());
     }
 
     #[test]
@@ -135,6 +210,99 @@ mod tests {
         let empty: DiskTransaction<'_> = store.begin();
         assert!(block_on(empty.commit()).is_ok());
         assert_eq!(blocks(&path), 1);
+    }
+
+    #[test]
+    fn reopen_keeps_commits() {
+        let path: TempPath = TempPath::new("reopen_keeps_commits");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        write_each_kind(&store);
+        let before: Vec<KeyValue> = entries(&store);
+        assert_eq!(block_on(store.close()), Ok(()));
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(entries(&store), before);
+        assert_eq!(store.sequence(), 8);
+        let stamped: KeyValue = entry(&[b"s".as_slice(), &7u64.to_be_bytes()].concat(), b"2");
+        let expected: Vec<KeyValue> = vec![
+            entry(b"b", b"1"),
+            entry(b"d", b"1"),
+            entry(b"e", b"3"),
+            stamped,
+        ];
+        assert_eq!(before, expected);
+    }
+
+    #[test]
+    fn reopen_then_commit() {
+        let path: TempPath = TempPath::new("reopen_then_commit");
+        for (sequence, key) in [(1, b"a"), (2, b"b"), (3, b"c")] {
+            let store: DiskStore = match sequence {
+                1 => block_on(DiskStore::create(path.path())).unwrap(),
+                _ => open(&path).unwrap(),
+            };
+            assert_eq!(store.sequence(), sequence - 1);
+            assert_eq!(block_on(store.set(key, b"1")), Ok(()));
+            assert_eq!(block_on(store.close()), Ok(()));
+        }
+        let store: DiskStore = open(&path).unwrap();
+        let expected: Vec<KeyValue> = vec![entry(b"a", b"1"), entry(b"b", b"1"), entry(b"c", b"1")];
+        assert_eq!(entries(&store), expected);
+        assert_eq!(store.sequence(), 3);
+    }
+
+    #[test]
+    fn open_cuts_off_a_torn_tail() {
+        let path: TempPath = TempPath::new("open_cuts_off_a_torn_tail");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        let mut bytes: Vec<u8> = std::fs::read(path.path()).unwrap();
+        bytes.extend_from_slice(&[0xff; BlockBuf::BLOCK_SIZE * 3 / 2]);
+        std::fs::write(path.path(), bytes).unwrap();
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(blocks(&path), 2);
+        assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
+        drop(store);
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(entries(&store), vec![entry(b"a", b"1"), entry(b"b", b"2")]);
+    }
+
+    #[test]
+    fn open_a_missing_file() {
+        let path: TempPath = TempPath::new("open_a_missing_file");
+        let missing: Error = open(&path).unwrap_err();
+        assert_eq!(kind(missing), Some(ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn open_a_file_in_use() {
+        let path: TempPath = TempPath::new("open_a_file_in_use");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        assert_eq!(open(&path).unwrap_err(), Error::FileInUse);
+        assert_eq!(block_on(store.close()), Ok(()));
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(open(&path).unwrap_err(), Error::FileInUse);
+        drop(store);
+        assert!(open(&path).is_ok());
+    }
+
+    #[test]
+    fn open_a_file_that_isnt_a_store() {
+        let test_cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("text", b"key = value\n"),
+            ("zeros", &[0; BlockBuf::BLOCK_SIZE * 2]),
+        ];
+        for (name, bytes) in test_cases {
+            let path: TempPath = TempPath::new("open_a_file_that_isnt_a_store");
+            std::fs::write(path.path(), bytes).unwrap();
+            assert_eq!(
+                open(&path).unwrap_err(),
+                Error::UnknownFormat,
+                "case: {name}"
+            );
+            assert_eq!(std::fs::read(path.path()).unwrap(), *bytes, "case: {name}");
+        }
     }
 
     crate::store::suite::store_suite!(new_store());

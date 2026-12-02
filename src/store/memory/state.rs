@@ -91,10 +91,20 @@ impl State {
         let sequence: u64 = self.version + 1;
         let (ranges, keys): (Vec<KeyRange>, KeyWrites) = writes.into_parts(sequence);
         log(sequence, &ranges, &keys)?;
+        self.apply_parts(sequence, ranges, keys);
+        Ok(())
+    }
+
+    /// Applies a commit at the `sequence` number. It deletes the `ranges`, then writes the `keys`.
+    ///
+    /// # Panics
+    /// - If the `sequence` isn't the one after the last commit.
+    pub(super) fn apply_parts(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
+        debug_assert_eq!(sequence, self.version + 1);
+
         self.version = sequence;
         self.delete_ranges(ranges);
         self.write_keys(keys);
-        Ok(())
     }
 
     /// Deletes the keys in each of the `ranges`.
