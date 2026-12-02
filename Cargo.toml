@@ -1,0 +1,10 @@
+[package]
+name = "kvio"
+version = "0.0.0"
+description = "This library provides a single node transactional key-value store."
+readme = "README.md"
+repository = "https://github.com/nikdeapen/kvio"
+homepage = "https://github.com/nikdeapen/kvio"
+authors = ["Nik Deapen <nik@deapen.com>"]
+edition = "2024"
+license = "MIT"

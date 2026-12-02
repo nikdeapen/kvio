@@ -1,0 +1,13 @@
+# Mac
+.DS_Store
+
+# JetBrains
+.idea/*
+!.idea/dictionaries/
+*.iml
+
+# Rust
+debug/
+target/
+**/*.rs.bk
+*.pdb
