@@ -1,0 +1,77 @@
+use crate::Error;
+use crate::memory::{KeyWrites, Reads, Writes};
+use std::collections::BTreeMap;
+
+/// The committed values of a [MemoryStore](crate::memory::MemoryStore).
+#[derive(Debug, Default)]
+pub(super) struct State {
+    version: u64,
+    values: BTreeMap<Vec<u8>, Entry>,
+}
+
+/// A committed value.
+#[derive(Debug)]
+pub(super) struct Entry {
+    pub(super) version: u64,
+    pub(super) value: Vec<u8>,
+}
+
+impl State {
+    //! Properties
+
+    /// Gets the version of the last commit.
+    pub(super) fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Gets the entry of the `key`.
+    pub(super) fn get(&self, key: &[u8]) -> Option<&Entry> {
+        self.values.get(key)
+    }
+}
+
+impl State {
+    //! Validation
+
+    /// Checks that the `reads` made at the `version` still match the values.
+    ///
+    /// # Note
+    /// - A key that changed and changed back still conflicts, unless it was missing both times.
+    ///
+    /// # Errors
+    /// - [Error::Conflict] if a commit since changed a key that was read.
+    pub(super) fn validate(&self, version: u64, reads: &Reads) -> Result<(), Error> {
+        if version == self.version || reads.is_match(self) {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        }
+    }
+}
+
+impl State {
+    //! Commit
+
+    /// Applies the `writes` as one commit.
+    pub(super) fn apply(&mut self, writes: Writes) {
+        if writes.is_empty() {
+            return;
+        }
+        self.version += 1;
+        let keys: KeyWrites = writes.into_keys();
+        for (key, value) in keys {
+            match value {
+                Some(value) => {
+                    let entry: Entry = Entry {
+                        version: self.version,
+                        value,
+                    };
+                    self.values.insert(key, entry);
+                }
+                None => {
+                    self.values.remove(&key);
+                }
+            }
+        }
+    }
+}
