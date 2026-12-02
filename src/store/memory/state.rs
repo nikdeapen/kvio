@@ -79,7 +79,7 @@ impl State {
             return;
         }
         self.version += 1;
-        let (ranges, keys): (Vec<KeyRange>, KeyWrites) = writes.into_parts();
+        let (ranges, keys): (Vec<KeyRange>, KeyWrites) = writes.into_parts(self.version);
         for (start, end) in ranges {
             let start: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
             let end: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);

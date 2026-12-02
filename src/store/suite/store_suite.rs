@@ -185,6 +185,19 @@ macro_rules! store_suite {
             copies_in_pages,
         );
         $crate::store::suite::store_suite!(
+            @topic $new; stamped_keys;
+            key_holds_sequence,
+            empty_prefix_and_suffix,
+            keys_are_in_commit_order,
+            one_commit_shares_a_number,
+            hidden_from_own_reads,
+            drop_discards,
+            delete_range_after_deletes_it,
+            delete_range_before_keeps_it,
+            conflicts_with_scan,
+            on_the_store,
+        );
+        $crate::store::suite::store_suite!(
             @topic $new; syncs;
             empty_store,
             keeps_commits,

@@ -12,10 +12,23 @@ pub(super) type KeyWrites = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 ///
 /// # Note
 /// - A written key is newer than every deleted range that holds it.
+/// - A stamped key isn't known until the commit, so it is kept apart from the written keys.
 #[derive(Debug, Default)]
 pub(super) struct Writes {
     keys: KeyWrites,
     ranges: Vec<KeyRange>,
+    stamped: Vec<StampedWrite>,
+}
+
+/// The set of a key that holds the sequence number of the commit.
+#[derive(Debug)]
+struct StampedWrite {
+    prefix: Vec<u8>,
+    suffix: Vec<u8>,
+    value: Vec<u8>,
+
+    /// The number of ranges that were deleted before it.
+    ranges: usize,
 }
 
 impl Writes {
@@ -24,6 +37,17 @@ impl Writes {
     /// Adds the set of the `key` to the `value`.
     pub(super) fn add_set(&mut self, key: &[u8], value: &[u8]) {
         self.keys.insert(key.to_vec(), Some(value.to_vec()));
+    }
+
+    /// Adds the set of the key made of the `prefix`, the sequence number of the commit, and the
+    /// `suffix`, to the `value`.
+    pub(super) fn add_set_stamped(&mut self, prefix: &[u8], suffix: &[u8], value: &[u8]) {
+        self.stamped.push(StampedWrite {
+            prefix: prefix.to_vec(),
+            suffix: suffix.to_vec(),
+            value: value.to_vec(),
+            ranges: self.ranges.len(),
+        });
     }
 
     /// Adds the delete of the `key`.
@@ -52,7 +76,7 @@ impl Writes {
 
     /// Checks whether nothing was written.
     pub(super) fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.ranges.is_empty()
+        self.keys.is_empty() && self.ranges.is_empty() && self.stamped.is_empty()
     }
 
     /// Checks whether the `key` is in the `range`.
@@ -100,11 +124,27 @@ impl Writes {
 impl Writes {
     //! Commit
 
-    /// Converts the writes to the deleted ranges and the written keys.
+    /// Converts the writes to the deleted ranges and the written keys, for the commit with the
+    /// `sequence` number.
     ///
     /// # Note
     /// - The ranges are deleted first, then the keys are written.
-    pub(super) fn into_parts(self) -> (Vec<KeyRange>, KeyWrites) {
+    /// - A stamped key is left out if a range that was deleted after it holds it.
+    pub(super) fn into_parts(mut self, sequence: u64) -> (Vec<KeyRange>, KeyWrites) {
+        for stamped in self.stamped {
+            let key: Vec<u8> = [
+                stamped.prefix.as_slice(),
+                &sequence.to_be_bytes(),
+                stamped.suffix.as_slice(),
+            ]
+            .concat();
+            let is_deleted: bool = self.ranges[stamped.ranges..]
+                .iter()
+                .any(|range| Self::is_in_range(range, &key));
+            if !is_deleted {
+                self.keys.insert(key, Some(stamped.value));
+            }
+        }
         (self.ranges, self.keys)
     }
 }

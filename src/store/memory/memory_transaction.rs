@@ -2,7 +2,7 @@ use crate::memory::{Entry, MemoryStore, Reads, State, Writes};
 use crate::transact::{Durability, Isolation, Transaction};
 use crate::{
     Bounds, Buffers, CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany,
-    KeyValue, Scan, ScanKeys, Set,
+    KeyValue, Scan, ScanKeys, Set, SetStamped,
 };
 use std::iter::Peekable;
 use std::ops::Bound;
@@ -226,6 +226,13 @@ impl Exists for MemoryTransaction<'_> {
 impl Set for MemoryTransaction<'_> {
     async fn set(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         self.access().writes.add_set(key, value);
+        Ok(())
+    }
+}
+
+impl SetStamped for MemoryTransaction<'_> {
+    async fn set_stamped(&self, prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<(), Error> {
+        self.access().writes.add_set_stamped(prefix, suffix, value);
         Ok(())
     }
 }

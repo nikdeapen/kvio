@@ -1,7 +1,7 @@
 use crate::transact::{Isolation, Transaction};
 use crate::{
     CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan,
-    ScanKeys, Set, Snapshot,
+    ScanKeys, Set, SetStamped, Snapshot,
 };
 use std::ops::Bound;
 
@@ -80,6 +80,15 @@ impl<S: Store> Set for S {
     async fn set(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         let transaction: S::Transaction<'_> = self.begin();
         transaction.set(key, value).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
+impl<S: Store> SetStamped for S {
+    async fn set_stamped(&self, prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<(), Error> {
+        let transaction: S::Transaction<'_> = self.begin();
+        transaction.set_stamped(prefix, suffix, value).await?;
         transaction.commit().await?;
         Ok(())
     }
