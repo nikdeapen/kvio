@@ -326,15 +326,14 @@ impl DiskStore {
 
 impl Store for DiskStore {
     type Transaction<'a> = DiskTransaction<'a>;
-    type Snapshot<'a> = DiskSnapshot;
+    type Snapshot<'a> = DiskSnapshot<'a>;
 
     fn begin_with_isolation(&self, isolation: Isolation) -> DiskTransaction<'_> {
         DiskTransaction::new(self.store.begin(isolation), &self.log)
     }
 
-    fn snapshot(&self) -> DiskSnapshot {
-        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = self.store.entries();
-        DiskSnapshot::new(sequence, values)
+    fn snapshot(&self) -> DiskSnapshot<'_> {
+        DiskSnapshot::new(&self.store)
     }
 
     fn sequence(&self) -> u64 {

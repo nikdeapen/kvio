@@ -44,30 +44,47 @@ impl LeafPage {
     /// Writes the `value` of the `key`, from the commit with the `version`. No value deletes it.
     ///
     /// # Note
+    /// - The versions of the key that no read from the `horizon` on can see are dropped.
     /// - It gives whether the page changed.
-    pub(crate) fn write(&mut self, key: Vec<u8>, version: u64, value: Option<Vec<u8>>) -> bool {
-        match (self.search(&key), value) {
-            (Ok(index), Some(value)) => {
-                self.entries[index] = LeafEntry {
-                    key,
-                    version,
-                    value,
-                }
+    pub(crate) fn write(
+        &mut self,
+        key: &[u8],
+        version: u64,
+        value: Option<Vec<u8>>,
+        horizon: u64,
+    ) -> bool {
+        match (self.search(key), value) {
+            (Ok(index), value) => {
+                self.entries[index].write(version, value, horizon);
+                self.remove_if_empty(index);
             }
             (Err(index), Some(value)) => {
-                let entry: LeafEntry = LeafEntry {
-                    key,
-                    version,
-                    value,
-                };
+                let entry: LeafEntry = LeafEntry::new(key.to_vec(), version, value);
                 self.entries.insert(index, entry);
-            }
-            (Ok(index), None) => {
-                self.entries.remove(index);
             }
             (Err(_), None) => return false,
         }
         true
+    }
+
+    /// Drops the versions of the `key` that no read from the `horizon` on can see.
+    ///
+    /// # Note
+    /// - It gives whether the page changed.
+    pub(crate) fn prune(&mut self, key: &[u8], horizon: u64) -> bool {
+        let Ok(index) = self.search(key) else {
+            return false;
+        };
+        let is_pruned: bool = self.entries[index].prune(horizon);
+        self.remove_if_empty(index);
+        is_pruned
+    }
+
+    /// Removes the entry at the `index` if it has no versions left.
+    fn remove_if_empty(&mut self, index: usize) {
+        if self.entries[index].is_empty() {
+            self.entries.remove(index);
+        }
     }
 }
 
@@ -117,7 +134,7 @@ mod tests {
     fn page(keys: &[&[u8]]) -> LeafPage {
         let mut page: LeafPage = LeafPage::default();
         for key in keys {
-            assert!(page.write(key.to_vec(), 1, Some(key.to_vec())));
+            assert!(page.write(key, 1, Some(key.to_vec()), 1));
         }
         page
     }
@@ -134,24 +151,38 @@ mod tests {
     fn write_keeps_keys_in_order() {
         let mut page: LeafPage = page(&[b"c", b"a", b"b"]);
         assert_eq!(keys(&page), [b"a", b"b", b"c"]);
-        assert!(page.write(b"b".to_vec(), 2, Some(b"2".to_vec())));
-        let entry: &LeafEntry = page.get(b"b").unwrap();
-        assert_eq!(
-            (entry.version, entry.value.as_slice()),
-            (2, b"2".as_slice())
-        );
-        assert!(page.write(b"a".to_vec(), 3, None));
-        assert!(!page.write(b"d".to_vec(), 3, None));
+        assert!(page.write(b"b", 2, Some(b"2".to_vec()), 2));
+        let found: Option<(u64, &[u8])> = page
+            .get(b"b")
+            .and_then(|entry| entry.at(2))
+            .map(|at| (at.version, at.value));
+        assert_eq!(found, Some((2, b"2".as_slice())));
+        assert!(page.write(b"a", 3, None, 3));
+        assert!(!page.write(b"d", 3, None, 3));
         assert_eq!(keys(&page), [b"b", b"c"]);
         assert_eq!(page.get(b"a"), None);
     }
 
     #[test]
+    fn deletes_wait_for_the_horizon() {
+        let mut page: LeafPage = page(&[b"a", b"b"]);
+        assert!(page.write(b"a", 2, None, 1));
+        assert!(page.write(b"b", 2, Some(b"2".to_vec()), 1));
+        assert_eq!(keys(&page), [b"a", b"b"]);
+        assert!(!page.prune(b"a", 1));
+        assert!(page.prune(b"a", 2));
+        assert!(page.prune(b"b", 2));
+        assert!(!page.prune(b"c", 2));
+        assert_eq!(keys(&page), [b"b"]);
+        assert_eq!(page.get(b"b").map(LeafEntry::len), Some(1));
+    }
+
+    #[test]
     fn encoded_len() {
         let page: LeafPage = page(&[b"a", b"bcd"]);
-        let entries: usize = 2 * LeafEntry::OVERHEAD + 2 * (1 + 3);
+        let entries: usize = 2 * (LeafEntry::OVERHEAD + LeafEntry::VERSION_OVERHEAD) + 2 * (1 + 3);
         assert_eq!(page.encoded_len(), Page::HEADER_LEN + entries);
-        assert_eq!(page.entry_lens(), [18, 22]);
+        assert_eq!(page.entry_lens(), [22, 26]);
     }
 
     #[test]

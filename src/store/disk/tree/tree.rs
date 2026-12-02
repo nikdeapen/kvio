@@ -1,7 +1,8 @@
 use crate::disk::{InnerPage, LeafPage, Page, PageId, PageTable, TreeRange};
 use crate::{Direction, Index, IndexEntry, KeyRange, KeyWrites};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// A B+tree of the committed entries of a store.
 ///
@@ -10,11 +11,19 @@ use std::ops::Bound;
 /// - Every leaf is at the same depth.
 /// - A page that grows too large for a block splits into pages of about the same length.
 /// - A page that shrinks to a quarter of a block merges with a sibling, if the two fit in one.
+/// - It keeps the old values that a read as of a pinned version can see.
+/// - Once the last pin of a version is gone, the next commit drops the values only it could see.
 #[derive(Debug)]
 pub(crate) struct Tree {
     version: u64,
     root: PageId,
     pages: PageTable,
+
+    /// The number of pins of each pinned version.
+    pins: Mutex<BTreeMap<u64, usize>>,
+
+    /// The keys with old values kept for pins, each with the version that wrote over them.
+    stale: VecDeque<(u64, Vec<u8>)>,
 }
 
 /// A step down a [Tree], as an inner page and the index of the child it goes to.
@@ -38,9 +47,11 @@ impl Tree {
             version,
             root,
             pages,
+            pins: Mutex::default(),
+            stale: VecDeque::default(),
         };
         for (key, value) in values {
-            tree.write(key, Some(value));
+            tree.write(&key, Some(value), version);
         }
         tree
     }
@@ -81,13 +92,42 @@ impl Tree {
     }
 }
 
+impl Tree {
+    //! Versions
+
+    /// Gets the value of the `key` as of the `version`.
+    ///
+    /// # Note
+    /// - The `version` is the current one or a pinned one.
+    pub(crate) fn get_at(&self, key: &[u8], version: u64) -> Option<IndexEntry<'_>> {
+        self.leaf(key).get(key)?.at(version)
+    }
+
+    /// Gets the entries between the `start` and the `end` as of the `version`, in the `direction`.
+    ///
+    /// # Note
+    /// - The `version` is the current one or a pinned one.
+    ///
+    /// # Panics
+    /// - If the `start` is after the `end`, or they are equal and both excluded.
+    pub(crate) fn range_at<'a>(
+        &'a self,
+        start: Bound<&'a [u8]>,
+        end: Bound<&'a [u8]>,
+        direction: Direction,
+        version: u64,
+    ) -> TreeRange<'a> {
+        TreeRange::new(&self.pages, self.root, start, end, direction, version)
+    }
+}
+
 impl Index for Tree {
     fn version(&self) -> u64 {
         self.version
     }
 
     fn get(&self, key: &[u8]) -> Option<IndexEntry<'_>> {
-        Some(self.leaf(key).get(key)?.to_index_entry())
+        self.get_at(key, self.version)
     }
 
     fn range<'a>(
@@ -96,22 +136,74 @@ impl Index for Tree {
         end: Bound<&'a [u8]>,
         direction: Direction,
     ) -> impl Iterator<Item = (&'a [u8], IndexEntry<'a>)> {
-        TreeRange::new(&self.pages, self.root, start, end, direction)
+        self.range_at(start, end, direction, self.version)
     }
 
     fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
         debug_assert_eq!(sequence, self.version + 1);
 
+        let horizon: u64 = self.horizon(sequence);
         self.version = sequence;
+        self.sweep(horizon);
         for (start, end) in ranges {
-            self.delete_range(
+            let (start, end) = (
                 start.as_ref().map(Vec::as_slice),
                 end.as_ref().map(Vec::as_slice),
             );
+            self.delete_range(start, end, horizon);
         }
         for (key, value) in keys {
-            self.write(key, value);
+            self.write(&key, value, horizon);
         }
+    }
+}
+
+impl Tree {
+    //! Pins
+
+    /// Pins the current version, so the tree keeps the values that a read as of it sees.
+    ///
+    /// # Note
+    /// - It gives the version. Unpin it once its reads are done.
+    pub(crate) fn pin(&self) -> u64 {
+        *self.pins().entry(self.version).or_default() += 1;
+        self.version
+    }
+
+    /// Unpins the `version`, after a pin of it.
+    ///
+    /// # Panics
+    /// - If the `version` isn't pinned.
+    pub(crate) fn unpin(&self, version: u64) {
+        let mut pins: MutexGuard<BTreeMap<u64, usize>> = self.pins();
+        debug_assert!(pins.contains_key(&version));
+
+        if let Some(count) = pins.get_mut(&version) {
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&version);
+            }
+        }
+    }
+
+    /// Checks whether a version is pinned.
+    #[cfg(test)]
+    pub(crate) fn is_pinned(&self) -> bool {
+        !self.pins().is_empty()
+    }
+
+    /// Locks the pins.
+    fn pins(&self) -> MutexGuard<'_, BTreeMap<u64, usize>> {
+        self.pins.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gets the oldest version that a read can ask for, once the commit with the `sequence` number
+    /// is made.
+    fn horizon(&mut self, sequence: u64) -> u64 {
+        let pins: &BTreeMap<u64, usize> =
+            self.pins.get_mut().unwrap_or_else(PoisonError::into_inner);
+        pins.first_key_value()
+            .map_or(sequence, |(version, _)| *version)
     }
 }
 
@@ -119,26 +211,58 @@ impl Tree {
     //! Write
 
     /// Writes the `value` of the `key` at the current version. No value deletes the key.
-    fn write(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
-        let (steps, id): (Vec<Step>, PageId) = self.path(&key);
+    ///
+    /// # Note
+    /// - The versions of the key that no read from the `horizon` on can see are dropped.
+    fn write(&mut self, key: &[u8], value: Option<Vec<u8>>, horizon: u64) {
+        let (steps, id): (Vec<Step>, PageId) = self.path(key);
         let version: u64 = self.version;
-        let is_changed: bool = match self.pages.page_mut(id) {
-            Page::Leaf(leaf) => leaf.write(key, version, value),
-            Page::Inner(_) => false,
+        let Page::Leaf(leaf) = self.pages.page_mut(id) else {
+            return;
         };
-        if is_changed {
-            self.balance(steps, id);
+        if !leaf.write(key, version, value, horizon) {
+            return;
         }
+        if leaf.get(key).is_some_and(|entry| entry.len() > 1) {
+            self.stale.push_back((version, key.to_vec()));
+        }
+        self.balance(steps, id);
     }
 
     /// Deletes the keys between the `start` and the `end`.
-    fn delete_range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) {
+    ///
+    /// # Note
+    /// - The versions of the keys that no read from the `horizon` on can see are dropped.
+    fn delete_range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>, horizon: u64) {
         let keys: Vec<Vec<u8>> = self
             .range(start, end, Direction::Forward)
             .map(|(key, _)| key.to_vec())
             .collect();
         for key in keys {
-            self.write(key, None);
+            self.write(&key, None, horizon);
+        }
+    }
+
+    /// Drops the old values of keys that were kept for pins no read from the `horizon` on has.
+    fn sweep(&mut self, horizon: u64) {
+        while let Some((version, _)) = self.stale.front()
+            && *version <= horizon
+        {
+            if let Some((_, key)) = self.stale.pop_front() {
+                self.prune(&key, horizon);
+            }
+        }
+    }
+
+    /// Drops the versions of the `key` that no read from the `horizon` on can see.
+    fn prune(&mut self, key: &[u8], horizon: u64) {
+        let (steps, id): (Vec<Step>, PageId) = self.path(key);
+        let is_pruned: bool = match self.pages.page_mut(id) {
+            Page::Leaf(leaf) => leaf.prune(key, horizon),
+            Page::Inner(_) => false,
+        };
+        if is_pruned {
+            self.balance(steps, id);
         }
     }
 }
@@ -237,6 +361,7 @@ impl Tree {
 mod tests {
     use super::*;
     use crate::Bounds;
+    use crate::disk::LeafEntry;
     use crate::store::suite::Random;
 
     /// The version and value of each key, as a tree should have them.
@@ -321,25 +446,51 @@ mod tests {
             .collect()
     }
 
-    /// Checks that the `tree` holds the entries of the `model`, in pages that are in order.
-    fn check(tree: &Tree, model: &Model) {
+    /// Checks that the `tree` holds the entries of the `model` as of the `version`, in pages that
+    /// are in order.
+    fn check(tree: &Tree, model: &Model, version: u64) {
         audit(tree, tree.root, None, None);
         for direction in [Direction::Forward, Direction::Reverse] {
             let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
             let expected: Vec<Entry> = model_range(model, start, end, direction);
-            assert_eq!(
-                tree_range(tree, start, end, direction),
-                expected,
-                "{direction:?}"
-            );
+            let entries = tree.range_at(start, end, direction, version);
+            let entries: Vec<Entry> = entries
+                .map(|(key, at)| (key, at.version, at.value))
+                .collect();
+            assert_eq!(entries, expected, "version: {version}, {direction:?}");
         }
-        for (key, (version, value)) in model {
+        for (key, (written, value)) in model {
             let expected: IndexEntry = IndexEntry {
-                version: *version,
+                version: *written,
                 value,
             };
-            assert_eq!(tree.get(key), Some(expected), "key: {key:?}");
+            assert_eq!(
+                tree.get_at(key, version),
+                Some(expected),
+                "version: {version}, key: {key:?}"
+            );
         }
+    }
+
+    /// Gets the entries of the leaves under the page with the `id`, in key order.
+    fn leaf_entries(tree: &Tree, id: PageId) -> Vec<&LeafEntry> {
+        match tree.pages.page(id) {
+            Page::Leaf(leaf) => leaf.entries().iter().collect(),
+            Page::Inner(inner) => {
+                let children = inner.children().iter();
+                children
+                    .flat_map(|child| leaf_entries(tree, *child))
+                    .collect()
+            }
+        }
+    }
+
+    /// Gets the number of versions of the entries of the `tree`.
+    fn versions(tree: &Tree) -> usize {
+        leaf_entries(tree, tree.root)
+            .iter()
+            .map(|entry| entry.len())
+            .sum()
     }
 
     /// Applies a commit to the `model`. It deletes the `ranges`, then writes the `keys`.
@@ -448,33 +599,58 @@ mod tests {
         }
     }
 
+    /// Pins or unpins a version of the `tree` now and then. A pin keeps a copy of the `model`.
+    fn random_pins(random: &mut Random, tree: &Tree, model: &Model, pins: &mut Vec<(u64, Model)>) {
+        match random.next_below(15) {
+            0 => pins.push((tree.pin(), model.clone())),
+            1 if !pins.is_empty() => {
+                let (version, _): (u64, Model) = pins.remove(random.next_below(pins.len()));
+                tree.unpin(version);
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks that ranges between random bounds of the `tree` match the `model`.
+    fn check_ranges(random: &mut Random, tree: &Tree, model: &Model) {
+        for _ in 0..20 {
+            let (start, end): KeyRange = random_range(random, model);
+            let start: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
+            let end: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
+            for direction in [Direction::Forward, Direction::Reverse] {
+                let expected: Vec<Entry> = model_range(model, start, end, direction);
+                let entries: Vec<Entry> = tree_range(tree, start, end, direction);
+                assert_eq!(entries, expected, "{start:?}..{end:?}, {direction:?}");
+            }
+        }
+    }
+
     #[test]
     fn random_commits_match_a_map() {
         let mut random: Random = Random::new(11);
         let mut tree: Tree = Tree::default();
         let mut model: Model = Model::default();
+        let mut pins: Vec<(u64, Model)> = Vec::default();
         for version in 1..=400 {
             let (ranges, keys): (Vec<KeyRange>, KeyWrites) = random_commit(&mut random, &model);
             apply_to_model(&mut model, version, &ranges, &keys);
             tree.apply(version, ranges, keys);
+            random_pins(&mut random, &tree, &model, &mut pins);
             if version % 20 == 0 {
-                check(&tree, &model);
-                for _ in 0..20 {
-                    let (start, end): KeyRange = random_range(&mut random, &model);
-                    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (
-                        start.as_ref().map(Vec::as_slice),
-                        end.as_ref().map(Vec::as_slice),
-                    );
-                    for direction in [Direction::Forward, Direction::Reverse] {
-                        let expected: Vec<Entry> = model_range(&model, start, end, direction);
-                        let entries: Vec<Entry> = tree_range(&tree, start, end, direction);
-                        assert_eq!(entries, expected, "{start:?}..{end:?}, {direction:?}");
-                    }
+                check(&tree, &model, version);
+                check_ranges(&mut random, &tree, &model);
+                for (pinned, model) in &pins {
+                    check(&tree, model, *pinned);
                 }
             }
         }
         assert!(model.len() > 1000, "keys: {}", model.len());
         assert!(audit(&tree, tree.root, None, None) >= 3);
+        for (version, _) in pins {
+            tree.unpin(version);
+        }
+        tree.apply(401, Vec::default(), KeyWrites::default());
+        assert_eq!(versions(&tree), model.len());
     }
 
     /// Makes the key of the `number`.
@@ -553,7 +729,7 @@ mod tests {
             }
             apply_to_model(&mut model, version, &[], &keys);
             tree.apply(version, Vec::default(), keys);
-            check(&tree, &model);
+            check(&tree, &model, version);
         }
         assert_eq!(tree.pages.len(), 1);
         assert!(tree.pages.page(tree.root).is_leaf());
@@ -566,12 +742,50 @@ mod tests {
         let ranges: Vec<KeyRange> = vec![(Bound::Included(key(100)), Bound::Excluded(key(2900)))];
         apply_to_model(&mut model, 2, &ranges, &KeyWrites::default());
         tree.apply(2, ranges, KeyWrites::default());
-        check(&tree, &model);
+        check(&tree, &model, 2);
         assert_eq!(model.len(), 200);
         assert!(
             tree.pages.len() * 10 < pages,
             "pages: {}, before: {pages}",
             tree.pages.len()
         );
+    }
+
+    /// Makes a commit that deletes the first half of the keys up to the `number`, and writes over
+    /// the other half.
+    fn delete_half(number: u64) -> (Vec<KeyRange>, KeyWrites) {
+        let half: u64 = number / 2;
+        let ranges: Vec<KeyRange> = vec![(Bound::Unbounded, Bound::Excluded(key(half)))];
+        let keys: KeyWrites = (half..number)
+            .map(|at| (key(at), Some(vec![8; 100])))
+            .collect();
+        (ranges, keys)
+    }
+
+    #[test]
+    fn old_values_last_while_pinned() {
+        let (mut tree, model): (Tree, Model) = tree_of(0..1000);
+        let pinned: [u64; 2] = [tree.pin(), tree.pin()];
+        let (ranges, keys): (Vec<KeyRange>, KeyWrites) = delete_half(1000);
+        tree.apply(2, ranges, keys);
+        check(&tree, &model, 1);
+        assert_eq!(versions(&tree), 2000);
+        tree.unpin(pinned[0]);
+        tree.apply(3, Vec::default(), KeyWrites::default());
+        check(&tree, &model, 1);
+        tree.unpin(pinned[1]);
+        assert_eq!(versions(&tree), 2000);
+        tree.apply(4, Vec::default(), KeyWrites::default());
+        assert_eq!(versions(&tree), 500);
+        assert_eq!(leaf_entries(&tree, tree.root).len(), 500);
+    }
+
+    #[test]
+    fn old_values_go_without_pins() {
+        let (mut tree, _): (Tree, Model) = tree_of(0..1000);
+        let (ranges, keys): (Vec<KeyRange>, KeyWrites) = delete_half(1000);
+        tree.apply(2, ranges, keys);
+        assert_eq!(versions(&tree), 500);
+        assert_eq!(tree.stale.len(), 0);
     }
 }

@@ -2,7 +2,8 @@ use crate::disk::{InnerPage, LeafEntry, LeafPage, Page, PageId, PageTable};
 use crate::{Direction, IndexEntry};
 use std::ops::Bound;
 
-/// The entries of a [Tree](crate::disk::Tree) between two bounds, in a direction.
+/// The entries of a [Tree](crate::disk::Tree) between two bounds as of a version, in a
+/// direction.
 #[derive(Debug)]
 pub(crate) struct TreeRange<'a> {
     pages: &'a PageTable,
@@ -17,19 +18,23 @@ pub(crate) struct TreeRange<'a> {
     end: Bound<&'a [u8]>,
 
     direction: Direction,
+
+    /// The version that the range reads the entries as of.
+    version: u64,
 }
 
 impl<'a> TreeRange<'a> {
     //! Construction
 
-    /// Creates the [TreeRange] of the entries between the `start` and the `end`, in the
-    /// `direction`, under the `root`.
+    /// Creates the [TreeRange] of the entries under the `root` between the `start` and the `end`
+    /// as of the `version`, in the `direction`.
     pub(crate) fn new(
         pages: &'a PageTable,
         root: PageId,
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
+        version: u64,
     ) -> Self {
         let (from, to): (Bound<&[u8]>, Bound<&[u8]>) = match direction {
             Direction::Forward => (start, end),
@@ -41,6 +46,7 @@ impl<'a> TreeRange<'a> {
             entries: &[],
             end: to,
             direction,
+            version,
         };
         range.descend(root, from);
         range
@@ -158,13 +164,16 @@ impl<'a> Iterator for TreeRange<'a> {
     type Item = (&'a [u8], IndexEntry<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let entry: &LeafEntry = self.next_entry()?;
-        if self.is_before_end(&entry.key) {
-            Some((entry.key.as_slice(), entry.to_index_entry()))
-        } else {
-            self.steps.clear();
-            self.entries = &[];
-            None
+        while let Some(entry) = self.next_entry() {
+            if !self.is_before_end(&entry.key) {
+                self.steps.clear();
+                self.entries = &[];
+                return None;
+            }
+            if let Some(found) = entry.at(self.version) {
+                return Some((entry.key.as_slice(), found));
+            }
         }
+        None
     }
 }

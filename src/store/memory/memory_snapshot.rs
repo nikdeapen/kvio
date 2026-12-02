@@ -19,7 +19,7 @@ impl MemorySnapshot {
     //! Construction
 
     /// Creates the [MemorySnapshot].
-    pub(crate) fn new(sequence: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+    pub(super) fn new(sequence: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
         Self { sequence, values }
     }
 }
