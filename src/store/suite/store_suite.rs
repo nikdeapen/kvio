@@ -216,6 +216,24 @@ macro_rules! store_suite {
             keeps_commits,
             ignores_open_transactions,
         );
+        $crate::store::suite::store_suite!(
+            @topic $new; randomized;
+            store_operations,
+            transactions,
+            snapshots,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; concurrent;
+            increments_are_not_lost,
+            transfers_keep_total,
+            snapshot_sequences_increase,
+            no_write_skew,
+            stamped_sets_do_not_conflict,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; serializability;
+            random_history,
+        );
     };
 }
 

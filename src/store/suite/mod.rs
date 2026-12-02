@@ -1,21 +1,30 @@
 pub(crate) use block_on::*;
+pub(crate) use history::*;
 pub(crate) use key_values::*;
+pub(crate) use model::*;
+pub(crate) use random::*;
 pub(crate) use store_suite::*;
 
 mod block_on;
+mod history;
 mod key_values;
+mod model;
+mod random;
 mod store_suite;
 
 pub(crate) mod buffers;
+pub(crate) mod concurrent;
 pub(crate) mod count_ranges;
 pub(crate) mod delete_ranges;
 pub(crate) mod exists;
 pub(crate) mod get_many;
 pub(crate) mod keys;
+pub(crate) mod randomized;
 pub(crate) mod savepoints;
 pub(crate) mod scan_keys;
 pub(crate) mod scans;
 pub(crate) mod sequences;
+pub(crate) mod serializability;
 pub(crate) mod snapshots;
 pub(crate) mod stamped_keys;
 pub(crate) mod syncs;
