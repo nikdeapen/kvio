@@ -17,6 +17,7 @@ There shouldn't be a description.
 The tag denotes the section of the codebase the commit is relevant to.
 
 - `[cargo]`: the project, typically anything focused outside the `src` folder.
+- `[error]`: the crate-level error type & error handling.
 
 ## Checks
 

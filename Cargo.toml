@@ -8,3 +8,6 @@ homepage = "https://github.com/nikdeapen/kvio"
 authors = ["Nik Deapen <nik@deapen.com>"]
 edition = "2024"
 license = "MIT"
+
+[lints.clippy]
+module_inception = "allow"
