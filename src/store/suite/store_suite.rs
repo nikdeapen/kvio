@@ -38,6 +38,11 @@ macro_rules! store_suite {
             get_into_reuses_allocation,
             get_many_into_replaces,
             get_many_into_reuses_allocations,
+            scan_into_replaces,
+            scan_into_reuses_allocations,
+            scan_keys_into_replaces,
+            scan_keys_into_reuses_allocations,
+            in_transaction,
         );
         $crate::store::suite::store_suite!(
             @topic $new; get_many;
@@ -88,6 +93,55 @@ macro_rules! store_suite {
             of_store_ignores_open_transactions,
             of_transaction,
             of_transaction_before_its_commit,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; scans;
+            in_order,
+            bounds,
+            limit,
+            empty_range,
+            own_writes,
+            own_deletes_skip_limit,
+            insert_conflicts,
+            change_conflicts,
+            ignores_keys_outside_range,
+            ignores_keys_past_limit,
+            insert_before_limit_conflicts,
+            get_after_scan_is_consistent,
+            reverse_in_order,
+            reverse_bounds,
+            reverse_limit,
+            reverse_own_writes,
+            reverse_own_deletes_skip_limit,
+            reverse_ignores_keys_outside_range,
+            reverse_ignores_keys_past_limit,
+            reverse_insert_before_limit_conflicts,
+            byte_order,
+            prefix_order,
+            empty_key,
+            large_keys,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; scan_keys;
+            in_order,
+            reverse,
+            bounds,
+            limit,
+            empty_range,
+            insert_conflicts,
+            delete_conflicts,
+            ignores_keys_outside_range,
+            ignores_keys_past_limit,
+        );
+        $crate::store::suite::store_suite!(
+            @topic $new; count_ranges;
+            in_range,
+            bounds,
+            empty_range,
+            without_keys,
+            insert_conflicts,
+            delete_conflicts,
+            ignores_keys_outside_range,
         );
         $crate::store::suite::store_suite!(
             @topic $new; syncs;

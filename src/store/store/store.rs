@@ -1,5 +1,8 @@
 use crate::transact::{Isolation, Transaction};
-use crate::{Delete, Error, Exists, Get, GetMany, Set};
+use crate::{
+    CountRange, Delete, Direction, Error, Exists, Get, GetMany, KeyValue, Scan, ScanKeys, Set,
+};
+use std::ops::Bound;
 
 /// A key-value store.
 ///
@@ -75,5 +78,50 @@ impl<S: Store> Delete for S {
         transaction.delete(key).await?;
         transaction.commit().await?;
         Ok(())
+    }
+}
+
+impl<S: Store> Scan for S {
+    async fn scan_into(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        direction: Direction,
+        limit: usize,
+        entries: &mut Vec<KeyValue>,
+    ) -> Result<(), Error> {
+        let transaction: S::Transaction<'_> = self.begin();
+        transaction
+            .scan_into(start, end, direction, limit, entries)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
+impl<S: Store> ScanKeys for S {
+    async fn scan_keys_into(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        direction: Direction,
+        limit: usize,
+        keys: &mut Vec<Vec<u8>>,
+    ) -> Result<(), Error> {
+        let transaction: S::Transaction<'_> = self.begin();
+        transaction
+            .scan_keys_into(start, end, direction, limit, keys)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
+impl<S: Store> CountRange for S {
+    async fn count_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, Error> {
+        let transaction: S::Transaction<'_> = self.begin();
+        let count: u64 = transaction.count_range(start, end).await?;
+        transaction.commit().await?;
+        Ok(count)
     }
 }

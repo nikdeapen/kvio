@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::memory::{KeyWrites, Reads, Writes};
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 /// The committed values of a [MemoryStore](crate::memory::MemoryStore).
 #[derive(Debug, Default)]
@@ -28,6 +29,18 @@ impl State {
     pub(super) fn get(&self, key: &[u8]) -> Option<&Entry> {
         self.values.get(key)
     }
+
+    /// Gets the entries between the `start` and the `end`, in key order.
+    ///
+    /// # Panics
+    /// - If the `start` is after the `end`, or they are equal and both excluded.
+    pub(super) fn range(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> impl DoubleEndedIterator<Item = (&Vec<u8>, &Entry)> {
+        self.values.range::<[u8], _>((start, end))
+    }
 }
 
 impl State {
@@ -39,7 +52,7 @@ impl State {
     /// - A key that changed and changed back still conflicts, unless it was missing both times.
     ///
     /// # Errors
-    /// - [Error::Conflict] if a commit since changed a key that was read.
+    /// - [Error::Conflict] if a commit since changed a key or range that was read.
     pub(super) fn validate(&self, version: u64, reads: &Reads) -> Result<(), Error> {
         if version == self.version || reads.is_match(self) {
             Ok(())

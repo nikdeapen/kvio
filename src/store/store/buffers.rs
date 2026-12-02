@@ -1,3 +1,5 @@
+use crate::KeyValue;
+
 /// The buffers that reads fill.
 ///
 /// # Note
@@ -40,6 +42,33 @@ impl Buffers {
             (buffer, value) => *buffer = value.map(<[u8]>::to_vec),
         }
     }
+
+    /// Sets the key at the `index` of the `keys` to the `key`.
+    ///
+    /// # Panics
+    /// - If the `index` is past the end of the `keys`.
+    pub(crate) fn set_key(keys: &mut Vec<Vec<u8>>, index: usize, key: &[u8]) {
+        debug_assert!(index <= keys.len());
+
+        if index == keys.len() {
+            keys.push(Vec::default());
+        }
+        Self::set_bytes(&mut keys[index], Some(key));
+    }
+
+    /// Sets the entry at the `index` of the `entries` to the `key` and the `value`.
+    ///
+    /// # Panics
+    /// - If the `index` is past the end of the `entries`.
+    pub(crate) fn set_entry(entries: &mut Vec<KeyValue>, index: usize, key: &[u8], value: &[u8]) {
+        debug_assert!(index <= entries.len());
+
+        if index == entries.len() {
+            entries.push(KeyValue::default());
+        }
+        Self::set_bytes(&mut entries[index].0, Some(key));
+        Self::set_bytes(&mut entries[index].1, Some(value));
+    }
 }
 
 #[cfg(test)]
@@ -48,6 +77,9 @@ mod tests {
 
     /// Bytes that may be missing.
     type Bytes<'a> = Option<&'a [u8]>;
+
+    /// A list of keys.
+    type Keys<'a> = &'a [&'a [u8]];
 
     #[test]
     fn set_bytes() {
@@ -107,5 +139,49 @@ mod tests {
                 .collect();
             assert_eq!(values, expected, "old: {old:?}, index: {index}");
         }
+    }
+
+    #[test]
+    fn set_key() {
+        let test_cases: &[(Keys, usize, &[u8], Keys)] = &[
+            (&[], 0, b"new", &[b"new"]),
+            (&[b"old"], 0, b"new", &[b"new"]),
+            (&[b"old"], 0, b"", &[b""]),
+            (&[b"a"], 1, b"new", &[b"a", b"new"]),
+            (&[b"a", b"old"], 1, b"new", &[b"a", b"new"]),
+        ];
+
+        for (old, index, key, expected) in test_cases {
+            let mut keys: Vec<Vec<u8>> = old.iter().map(|key| key.to_vec()).collect();
+            Buffers::set_key(&mut keys, *index, key);
+            let expected: Vec<Vec<u8>> = expected.iter().map(|key| key.to_vec()).collect();
+            assert_eq!(keys, expected, "old: {old:?}, index: {index}");
+        }
+    }
+
+    #[test]
+    fn set_entry() {
+        let mut entries: Vec<KeyValue> = Vec::default();
+        Buffers::set_entry(&mut entries, 0, b"a", b"1");
+        Buffers::set_entry(&mut entries, 1, b"b", b"2");
+        assert_eq!(
+            entries,
+            vec![
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), b"2".to_vec())
+            ]
+        );
+        let key: *const u8 = entries[0].0.as_ptr();
+        let value: *const u8 = entries[0].1.as_ptr();
+        Buffers::set_entry(&mut entries, 0, b"c", b"3");
+        assert_eq!(
+            entries,
+            vec![
+                (b"c".to_vec(), b"3".to_vec()),
+                (b"b".to_vec(), b"2".to_vec())
+            ]
+        );
+        assert_eq!(entries[0].0.as_ptr(), key);
+        assert_eq!(entries[0].1.as_ptr(), value);
     }
 }
