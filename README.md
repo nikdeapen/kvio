@@ -90,3 +90,31 @@ async fn usage() -> Result<(), Error> {
     Ok(())
 }
 ```
+
+A `DiskStore` keeps its entries in a file, and works the same way.
+
+```rust
+use kvio::disk::{DiskStore, DiskTransaction};
+use kvio::transact::{Durability, Transaction};
+use kvio::{Error, Get, Set, Store};
+
+async fn usage() -> Result<(), Error> {
+    // Create a store in a new file. A file is open in one store at a time.
+    let store: DiskStore = DiskStore::create("fruit.kvio").await?;
+
+    // An immediate commit is durable once it returns.
+    store.set(b"apple", b"red").await?;
+
+    // A deferred commit is durable after the next sync or close.
+    let transaction: DiskTransaction = store.begin();
+    transaction.set(b"plum", b"purple").await?;
+    transaction.commit_with_durability(Durability::Deferred).await?;
+    store.close().await?;
+
+    // Opening the file again replays its log.
+    let store: DiskStore = DiskStore::open("fruit.kvio").await?;
+    assert_eq!(store.get(b"plum").await?, Some(b"purple".to_vec()));
+
+    Ok(())
+}
+```
