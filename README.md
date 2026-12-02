@@ -105,10 +105,13 @@ async fn usage() -> Result<(), Error> {
     // An immediate commit is durable once it returns.
     store.set(b"apple", b"red").await?;
 
-    // A deferred commit is durable after the next sync or close.
+    // A deferred commit is durable after the next sync, checkpoint or close.
     let transaction: DiskTransaction = store.begin();
     transaction.set(b"plum", b"purple").await?;
     transaction.commit_with_durability(Durability::Deferred).await?;
+
+    // A checkpoint writes an image while commits go on, and frees the log before it.
+    store.checkpoint().await?;
     store.close().await?;
 
     // Opening the file again replays its log.

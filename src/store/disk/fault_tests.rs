@@ -1,33 +1,11 @@
 use crate::disk::{DiskStore, DiskTransaction, FaultFile, StoreFile};
-use crate::store::suite::block_on;
+use crate::store::suite::{WakeFlag, block_on};
 use crate::transact::{Durability, Transaction};
 use crate::{Direction, Get, KeyValue, Scan, Set, Snapshot, Store};
 use std::ops::Bound;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
-
-/// A waker that notes that it was woken.
-#[derive(Debug, Default)]
-struct Flag {
-    woken: AtomicBool,
-}
-
-impl Flag {
-    //! Properties
-
-    /// Checks if it was woken.
-    fn is_woken(&self) -> bool {
-        self.woken.load(Ordering::Relaxed)
-    }
-}
-
-impl Wake for Flag {
-    fn wake(self: Arc<Self>) {
-        self.woken.store(true, Ordering::Relaxed);
-    }
-}
+use std::task::{Context, Poll, Waker};
 
 /// Creates a store in the `file`.
 fn create(file: &FaultFile) -> DiskStore {
@@ -90,6 +68,7 @@ fn fail_store(file: &FaultFile, store: DiskStore, after: u64) -> Vec<KeyValue> {
     commit_after_failure(&store);
     file.fail_from(u64::MAX);
     assert_eq!(block_on(store.sync()), Err(FaultFile::FAILED));
+    assert_eq!(block_on(store.checkpoint()), Err(FaultFile::FAILED));
     read_after_failure(&store);
     assert_eq!(block_on(store.close()), Err(FaultFile::FAILED));
     entries(&open(file))
@@ -104,6 +83,34 @@ fn failed_store_still_reads() {
         let file: FaultFile = FaultFile::new();
         let store: DiskStore = create(&file);
         assert_eq!(fail_store(&file, store, *after), *reopened, "case: {name}");
+    }
+}
+
+#[test]
+fn failed_checkpoint_keeps_the_store() {
+    let test_cases: &[(&str, u64)] = &[
+        ("image write", 0),
+        ("image sync", 1),
+        ("header write", 2),
+        ("header sync", 3),
+    ];
+    for (name, after) in test_cases {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore = create(&file);
+        assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+        file.fail_from(file.ops() + after);
+        assert_eq!(
+            block_on(store.checkpoint()),
+            Err(FaultFile::FAILED),
+            "case: {name}"
+        );
+        file.fail_from(u64::MAX);
+        assert_eq!(block_on(store.set(b"b", b"2")), Ok(()), "case: {name}");
+        assert_eq!(block_on(store.checkpoint()), Ok(()), "case: {name}");
+        assert_eq!(block_on(store.set(b"c", b"3")), Ok(()), "case: {name}");
+        drop(store);
+        let expected: [KeyValue; 3] = [entry(b"a", b"1"), entry(b"b", b"2"), entry(b"c", b"3")];
+        assert_eq!(entries(&open(&file)), expected, "case: {name}");
     }
 }
 
@@ -131,7 +138,7 @@ fn next_task_takes_over_a_dropped_flush() {
     file.stall_writes(true);
     let mut first: Pin<Box<_>> = Box::pin(begin_set(&store, b"a").commit());
     let mut second: Pin<Box<_>> = Box::pin(begin_set(&store, b"b").commit());
-    let flag: Arc<Flag> = Arc::new(Flag::default());
+    let flag: Arc<WakeFlag> = Arc::new(WakeFlag::default());
     let waker: Waker = Waker::from(flag.clone());
     let mut context: Context = Context::from_waker(&waker);
     assert!(first.as_mut().poll(&mut context).is_pending());

@@ -1,9 +1,12 @@
 use crate::Error;
-use crate::disk::{BlockAllocator, BlockBuf, BlockFile, BlockId, LogReader, LogRecord, LogSegment};
+use crate::disk::{
+    BlockAllocator, BlockBuf, BlockFile, BlockId, LogPosition, LogReader, LogRecord, LogSegment,
+    Waiters,
+};
 use crate::memory::{KeyRange, KeyWrites};
 use std::future::poll_fn;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::task::{Poll, Waker};
+use std::task::Poll;
 
 /// The write-ahead log of a store, in segments of its file.
 ///
@@ -13,6 +16,7 @@ use std::task::{Poll, Waker};
 /// - A flush only writes blocks past the synced ones. So a torn write can't harm a durable record.
 /// - A flush that starts a segment writes its header, and reserves the next segment.
 /// - The log holds the allocator of its file's blocks, since its flushes reserve segments.
+/// - A checkpoint trims the segments before its image's position off the log.
 /// - One task flushes at a time. The tasks that wait meanwhile share the next flush.
 /// - A failed flush fails the log for good.
 #[derive(Debug)]
@@ -41,7 +45,13 @@ struct LogState {
     /// - The blocks of records are counted over the segments, from the first one on.
     end: u64,
 
-    /// The first block of each segment, from the first one on. The last one is reserved.
+    /// The number of the first of the segments.
+    first: u64,
+
+    /// The first block of each segment, from the one with the `first` number on.
+    ///
+    /// # Note
+    /// - The last one is reserved.
     segments: Vec<BlockId>,
 
     /// The allocator of the file's blocks.
@@ -51,7 +61,7 @@ struct LogState {
     flushing: bool,
 
     /// The tasks that wait for a flush to end.
-    waiters: Vec<Waker>,
+    waiters: Waiters,
 }
 
 /// What a task does next to make records durable.
@@ -104,10 +114,11 @@ impl<F: BlockFile> Log<F> {
             appended: sequence,
             durable: sequence,
             end: 0,
+            first: 0,
             segments: vec![first],
             allocator,
             flushing: false,
-            waiters: Vec::default(),
+            waiters: Waiters::default(),
         };
         Self {
             file,
@@ -137,20 +148,39 @@ impl<F: BlockFile> Log<F> {
     /// Gives each record of the log with the `salt` in the `file` to the `replay`, in order.
     ///
     /// # Note
-    /// - The log's first segment is at the `first` block. Its first record is after the `sequence`.
+    /// - It starts at the `start`.
     /// - It gives the first block of each segment it found, as [LogReader::into_segments] does.
     pub(crate) async fn replay(
         file: &F,
-        first: BlockId,
+        start: LogPosition,
         salt: u64,
-        sequence: u64,
         mut replay: impl FnMut(LogRecord),
     ) -> Result<Vec<BlockId>, Error> {
-        let mut reader: LogReader<F> = LogReader::new(file, first, salt, sequence).await?;
+        let mut reader: LogReader<F> = LogReader::new(file, start, salt).await?;
         while let Some(record) = reader.next_record().await? {
             replay(record);
         }
         Ok(reader.into_segments())
+    }
+}
+
+impl<F: BlockFile> Log<F> {
+    //! Properties
+
+    /// Gets the log's file.
+    pub(crate) fn file(&self) -> &F {
+        &self.file
+    }
+
+    /// Gets the position where the next flush writes.
+    pub(crate) fn position(&self) -> LogPosition {
+        let state: MutexGuard<LogState> = self.state();
+        let number: u64 = state.end / LogSegment::RECORD_BLOCKS;
+        LogPosition {
+            segment: state.segments[(number - state.first) as usize],
+            block: state.end,
+            sequence: state.durable,
+        }
     }
 }
 
@@ -240,7 +270,7 @@ impl<F: BlockFile> Log<F> {
                 state.flushing = true;
                 return Poll::Ready(Ok(Turn::Flush(Flush { log: self })));
             }
-            state.add_waiter(context.waker());
+            state.waiters.add_waker(context.waker());
             Poll::Pending
         })
     }
@@ -274,6 +304,45 @@ impl<F: BlockFile> Log<F> {
     }
 }
 
+impl<F: BlockFile> Log<F> {
+    //! Blocks
+
+    /// Allocates the `count` lowest free blocks of the file, growing it if too few are free.
+    ///
+    /// # Panics
+    /// - If the file can't grow.
+    pub(crate) fn alloc(&self, count: u64) -> Vec<BlockId> {
+        self.state().allocator.alloc(count)
+    }
+
+    /// Frees the `blocks` of the file.
+    ///
+    /// # Panics
+    /// - If one of them isn't in use.
+    pub(crate) fn free(&self, blocks: &[BlockId]) {
+        let mut state: MutexGuard<LogState> = self.state();
+        for block in blocks {
+            state.allocator.free_run(block.index()..block.index() + 1);
+        }
+    }
+
+    /// Trims the segments before the one of the `start` off the log, and frees them.
+    ///
+    /// # Panics
+    /// - If the `start` is after the position where the next flush writes.
+    pub(crate) fn trim(&self, start: LogPosition) {
+        let mut state: MutexGuard<LogState> = self.state();
+        debug_assert!(start.block <= state.end);
+
+        let count: u64 = start.number().saturating_sub(state.first);
+        let trimmed: Vec<BlockId> = state.segments.drain(..count as usize).collect();
+        for segment in trimmed {
+            state.allocator.free_run(LogSegment::run(segment));
+        }
+        state.first += count;
+    }
+}
+
 impl<F: BlockFile> Flush<'_, F> {
     //! Run
 
@@ -293,7 +362,7 @@ impl<F: BlockFile> Drop for Flush<'_, F> {
     fn drop(&mut self) {
         let mut state: MutexGuard<LogState> = self.log.state();
         state.flushing = false;
-        state.wake_all();
+        state.waiters.wake_all();
     }
 }
 
@@ -343,7 +412,7 @@ impl LogState {
             done,
             &mut run.as_bytes_mut()[header * BlockBuf::BLOCK_SIZE..],
         );
-        let segment: u64 = self.segments[number as usize].index();
+        let segment: u64 = self.segments[(number - self.first) as usize].index();
         if offset > 0 {
             return (BlockId::new(segment + 1 + offset), run);
         }
@@ -363,34 +432,17 @@ impl LogState {
     /// Gets the first block of the segment with the `number`, and reserves it if it isn't.
     ///
     /// # Panics
-    /// - If a segment before it isn't reserved.
+    /// - If it was trimmed, or a segment before it isn't reserved.
     fn segment(&mut self, number: u64) -> BlockId {
-        debug_assert!(number as usize <= self.segments.len());
+        let index: u64 = number - self.first;
+        debug_assert!(index as usize <= self.segments.len());
 
-        if let Some(segment) = self.segments.get(number as usize) {
+        if let Some(segment) = self.segments.get(index as usize) {
             return *segment;
         }
         let segment: BlockId = self.allocator.alloc_run(LogSegment::BLOCKS);
         self.segments.push(segment);
         segment
-    }
-}
-
-impl LogState {
-    //! Waiters
-
-    /// Adds the `waker` to the waiters, unless it would wake the same task as one of them.
-    fn add_waiter(&mut self, waker: &Waker) {
-        if !self.waiters.iter().any(|waiter| waiter.will_wake(waker)) {
-            self.waiters.push(waker.clone());
-        }
-    }
-
-    /// Wakes every waiter.
-    fn wake_all(&mut self) {
-        for waker in self.waiters.drain(..) {
-            waker.wake();
-        }
     }
 }
 
@@ -450,13 +502,38 @@ mod tests {
         blocks.iter().map(|block| block.index()).collect()
     }
 
+    /// Makes the position at the `block` of records, after the `sequence`.
+    ///
+    /// # Note
+    /// - The `segment` is the first block of the block's segment.
+    fn position(segment: u64, block: u64, sequence: u64) -> LogPosition {
+        LogPosition {
+            segment: BlockId::new(segment),
+            block,
+            sequence,
+        }
+    }
+
     /// Replays the log in the file at the `path`, and gives the sequence numbers of its records.
     fn replay(path: &TempPath) -> Vec<u64> {
+        replay_from(path, position(1, 0, 0))
+    }
+
+    /// Replays the log in the file at the `path` from the `start` on, as [replay] does.
+    fn replay_from(path: &TempPath, start: LogPosition) -> Vec<u64> {
         let file: StdFile = StdFile::open(path.path()).unwrap();
         let mut sequences: Vec<u64> = Vec::default();
         let replay = |record: LogRecord| sequences.push(record.sequence());
-        block_on(Log::replay(&file, BlockId::new(1), SALT, 0, replay)).unwrap();
+        block_on(Log::replay(&file, start, SALT, replay)).unwrap();
         sequences
+    }
+
+    /// Appends the records of three commits whose flush crosses into the third segment.
+    fn append_across_segments(log: &Log<StdFile>) {
+        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
+        let value: Vec<u8> = vec![7; filling(2 * LogSegment::RECORD_BLOCKS)];
+        assert_eq!(log.append(2, &[], &set(b"b", &value)), Ok(()));
+        assert_eq!(log.append(3, &[], &set(b"c", b"3")), Ok(()));
     }
 
     /// Reads the bytes of the file at the `path`.
@@ -574,10 +651,7 @@ mod tests {
     fn flush_across_segments() {
         let path: TempPath = TempPath::new("flush_across_segments");
         let log: Log<StdFile> = new_log(&path);
-        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
-        let value: Vec<u8> = vec![7; filling(2 * LogSegment::RECORD_BLOCKS)];
-        assert_eq!(log.append(2, &[], &set(b"b", &value)), Ok(()));
-        assert_eq!(log.append(3, &[], &set(b"c", b"3")), Ok(()));
+        append_across_segments(&log);
         assert_eq!(block_on(log.sync()), Ok(()));
         let bytes: Vec<u8> = read(&path);
         let nexts: Vec<Option<u64>> = (0..3)
@@ -588,5 +662,53 @@ mod tests {
         assert_eq!(indexes(&segments), [1, 257, 513, 769]);
         assert_eq!(allocator.len(), 1025);
         assert_eq!(replay(&path), [1, 2, 3]);
+    }
+
+    #[test]
+    fn position_follows_flushes() {
+        let path: TempPath = TempPath::new("position_follows_flushes");
+        let log: Log<StdFile> = new_log(&path);
+        assert_eq!(log.position(), position(1, 0, 0));
+        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
+        assert_eq!(log.position(), position(1, 0, 0));
+        assert_eq!(block_on(log.sync()), Ok(()));
+        assert_eq!(log.position(), position(1, 1, 1));
+        let value: Vec<u8> = vec![7; filling(LogSegment::RECORD_BLOCKS - 1)];
+        assert_eq!(log.append(2, &[], &set(b"b", &value)), Ok(()));
+        assert_eq!(block_on(log.sync()), Ok(()));
+        assert_eq!(log.position(), position(257, 255, 2));
+    }
+
+    #[test]
+    fn trim_frees_the_segments_before_the_start() {
+        let path: TempPath = TempPath::new("trim_frees_the_segments_before_the_start");
+        let log: Log<StdFile> = new_log(&path);
+        append_across_segments(&log);
+        assert_eq!(block_on(log.sync()), Ok(()));
+        let start: LogPosition = log.position();
+        assert_eq!(start, position(513, 2 * LogSegment::RECORD_BLOCKS + 1, 3));
+        log.trim(start);
+        log.trim(start);
+        let value: Vec<u8> = vec![7; filling(LogSegment::RECORD_BLOCKS)];
+        assert_eq!(log.append(4, &[], &set(b"d", &value)), Ok(()));
+        assert_eq!(block_on(log.sync()), Ok(()));
+        let (_, allocator, segments) = log.into_parts();
+        assert_eq!(indexes(&segments), [513, 769, 1]);
+        assert_eq!(
+            (allocator.len(), allocator.free()),
+            (1025, vec![(257, 513)])
+        );
+        assert_eq!(replay_from(&path, start), [4]);
+    }
+
+    #[test]
+    fn alloc_then_free() {
+        let path: TempPath = TempPath::new("alloc_then_free");
+        let log: Log<StdFile> = new_log(&path);
+        let blocks: Vec<BlockId> = log.alloc(2);
+        assert_eq!(indexes(&blocks), [257, 258]);
+        log.free(&blocks[..1]);
+        let (_, allocator, _) = log.into_parts();
+        assert_eq!((allocator.len(), allocator.free()), (259, vec![(257, 258)]));
     }
 }

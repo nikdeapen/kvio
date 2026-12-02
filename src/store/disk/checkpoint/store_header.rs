@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding};
+use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding, LogPosition};
 
 /// The header of a store's file, which names the store's image and its log.
 ///
@@ -19,8 +19,11 @@ pub(crate) struct StoreHeader {
     /// The first block of the image.
     pub(crate) image: BlockId,
 
-    /// The first block of the log, whose first record is the one after the image.
-    pub(crate) log: BlockId,
+    /// The position in the log where a replay starts.
+    ///
+    /// # Note
+    /// - The replay skips the records that the image has.
+    pub(crate) log: LogPosition,
 
     /// The salt of the log.
     pub(crate) salt: u64,
@@ -42,7 +45,7 @@ impl StoreHeader {
     const VERSION: u32 = 2;
 
     /// The length of a header without its checksum.
-    const LEN: usize = 8 + 5 * 8;
+    const LEN: usize = 8 + 7 * 8;
 }
 
 impl StoreHeader {
@@ -94,11 +97,13 @@ impl StoreHeader {
         let mut bytes: Vec<u8> = Vec::default();
         bytes.extend_from_slice(&Self::MARK);
         bytes.extend_from_slice(&Self::VERSION.to_le_bytes());
-        let numbers: [u64; 5] = [
+        let numbers: [u64; 7] = [
             self.number,
             self.sequence,
             self.image.index(),
-            self.log.index(),
+            self.log.segment.index(),
+            self.log.block,
+            self.log.sequence,
             self.salt,
         ];
         for number in numbers {
@@ -132,7 +137,11 @@ impl StoreHeader {
             number: number()?,
             sequence: number()?,
             image: Self::block(number()?)?,
-            log: Self::block(number()?)?,
+            log: LogPosition {
+                segment: Self::block(number()?)?,
+                block: number()?,
+                sequence: number()?,
+            },
             salt: number()?,
         })
     }
@@ -155,7 +164,11 @@ mod tests {
             number,
             sequence: 10 * number,
             image: BlockId::new(2 + number),
-            log: BlockId::new(3 + number),
+            log: LogPosition {
+                segment: BlockId::new(3 + number),
+                block: 4 * number,
+                sequence: 9 * number,
+            },
             salt: 0x5A17 + number,
         }
     }
@@ -188,10 +201,11 @@ mod tests {
     #[test]
     fn encode() {
         let bytes: Vec<u8> = header(1).encode();
-        assert_eq!(bytes.len(), 52);
+        assert_eq!(bytes.len(), 68);
         assert_eq!(&bytes[..8], b"kvio\x02\0\0\0");
         assert_eq!(bytes[8..16], 1u64.to_le_bytes());
-        assert_eq!(bytes[48..], crc32c::crc32c(&bytes[..48]).to_le_bytes());
+        assert_eq!(bytes[48..56], 9u64.to_le_bytes());
+        assert_eq!(bytes[64..], crc32c::crc32c(&bytes[..64]).to_le_bytes());
     }
 
     #[test]
@@ -205,12 +219,12 @@ mod tests {
         let test_cases: &[(&str, Vec<u8>, u64, bool)] = &[
             ("valid", valid.clone(), 1, true),
             ("wrong place", valid.clone(), 0, false),
-            ("zeros", vec![0; 52], 0, false),
-            ("short", valid[..51].to_vec(), 1, false),
+            ("zeros", vec![0; 68], 0, false),
+            ("short", valid[..67].to_vec(), 1, false),
             ("mark", changed(0), 1, false),
             ("version", changed(4), 1, false),
             ("number", changed(8), 1, false),
-            ("checksum", changed(48), 1, false),
+            ("checksum", changed(64), 1, false),
         ];
         for (name, bytes, place, whole) in test_cases {
             let decoded: Option<StoreHeader> = StoreHeader::decode(bytes, *place);
@@ -221,12 +235,12 @@ mod tests {
     #[test]
     fn decode_a_block_past_the_max() {
         let mut header: StoreHeader = header(0);
-        header.log = BlockId::new(BlockId::MAX_INDEX);
+        header.log.segment = BlockId::new(BlockId::MAX_INDEX);
         let mut bytes: Vec<u8> = header.encode();
         assert_eq!(StoreHeader::decode(&bytes, 0), Some(header));
         bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
-        let checksum: u32 = crc32c::crc32c(&bytes[..48]);
-        bytes[48..].copy_from_slice(&checksum.to_le_bytes());
+        let checksum: u32 = crc32c::crc32c(&bytes[..64]);
+        bytes[64..].copy_from_slice(&checksum.to_le_bytes());
         assert_eq!(StoreHeader::decode(&bytes, 0), None);
     }
 

@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::disk::{BlockBuf, BlockFile, BlockId, LogRecord, LogSegment};
+use crate::disk::{BlockBuf, BlockFile, BlockId, LogPosition, LogRecord, LogSegment};
 
 /// Reads the records of a [Log](crate::disk::Log) from its file, in order.
 ///
@@ -16,6 +16,9 @@ pub(crate) struct LogReader<'a, F: BlockFile> {
 
     /// The number of whole blocks in the file.
     blocks: u64,
+
+    /// The number of the first of the segments.
+    first: u64,
 
     /// The first block of each segment whose header was read, then of the next segment.
     segments: Vec<BlockId>,
@@ -46,26 +49,18 @@ impl<F: BlockFile> LogReader<'_, F> {
 impl<'a, F: BlockFile> LogReader<'a, F> {
     //! Construction
 
-    /// Creates the [LogReader] of the log with the `salt` in the `file`.
-    ///
-    /// # Note
-    /// - The log's first segment starts at the `first` block.
-    /// - The log's first record is the one after the `sequence` number.
-    pub(crate) async fn new(
-        file: &'a F,
-        first: BlockId,
-        salt: u64,
-        sequence: u64,
-    ) -> Result<Self, Error> {
+    /// Creates the [LogReader] of the log with the `salt` in the `file`, from the `start` on.
+    pub(crate) async fn new(file: &'a F, start: LogPosition, salt: u64) -> Result<Self, Error> {
         Ok(Self {
             file,
             salt,
             blocks: file.blocks().await?,
-            segments: vec![first],
+            first: start.number(),
+            segments: vec![start.segment],
             bytes: Vec::default(),
-            start: 0,
-            offset: 0,
-            sequence,
+            start: start.block,
+            offset: start.block * Self::BLOCK_SIZE,
+            sequence: start.sequence,
         })
     }
 }
@@ -73,7 +68,7 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
 impl<F: BlockFile> LogReader<'_, F> {
     //! Conversion
 
-    /// Converts the reader into the first block of each segment it found.
+    /// Converts the reader into the first block of each segment it found, from the start's on.
     ///
     /// # Note
     /// - They are the segments whose header it read, then the segment the last of them names.
@@ -199,12 +194,12 @@ impl<F: BlockFile> LogReader<'_, F> {
     /// - It gives `None` if the segment doesn't have a whole header of the log.
     ///
     /// # Panics
-    /// - If a segment before it doesn't have its header read.
+    /// - If it is before the start's segment, or a segment before it doesn't have its header read.
     async fn segment(&mut self, number: u64) -> Result<Option<BlockId>, Error> {
-        let read: u64 = self.segments.len() as u64 - 1;
-        debug_assert!(number <= read);
+        let read: u64 = self.first + self.segments.len() as u64 - 1;
+        debug_assert!(self.first <= number && number <= read);
 
-        let segment: BlockId = self.segments[number as usize];
+        let segment: BlockId = self.segments[(number - self.first) as usize];
         if number < read {
             return Ok(Some(segment));
         }
@@ -226,6 +221,7 @@ mod tests {
     use crate::disk::{StdFile, TempPath};
     use crate::memory::KeyWrites;
     use crate::store::suite::block_on;
+    use std::ops::Range;
 
     const BLOCK: usize = BlockBuf::BLOCK_SIZE;
 
@@ -288,16 +284,36 @@ mod tests {
         file
     }
 
+    /// Makes the position at the `block` of records, after the `sequence`.
+    ///
+    /// # Note
+    /// - The `segment` is the first block of the block's segment.
+    fn position(segment: u64, block: u64, sequence: u64) -> LogPosition {
+        LogPosition {
+            segment: BlockId::new(segment),
+            block,
+            sequence,
+        }
+    }
+
     /// Reads the log of the file with the `bytes`, after the `sequence`.
     ///
     /// # Note
     /// - The log starts at the `first` block.
-    /// - It gives the sequence numbers of the records read, and the segments found.
+    /// - It gives what [read_from] gives.
     fn read_file(bytes: &[u8], first: u64, sequence: u64) -> (Vec<u64>, Vec<BlockId>) {
+        read_from(bytes, position(first, 0, sequence))
+    }
+
+    /// Reads the log of the file with the `bytes`, from the `start` on.
+    ///
+    /// # Note
+    /// - It gives the sequence numbers of the records read, and the segments found.
+    fn read_from(bytes: &[u8], start: LogPosition) -> (Vec<u64>, Vec<BlockId>) {
         let path: TempPath = TempPath::new("read");
         std::fs::write(path.path(), bytes).unwrap();
         let file: StdFile = StdFile::open(path.path()).unwrap();
-        let reader = LogReader::new(&file, BlockId::new(first), SALT, sequence);
+        let reader = LogReader::new(&file, start, SALT);
         let mut reader: LogReader<StdFile> = block_on(reader).unwrap();
         let mut sequences: Vec<u64> = Vec::default();
         while let Some(record) = block_on(reader.next_record()).unwrap() {
@@ -422,6 +438,26 @@ mod tests {
         let (sequences, segments) = read_file(&log_file(0, &records.concat()), 0, 0);
         assert_eq!(sequences, (1..=402).collect::<Vec<u64>>());
         assert_eq!(segments, blocks(&[0, 256, 512, 768]));
+    }
+
+    #[test]
+    fn next_record_from_a_position() {
+        let records: Vec<Vec<u8>> = (1..=300)
+            .map(|sequence| flush(&[small(sequence)]))
+            .collect();
+        let bytes: Vec<u8> = log_file(0, &records.concat());
+        let test_cases: &[(LogPosition, Range<u64>, &[u64])] = &[
+            (position(256, 255, 255), 256..301, &[256, 512]),
+            (position(256, 260, 260), 261..301, &[256, 512]),
+            (position(256, 260, 259), 0..0, &[256, 512]),
+            (position(0, 255, 255), 0..0, &[0]),
+            (position(256, 300, 300), 0..0, &[256, 512]),
+        ];
+        for (start, sequences, segments) in test_cases {
+            let expected: (Vec<u64>, Vec<BlockId>) =
+                (sequences.clone().collect(), blocks(segments));
+            assert_eq!(read_from(&bytes, *start), expected, "start: {start:?}");
+        }
     }
 
     #[test]

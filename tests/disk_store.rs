@@ -248,13 +248,19 @@ fn threads_share_a_store() {
                 }
             });
         }
-        scope.spawn(move || {
-            for _ in 0..3 {
-                block_on(sendable(store_ref.sync())).unwrap();
-            }
-        });
+        for _ in 0..2 {
+            scope.spawn(move || {
+                for _ in 0..3 {
+                    block_on(sendable(store_ref.sync())).unwrap();
+                    block_on(sendable(store_ref.checkpoint())).unwrap();
+                }
+            });
+        }
     });
-    block_on(sendable(sendable(store).close())).unwrap();
+    let expected: Vec<KeyValue> = scan_all(&store);
+    assert_eq!(expected.len(), (THREADS * SETS) as usize);
+    drop(sendable(store));
     let store: DiskStore = block_on(sendable(DiskStore::open(temp.path()))).unwrap();
-    assert_eq!(scan_all(&store).len(), (THREADS * SETS) as usize);
+    assert_eq!(scan_all(&store), expected);
+    block_on(sendable(store.close())).unwrap();
 }

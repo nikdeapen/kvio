@@ -1,4 +1,5 @@
 use crate::disk::{BlockBuf, BlockId, Encoding};
+use std::ops::Range;
 
 /// The header of a segment of a log, in the segment's first block.
 ///
@@ -34,6 +35,15 @@ impl LogSegment {
 
     /// The length of a header without its checksum.
     const LEN: usize = 4 + 3 * 8;
+}
+
+impl LogSegment {
+    //! Blocks
+
+    /// Gets the run of blocks of the segment that starts at the `first` block.
+    pub(crate) fn run(first: BlockId) -> Range<u64> {
+        first.index()..first.index() + Self::BLOCKS
+    }
 }
 
 impl LogSegment {
@@ -87,6 +97,11 @@ mod tests {
             number,
             next: BlockId::new(100 + number),
         }
+    }
+
+    #[test]
+    fn run() {
+        assert_eq!(LogSegment::run(BlockId::new(3)), 3..259);
     }
 
     #[test]

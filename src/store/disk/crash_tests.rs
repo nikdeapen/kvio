@@ -23,8 +23,10 @@ const SEGMENT_LEN: usize = LogSegment::RECORD_BLOCKS as usize * BlockBuf::BLOCK_
 ///
 /// # Note
 /// - The first two commits fill the first segment. So the third one starts the second segment.
-/// - The last two commits are flushed together, and the last one crosses into the third segment.
-const ACROSS_SEGMENTS: [(usize, Durability); 5] = [
+/// - Then a checkpoint frees the first segment.
+/// - The next two commits are flushed together, and the second one crosses into the third segment.
+/// - That reserves the freed segment as the fourth one. The last commit crosses into it.
+const ACROSS_SEGMENTS: [(usize, Durability); 6] = [
     (0, Durability::Immediate),
     (
         SEGMENT_LEN - BlockBuf::BLOCK_SIZE - 54,
@@ -33,7 +35,11 @@ const ACROSS_SEGMENTS: [(usize, Durability); 5] = [
     (0, Durability::Immediate),
     (SEGMENT_LEN / 2, Durability::Deferred),
     (SEGMENT_LEN / 2, Durability::Immediate),
+    (SEGMENT_LEN, Durability::Immediate),
 ];
+
+/// The number of the commit of [ACROSS_SEGMENTS] that a checkpoint comes after.
+const ACROSS_CHECKPOINT: u64 = 2;
 
 /// Gets every entry of the `store`.
 fn entries(store: &DiskStore) -> Vec<KeyValue> {
@@ -87,13 +93,18 @@ fn commit(store: &DiskStore, number: u64) -> bool {
     immediate
 }
 
-/// Syncs, or reopens, the `store` in the `file` after the commit with the `number`.
+/// Syncs, checkpoints, or reopens, the `store` in the `file` after the commit with the `number`.
 ///
 /// # Note
-/// - It gives the store, and whether it synced.
+/// - It gives the store, and whether its commits are durable.
+/// - Each checkpoint comes after a deferred commit, so its log starts before the commit's record.
 /// - One reopen drops the store, so the open replays the log and writes an image.
 /// - Another reopen closes the store, so the open only reads the image.
 fn after_commit(store: DiskStore, file: &FaultFile, number: u64) -> (DiskStore, bool) {
+    if number % 6 == 5 {
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        return (store, true);
+    }
     if number == COMMITS / 3 {
         assert_eq!(block_on(store.sync()), Ok(()));
         drop(store);
@@ -136,6 +147,9 @@ fn run_across_segments(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Opt
         let value: Vec<u8> = vec![number as u8; len];
         assert_eq!(block_on(transaction.set(&key, &value)), Ok(()));
         assert!(block_on(transaction.commit_with_durability(durability)).is_ok());
+        if number == ACROSS_CHECKPOINT {
+            assert_eq!(block_on(store.checkpoint()), Ok(()));
+        }
         (store, durability == Durability::Immediate)
     })
 }
@@ -302,8 +316,13 @@ fn across_segments_starts_and_crosses_segments() {
         block_on(file.read(BlockId::new(block), BlockBuf::new(1))).unwrap()
     };
     let first: u64 = StoreHeader::END + 1;
-    for number in [1, 2] {
-        let header: BlockBuf = read(first + number * LogSegment::BLOCKS);
+    let segments: [(u64, u64); 3] = [
+        (1, first + LogSegment::BLOCKS),
+        (2, first + 2 * LogSegment::BLOCKS),
+        (3, StoreHeader::END),
+    ];
+    for (number, block) in segments {
+        let header: BlockBuf = read(block);
         let segment: Option<LogSegment> = LogSegment::decode(header.as_bytes(), salt, number);
         assert!(segment.is_some(), "number: {number}");
     }

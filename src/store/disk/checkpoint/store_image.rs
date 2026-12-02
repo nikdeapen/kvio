@@ -29,6 +29,27 @@ impl StoreImage {
 }
 
 impl StoreImage {
+    //! Write
+
+    /// Writes the image of the `values` to blocks of the `file`, and syncs it.
+    ///
+    /// # Note
+    /// - The `alloc` gets the number of blocks that the image takes, and gives free blocks.
+    /// - It gives the image's blocks.
+    pub(crate) async fn write(
+        file: &impl BlockFile,
+        values: &BTreeMap<Vec<u8>, Vec<u8>>,
+        alloc: impl FnOnce(u64) -> Vec<BlockId>,
+    ) -> Result<Vec<BlockId>, Error> {
+        let bytes: Vec<u8> = Self::encode(values);
+        let blocks: Vec<BlockId> = alloc(BlockChain::blocks_for(bytes.len()) as u64);
+        BlockChain::write(file, &blocks, &bytes).await?;
+        file.sync().await?;
+        Ok(blocks)
+    }
+}
+
+impl StoreImage {
     //! Encoding
 
     /// Encodes the image of the `values`.
@@ -60,7 +81,7 @@ impl StoreImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::MemoryFile;
+    use crate::disk::{CrashWrite, MemoryFile};
     use crate::store::suite::block_on;
 
     /// Makes the values of the `entries`.
@@ -120,10 +141,11 @@ mod tests {
         let file: MemoryFile = MemoryFile::new();
         let large: Vec<u8> = vec![7; 3 * BlockChain::PART_LEN];
         let values: BTreeMap<Vec<u8>, Vec<u8>> = values(&[(b"a", b"1"), (b"b", &large)]);
-        let bytes: Vec<u8> = StoreImage::encode(&values);
-        let blocks: Vec<BlockId> = (5..9).map(BlockId::new).collect();
-        block_on(BlockChain::write(&file, &blocks, &bytes)).unwrap();
-        let read = block_on(StoreImage::read(&file, BlockId::new(5)));
+        let alloc = |count: u64| (5..5 + count).map(BlockId::new).collect();
+        let blocks: Vec<BlockId> = block_on(StoreImage::write(&file, &values, alloc)).unwrap();
+        assert_eq!(blocks.len(), 4);
+        let synced: MemoryFile = file.crash(|_| CrashWrite::Lost);
+        let read = block_on(StoreImage::read(&synced, BlockId::new(5)));
         assert_eq!(read, Ok((values, blocks)));
     }
 

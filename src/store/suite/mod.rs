@@ -4,6 +4,7 @@ pub(crate) use key_values::*;
 pub(crate) use model::*;
 pub(crate) use random::*;
 pub(crate) use store_suite::*;
+pub(crate) use wake_flag::*;
 
 mod block_on;
 mod history;
@@ -11,6 +12,7 @@ mod key_values;
 mod model;
 mod random;
 mod store_suite;
+mod wake_flag;
 
 pub(crate) mod buffers;
 pub(crate) mod concurrent;
