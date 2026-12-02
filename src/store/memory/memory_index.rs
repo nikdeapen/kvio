@@ -1,0 +1,114 @@
+use crate::{Direction, Index, IndexEntry, KeyRange, KeyWrites};
+use std::collections::BTreeMap;
+use std::iter;
+use std::ops::Bound;
+
+/// The committed entries of a [MemoryStore](crate::memory::MemoryStore), in a map.
+#[derive(Debug, Default)]
+pub(crate) struct MemoryIndex {
+    version: u64,
+    entries: BTreeMap<Vec<u8>, Entry>,
+}
+
+/// A committed value.
+#[derive(Debug)]
+struct Entry {
+    version: u64,
+    value: Vec<u8>,
+}
+
+impl MemoryIndex {
+    //! Construction
+
+    /// Creates the [MemoryIndex] with the `values`, as of the commit with the `version`.
+    ///
+    /// # Note
+    /// - Each value has the `version`.
+    pub(crate) fn new(version: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        let entry = |(key, value): (Vec<u8>, Vec<u8>)| (key, Entry { version, value });
+        Self {
+            version,
+            entries: values.into_iter().map(entry).collect(),
+        }
+    }
+}
+
+impl Entry {
+    //! Properties
+
+    /// Gets the entry as an [IndexEntry].
+    fn to_index_entry(&self) -> IndexEntry<'_> {
+        IndexEntry {
+            version: self.version,
+            value: &self.value,
+        }
+    }
+}
+
+impl Index for MemoryIndex {
+    fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn get(&self, key: &[u8]) -> Option<IndexEntry<'_>> {
+        self.entries.get(key).map(Entry::to_index_entry)
+    }
+
+    fn range<'a>(
+        &'a self,
+        start: Bound<&'a [u8]>,
+        end: Bound<&'a [u8]>,
+        direction: Direction,
+    ) -> impl Iterator<Item = (&'a [u8], IndexEntry<'a>)> {
+        let mut entries = self.entries.range::<[u8], _>((start, end));
+        let next = move || match direction {
+            Direction::Forward => entries.next(),
+            Direction::Reverse => entries.next_back(),
+        };
+        iter::from_fn(next).map(|(key, entry)| (key.as_slice(), entry.to_index_entry()))
+    }
+
+    fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
+        debug_assert_eq!(sequence, self.version + 1);
+
+        self.version = sequence;
+        self.delete_ranges(ranges);
+        self.write_keys(keys);
+    }
+}
+
+impl MemoryIndex {
+    //! Commit
+
+    /// Deletes the keys in each of the `ranges`.
+    fn delete_ranges(&mut self, ranges: Vec<KeyRange>) {
+        for range in ranges {
+            let deleted: Vec<Vec<u8>> = self
+                .entries
+                .range(range)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in deleted {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    /// Writes each of the `keys` at the current version. A key without a value is deleted.
+    fn write_keys(&mut self, keys: KeyWrites) {
+        for (key, value) in keys {
+            match value {
+                Some(value) => {
+                    let entry: Entry = Entry {
+                        version: self.version,
+                        value,
+                    };
+                    self.entries.insert(key, entry);
+                }
+                None => {
+                    self.entries.remove(&key);
+                }
+            }
+        }
+    }
+}

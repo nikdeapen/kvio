@@ -3,9 +3,9 @@ use crate::disk::{
     DiskTransaction, Log, LogPosition, LogRecord, LogSegment, StdFile, StoreFile, StoreHeader,
     StoreImage,
 };
-use crate::memory::{KeyRange, KeyWrites, MemoryStore};
+use crate::memory::MemoryIndex;
 use crate::transact::Isolation;
-use crate::{Error, Store};
+use crate::{Error, IndexStore, KeyRange, KeyWrites, Store};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
@@ -25,7 +25,7 @@ use std::path::Path;
 /// - The reads of a failed store can see the commits whose log writes failed.
 #[derive(Debug)]
 pub struct DiskStore {
-    store: MemoryStore,
+    store: IndexStore<MemoryIndex>,
     log: Log<StoreFile>,
     checkpoints: Checkpoints,
 }
@@ -51,12 +51,8 @@ impl DiskStore {
         let values: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::default();
         let checkpoint: Checkpoint =
             Self::write_checkpoint(&file, &mut allocator, 0, 0, &values).await?;
-        Ok(Self::from_parts(
-            MemoryStore::new(),
-            file,
-            allocator,
-            checkpoint,
-        ))
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        Ok(Self::from_parts(store, file, allocator, checkpoint))
     }
 
     /// Opens the [DiskStore] in the file at the `path`, with the entries of its image and log.
@@ -82,7 +78,8 @@ impl DiskStore {
     pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
         let header: StoreHeader = StoreHeader::read(&file).await?;
         let (values, image) = StoreImage::read(&file, header.image).await?;
-        let store: MemoryStore = MemoryStore::from_values(header.sequence, values);
+        let store: IndexStore<MemoryIndex> =
+            IndexStore::new(MemoryIndex::new(header.sequence, values));
         let segments: Vec<BlockId> = Self::replay(&file, header, &store).await?;
         let opened: Checkpoint = Checkpoint { header, image };
         let mut allocator: BlockAllocator =
@@ -99,7 +96,7 @@ impl DiskStore {
     async fn replay(
         file: &StoreFile,
         header: StoreHeader,
-        store: &MemoryStore,
+        store: &IndexStore<MemoryIndex>,
     ) -> Result<Vec<BlockId>, Error> {
         let replay = |record: LogRecord| {
             if record.sequence() > header.sequence {
@@ -115,7 +112,7 @@ impl DiskStore {
     /// # Panics
     /// - If the checkpoint's log doesn't start at its first segment.
     fn from_parts(
-        store: MemoryStore,
+        store: IndexStore<MemoryIndex>,
         file: StoreFile,
         allocator: BlockAllocator,
         checkpoint: Checkpoint,
@@ -167,8 +164,7 @@ impl DiskStore {
         let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
         // The position comes before the snapshot, so every commit after the snapshot is after it.
         let start: LogPosition = self.log.position();
-        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) =
-            self.store.snapshot().into_parts();
+        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = self.store.entries();
         if sequence == turn.header().sequence {
             return Ok(());
         }
@@ -262,7 +258,7 @@ impl DiskStore {
     async fn reopen(
         file: &StoreFile,
         allocator: &mut BlockAllocator,
-        store: &MemoryStore,
+        store: &IndexStore<MemoryIndex>,
         opened: Checkpoint,
         segments: &[BlockId],
     ) -> Result<Checkpoint, Error> {
@@ -274,7 +270,7 @@ impl DiskStore {
             Self::free(file, allocator, &[], segments).await?;
             return Ok(Checkpoint { header, ..opened });
         }
-        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = store.snapshot().into_parts();
+        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = store.entries();
         let checkpoint: Checkpoint =
             Self::write_checkpoint(file, allocator, number, sequence, &values).await?;
         Self::free(file, allocator, &opened.image, segments).await?;
@@ -322,8 +318,7 @@ impl DiskStore {
         if self.store.sequence() == latest.header.sequence {
             return Ok(());
         }
-        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) =
-            self.store.snapshot().into_parts();
+        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = self.store.entries();
         let (file, mut allocator, segments) = self.log.into_parts();
         let number: u64 = latest.header.number + 1;
         Self::write_checkpoint(&file, &mut allocator, number, sequence, &values).await?;
@@ -336,11 +331,12 @@ impl Store for DiskStore {
     type Snapshot<'a> = DiskSnapshot;
 
     fn begin_with_isolation(&self, isolation: Isolation) -> DiskTransaction<'_> {
-        DiskTransaction::new(self.store.begin_with_isolation(isolation), &self.log)
+        DiskTransaction::new(self.store.begin(isolation), &self.log)
     }
 
     fn snapshot(&self) -> DiskSnapshot {
-        DiskSnapshot::new(self.store.snapshot())
+        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = self.store.entries();
+        DiskSnapshot::new(sequence, values)
     }
 
     fn sequence(&self) -> u64 {
@@ -356,7 +352,6 @@ impl Store for DiskStore {
 mod tests {
     use super::*;
     use crate::disk::{BlockBuf, FaultFile, TempPath};
-    use crate::memory::KeyWrites;
     use crate::store::suite::block_on;
     use crate::transact::{Durability, Transaction};
     use crate::{Delete, DeleteRange, Direction, Get, KeyValue, Scan, Set, SetStamped};

@@ -218,8 +218,8 @@ impl<F: BlockFile> LogReader<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::KeyWrites;
     use crate::disk::{StdFile, TempPath};
-    use crate::memory::KeyWrites;
     use crate::store::suite::block_on;
     use std::ops::Range;
 

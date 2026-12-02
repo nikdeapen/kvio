@@ -1,6 +1,5 @@
-use crate::Error;
 use crate::disk::Encoding;
-use crate::memory::{KeyRange, KeyWrites};
+use crate::{Error, KeyRange, KeyWrites};
 use std::ops::Bound;
 
 /// The record of a commit in a [Log](crate::disk::Log).

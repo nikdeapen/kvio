@@ -1,8 +1,8 @@
-use crate::memory::State;
+use crate::{Direction, Error, Index};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-/// What a [MemoryTransaction](crate::memory::MemoryTransaction) read from the store.
+/// What an [IndexTransaction](crate::IndexTransaction) read from the store.
 #[derive(Debug, Default)]
 pub(super) struct Reads {
     /// The version of each key read. A missing key has no version.
@@ -52,30 +52,45 @@ impl Reads {
 impl Reads {
     //! Validation
 
-    /// Checks whether the reads still match the `state`.
-    pub(super) fn is_match(&self, state: &State) -> bool {
+    /// Checks that the reads, made at the `version`, still match the `index`.
+    ///
+    /// # Note
+    /// - A key that changed and changed back still conflicts, unless it was missing both times.
+    ///
+    /// # Errors
+    /// - [Error::Conflict] if a commit since changed a key or range that was read.
+    pub(super) fn validate<I: Index>(&self, version: u64, index: &I) -> Result<(), Error> {
+        if version == index.version() || self.is_match(index) {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        }
+    }
+
+    /// Checks whether the reads still match the `index`.
+    fn is_match<I: Index>(&self, index: &I) -> bool {
         let keys_match: bool = self
             .keys
             .iter()
-            .all(|(key, version)| state.get(key).map(|entry| entry.version) == *version);
-        keys_match && self.ranges.iter().all(|range| range.is_match(state))
+            .all(|(key, version)| index.get(key).map(|entry| entry.version) == *version);
+        keys_match && self.ranges.iter().all(|range| range.is_match(index))
     }
 }
 
 impl RangeRead {
     //! Validation
 
-    /// Checks whether the range still has the same entries in the `state`.
-    fn is_match(&self, state: &State) -> bool {
+    /// Checks whether the range still has the same entries in the `index`.
+    fn is_match<I: Index>(&self, index: &I) -> bool {
         let start: Bound<&[u8]> = self.start.as_ref().map(Vec::as_slice);
         let end: Bound<&[u8]> = self.end.as_ref().map(Vec::as_slice);
         let seen = self
             .entries
             .iter()
             .map(|(key, version)| (key.as_slice(), *version));
-        state
-            .range(start, end)
-            .map(|(key, entry)| (key.as_slice(), entry.version))
+        index
+            .range(start, end, Direction::Forward)
+            .map(|(key, entry)| (key, entry.version))
             .eq(seen)
     }
 }

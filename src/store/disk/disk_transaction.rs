@@ -1,9 +1,9 @@
 use crate::disk::{Log, StoreFile};
-use crate::memory::MemoryTransaction;
+use crate::memory::MemoryIndex;
 use crate::transact::{Durability, Isolation, Savepoint, Transaction};
 use crate::{
-    CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan,
-    ScanKeys, Set, SetStamped,
+    CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, IndexTransaction,
+    KeyValue, Scan, ScanKeys, Set, SetStamped,
 };
 use std::ops::Bound;
 
@@ -13,7 +13,7 @@ use std::ops::Bound;
 /// - Its commit appends its writes to the store's log before it applies them.
 #[derive(Debug)]
 pub struct DiskTransaction<'a> {
-    transaction: MemoryTransaction<'a>,
+    transaction: IndexTransaction<'a, MemoryIndex>,
     log: &'a Log<StoreFile>,
 }
 
@@ -21,7 +21,10 @@ impl<'a> DiskTransaction<'a> {
     //! Construction
 
     /// Creates the [DiskTransaction] of the `transaction` on the store's entries.
-    pub(super) fn new(transaction: MemoryTransaction<'a>, log: &'a Log<StoreFile>) -> Self {
+    pub(super) fn new(
+        transaction: IndexTransaction<'a, MemoryIndex>,
+        log: &'a Log<StoreFile>,
+    ) -> Self {
         Self { transaction, log }
     }
 }
@@ -118,11 +121,11 @@ impl Transaction for DiskTransaction<'_> {
     }
 
     async fn savepoint(&self) -> Result<Savepoint, Error> {
-        self.transaction.savepoint().await
+        Ok(self.transaction.savepoint())
     }
 
     async fn rollback_to(&self, savepoint: Savepoint) -> Result<(), Error> {
-        self.transaction.rollback_to(savepoint).await
+        self.transaction.rollback_to(savepoint)
     }
 
     async fn commit_with_durability(self, durability: Durability) -> Result<u64, Error> {

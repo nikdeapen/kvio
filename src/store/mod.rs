@@ -1,5 +1,7 @@
+pub(crate) use index::*;
 pub use store::*;
 
+mod index;
 mod store;
 
 #[cfg(test)]

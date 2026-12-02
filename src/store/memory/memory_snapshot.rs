@@ -19,17 +19,8 @@ impl MemorySnapshot {
     //! Construction
 
     /// Creates the [MemorySnapshot].
-    pub(super) fn new(sequence: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+    pub(crate) fn new(sequence: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
         Self { sequence, values }
-    }
-}
-
-impl MemorySnapshot {
-    //! Conversion
-
-    /// Converts the snapshot into its sequence number and its copy of the entries.
-    pub(crate) fn into_parts(self) -> (u64, BTreeMap<Vec<u8>, Vec<u8>>) {
-        (self.sequence, self.values)
     }
 }
 

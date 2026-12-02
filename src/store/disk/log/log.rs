@@ -1,9 +1,8 @@
-use crate::Error;
 use crate::disk::{
     BlockAllocator, BlockBuf, BlockFile, BlockId, LogPosition, LogReader, LogRecord, LogSegment,
     Waiters,
 };
-use crate::memory::{KeyRange, KeyWrites};
+use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;

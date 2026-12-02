@@ -2,6 +2,7 @@ use crate::memory::MemorySnapshot;
 use crate::{
     CountRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan, ScanKeys, Snapshot,
 };
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
 /// A view of a [DiskStore](crate::disk::DiskStore) as it was at one moment.
@@ -16,9 +17,11 @@ pub struct DiskSnapshot {
 impl DiskSnapshot {
     //! Construction
 
-    /// Creates the [DiskSnapshot] of the `snapshot` of the store's entries.
-    pub(super) fn new(snapshot: MemorySnapshot) -> Self {
-        Self { snapshot }
+    /// Creates the [DiskSnapshot] with the `values`, as of the commit with the `sequence` number.
+    pub(super) fn new(sequence: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        Self {
+            snapshot: MemorySnapshot::new(sequence, values),
+        }
     }
 }
 

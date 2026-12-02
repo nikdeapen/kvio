@@ -8,7 +8,7 @@ pub(crate) type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 /// The value written to each key. A deleted key has no value.
 pub(crate) type KeyWrites = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
-/// What a [MemoryTransaction](crate::memory::MemoryTransaction) wrote, to apply on commit.
+/// What an [IndexTransaction](crate::IndexTransaction) wrote, to apply on commit.
 ///
 /// # Note
 /// - A written key is newer than every deleted range that holds it.
