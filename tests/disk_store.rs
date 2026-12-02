@@ -1,0 +1,260 @@
+use kvio::disk::{DiskSnapshot, DiskStore, DiskTransaction};
+use kvio::memory::MemoryStore;
+use kvio::transact::{Durability, Isolation, Transaction};
+use kvio::{Delete, Direction, Error, Get, KeyValue, Scan, Set, Store};
+use std::io::ErrorKind;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+use std::thread;
+
+/// A path for a test's file.
+///
+/// # Note
+/// - The file is removed when this is dropped.
+struct TempPath {
+    path: PathBuf,
+}
+
+impl TempPath {
+    //! Construction
+
+    /// Creates the [TempPath] with no file at it. The `name` shows in the path.
+    fn new(name: &str) -> Self {
+        let file_name: String = format!("kvio-outside-{}-{name}", std::process::id());
+        let path: PathBuf = std::env::temp_dir().join(file_name);
+        let _ = std::fs::remove_file(&path);
+        Self { path }
+    }
+}
+
+impl TempPath {
+    //! Properties
+
+    /// Gets the path.
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Runs the `future` to its end on this thread.
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut context: Context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        thread::yield_now();
+    }
+}
+
+/// Gives the `value` back. It only builds for a value that can move to another thread.
+fn sendable<T: Send>(value: T) -> T {
+    value
+}
+
+/// Gets the kind of the I/O `error`.
+fn kind_of(error: Error) -> Option<ErrorKind> {
+    match error {
+        Error::Io { kind, .. } => Some(kind),
+        _ => None,
+    }
+}
+
+/// Scans every entry of the `store`.
+fn scan_all(store: &DiskStore) -> Vec<KeyValue> {
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+    block_on(store.scan(start, end, Direction::Forward, usize::MAX)).unwrap()
+}
+
+/// Makes an entry of the `key` and the `value`.
+fn entry(key: &[u8], value: &[u8]) -> KeyValue {
+    (key.to_vec(), value.to_vec())
+}
+
+/// Copies every entry of the `snapshot` in scans of two entries.
+fn copy<S: Get + Scan>(snapshot: &S) -> Vec<KeyValue> {
+    let mut entries: Vec<KeyValue> = Vec::default();
+    loop {
+        let start: Bound<&[u8]> = match entries.last() {
+            Some((last, _)) => Bound::Excluded(last),
+            None => Bound::Unbounded,
+        };
+        let scan = snapshot.scan(start, Bound::Unbounded, Direction::Forward, 2);
+        let page: Vec<KeyValue> = block_on(scan).unwrap();
+        let whole: bool = page.len() == 2;
+        entries.extend(page);
+        if !whole {
+            return entries;
+        }
+    }
+}
+
+/// Checks that a snapshot of the `store` keeps the entries it was taken with.
+fn check_snapshot<S: Store>(store: &S) {
+    block_on(store.set(b"apple", b"red")).unwrap();
+    block_on(store.set(b"banana", b"yellow")).unwrap();
+    block_on(store.set(b"cherry", b"red")).unwrap();
+    let snapshot: S::Snapshot<'_> = sendable(store.snapshot());
+    block_on(store.set(b"apple", b"green")).unwrap();
+    block_on(store.delete(b"banana")).unwrap();
+    block_on(store.set(b"date", b"brown")).unwrap();
+    let old: [KeyValue; 3] = [
+        entry(b"apple", b"red"),
+        entry(b"banana", b"yellow"),
+        entry(b"cherry", b"red"),
+    ];
+    assert_eq!(copy(&snapshot), old);
+    let value: Option<Vec<u8>> = block_on(sendable(snapshot.get(b"apple"))).unwrap();
+    assert_eq!(value, Some(b"red".to_vec()));
+    assert_eq!(block_on(snapshot.get(b"date")), Ok(None));
+    let new: [KeyValue; 3] = [
+        entry(b"apple", b"green"),
+        entry(b"cherry", b"red"),
+        entry(b"date", b"brown"),
+    ];
+    assert_eq!(copy(&store.snapshot()), new);
+}
+
+/// Makes commits in the `store`, and gives the entries after them.
+fn commit_some(store: &DiskStore) -> Vec<KeyValue> {
+    block_on(store.set(b"apple", b"red")).unwrap();
+    block_on(store.set(b"banana", b"yellow")).unwrap();
+    let transaction: DiskTransaction = store.begin_with_isolation(Isolation::Serializable);
+    assert_eq!(transaction.isolation(), Isolation::Serializable);
+    let color: Option<Vec<u8>> = block_on(transaction.get(b"apple")).unwrap();
+    block_on(transaction.set(b"cherry", &color.unwrap())).unwrap();
+    block_on(transaction.delete(b"banana")).unwrap();
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Included(b"b"), Bound::Excluded(b"d"));
+    let own: Vec<KeyValue> =
+        block_on(transaction.scan(start, end, Direction::Forward, 10)).unwrap();
+    assert_eq!(own, [entry(b"cherry", b"red")]);
+    assert_eq!(block_on(store.get(b"cherry")), Ok(None));
+    assert_eq!(block_on(transaction.commit()), Ok(3));
+    let large: Vec<u8> = (0..300_000_u32).map(|at| (at % 251) as u8).collect();
+    block_on(store.set(b"blueberry", &large)).unwrap();
+    let expected: Vec<KeyValue> = vec![
+        entry(b"apple", b"red"),
+        entry(b"blueberry", &large),
+        entry(b"cherry", b"red"),
+    ];
+    assert_eq!(scan_all(store), expected);
+    expected
+}
+
+#[test]
+fn store_keeps_its_commits_through_a_close() {
+    let temp: TempPath = TempPath::new("store_keeps_its_commits_through_a_close");
+    let store: DiskStore = block_on(DiskStore::create(temp.path())).unwrap();
+    let mut expected: Vec<KeyValue> = commit_some(&store);
+    block_on(store.close()).unwrap();
+    let store: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
+    assert_eq!(scan_all(&store), expected);
+    let deferred: DiskTransaction = store.begin();
+    block_on(deferred.set(b"date", b"brown")).unwrap();
+    block_on(deferred.commit_with_durability(Durability::Deferred)).unwrap();
+    block_on(store.close()).unwrap();
+    let store: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
+    expected.push(entry(b"date", b"brown"));
+    assert_eq!(scan_all(&store), expected);
+    assert_eq!(store.sequence(), 5);
+}
+
+#[test]
+fn store_keeps_its_commits_through_a_drop() {
+    let temp: TempPath = TempPath::new("store_keeps_its_commits_through_a_drop");
+    let store: DiskStore = block_on(DiskStore::create(temp.path())).unwrap();
+    let expected: Vec<KeyValue> = commit_some(&store);
+    drop(store);
+    let store: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
+    assert_eq!(scan_all(&store), expected);
+}
+
+#[test]
+fn snapshots_keep_the_entries_they_were_taken_with() {
+    let temp: TempPath = TempPath::new("snapshots_keep_the_entries_they_were_taken_with");
+    let store: DiskStore = block_on(DiskStore::create(temp.path())).unwrap();
+    check_snapshot(&store);
+    check_snapshot(&MemoryStore::new());
+    let snapshot: DiskSnapshot = store.snapshot();
+    block_on(store.set(b"apple", b"gone")).unwrap();
+    block_on(store.sync()).unwrap();
+    assert_eq!(
+        block_on(snapshot.get(b"apple")),
+        Ok(Some(b"green".to_vec()))
+    );
+    drop(snapshot);
+    block_on(store.close()).unwrap();
+}
+
+#[test]
+fn transactions_conflict() {
+    let temp: TempPath = TempPath::new("transactions_conflict");
+    let store: DiskStore = block_on(DiskStore::create(temp.path())).unwrap();
+    block_on(store.set(b"count", b"1")).unwrap();
+    let first: DiskTransaction = store.begin();
+    let second: DiskTransaction = store.begin();
+    assert_eq!(block_on(first.get(b"count")), Ok(Some(b"1".to_vec())));
+    assert_eq!(block_on(second.get(b"count")), Ok(Some(b"1".to_vec())));
+    block_on(first.set(b"count", b"2")).unwrap();
+    block_on(second.set(b"count", b"3")).unwrap();
+    assert_eq!(block_on(first.commit()), Ok(2));
+    assert_eq!(block_on(second.commit()), Err(Error::Conflict));
+    assert_eq!(block_on(store.get(b"count")), Ok(Some(b"2".to_vec())));
+}
+
+#[test]
+fn bad_files_are_an_error() {
+    let temp: TempPath = TempPath::new("bad_files_are_an_error");
+    let create = || block_on(DiskStore::create(temp.path()));
+    let open = || block_on(DiskStore::open(temp.path()));
+    assert_eq!(kind_of(open().unwrap_err()), Some(ErrorKind::NotFound));
+    let store: DiskStore = create().unwrap();
+    assert_eq!(open().unwrap_err(), Error::FileInUse);
+    assert_eq!(
+        kind_of(create().unwrap_err()),
+        Some(ErrorKind::AlreadyExists)
+    );
+    block_on(store.close()).unwrap();
+    std::fs::write(temp.path(), [7; 3 * 4096]).unwrap();
+    assert_eq!(open().unwrap_err(), Error::UnknownFormat);
+}
+
+#[test]
+fn threads_share_a_store() {
+    const THREADS: u32 = 4;
+    const SETS: u32 = 200;
+    let temp: TempPath = TempPath::new("threads_share_a_store");
+    let store: DiskStore = block_on(sendable(DiskStore::create(temp.path()))).unwrap();
+    let store_ref: &DiskStore = &store;
+    thread::scope(|scope| {
+        for worker in 0..THREADS {
+            scope.spawn(move || {
+                for number in 0..SETS {
+                    let key: [u8; 8] = (u64::from(worker) << 32 | u64::from(number)).to_be_bytes();
+                    let transaction: DiskTransaction = sendable(store_ref.begin());
+                    block_on(sendable(transaction.set(&key, &[worker as u8; 100]))).unwrap();
+                    block_on(sendable(transaction.commit())).unwrap();
+                    let value: Option<Vec<u8>> = block_on(sendable(store_ref.get(&key))).unwrap();
+                    assert_eq!(value, Some(vec![worker as u8; 100]));
+                }
+            });
+        }
+        scope.spawn(move || {
+            for _ in 0..3 {
+                block_on(sendable(store_ref.sync())).unwrap();
+            }
+        });
+    });
+    block_on(sendable(sendable(store).close())).unwrap();
+    let store: DiskStore = block_on(sendable(DiskStore::open(temp.path()))).unwrap();
+    assert_eq!(scan_all(&store).len(), (THREADS * SETS) as usize);
+}
