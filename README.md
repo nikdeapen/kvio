@@ -16,3 +16,77 @@ This library provides a single node transactional key-value store.
 - Scope
     - We limit the scope to single node key-value storage.
     - Networking is out of scope but the building blocks for Raft on-top are a priority.
+
+## Usage
+
+The stores are async and run on any executor. A `MemoryStore` keeps its entries in memory.
+
+```rust
+use kvio::memory::{MemorySnapshot, MemoryStore, MemoryTransaction};
+use kvio::transact::{Durability, Savepoint, Transaction};
+use kvio::{
+    CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan,
+    ScanKeys, Set, SetStamped, Store,
+};
+use std::ops::Bound;
+
+async fn usage() -> Result<(), Error> {
+    let store: MemoryStore = MemoryStore::new();
+
+    // Set a key. Internally, this happens inside a transaction.
+    store.set(b"apple", b"red").await?;
+
+    // A transaction commits all of its writes or none.
+    let transaction: MemoryTransaction = store.begin();
+    if transaction.get(b"apple").await?.is_some() {
+        transaction.set(b"cherry", b"red").await?;
+    }
+    transaction.commit().await?;
+
+    // A snapshot reads the store as it was when the snapshot was taken.
+    let snapshot: MemorySnapshot = store.snapshot();
+    store.set(b"apple", b"green").await?;
+    assert_eq!(snapshot.get(b"apple").await?, Some(b"red".to_vec()));
+
+    // A range delete deletes the keys between its bounds.
+    store.delete_range(Bound::Included(b"a"), Bound::Excluded(b"b")).await?;
+    assert_eq!(store.get(b"apple").await?, None);
+
+    // Many keys can be read at once, and a key can be checked without reading its value.
+    let values: Vec<Option<Vec<u8>>> = store.get_many(&[b"apple", b"cherry"]).await?;
+    assert_eq!(values, vec![None, Some(b"red".to_vec())]);
+    assert!(store.exists(b"cherry").await?);
+
+    // A scan reads a range in key order, with or without the values. A count only counts it.
+    let entries: Vec<KeyValue> = store
+        .scan(Bound::Included(b"c"), Bound::Unbounded, Direction::Forward, 10)
+        .await?;
+    assert_eq!(entries, vec![(b"cherry".to_vec(), b"red".to_vec())]);
+    let keys: Vec<Vec<u8>> = store
+        .scan_keys(Bound::Unbounded, Bound::Unbounded, Direction::Reverse, 10)
+        .await?;
+    assert_eq!(keys, vec![b"cherry".to_vec()]);
+    assert_eq!(store.count_range(Bound::Unbounded, Bound::Unbounded).await?, 1);
+
+    // A savepoint lets a transaction discard the writes it makes after it.
+    let transaction: MemoryTransaction = store.begin();
+    let savepoint: Savepoint = transaction.savepoint().await?;
+    transaction.delete(b"cherry").await?;
+    transaction.rollback_to(savepoint).await?;
+
+    // A commit gives its sequence number. A stamped key holds that number.
+    transaction.set_stamped(b"log/", b"", b"entry").await?;
+    let sequence: u64 = transaction.commit().await?;
+    let key: Vec<u8> = [b"log/".as_slice(), &sequence.to_be_bytes()].concat();
+    assert_eq!(store.get(&key).await?, Some(b"entry".to_vec()));
+    assert!(store.exists(b"cherry").await?);
+
+    // A deferred commit can return before it is durable. A sync makes it durable.
+    let transaction: MemoryTransaction = store.begin();
+    transaction.set(b"plum", b"purple").await?;
+    transaction.commit_with_durability(Durability::Deferred).await?;
+    store.sync().await?;
+
+    Ok(())
+}
+```
