@@ -306,12 +306,15 @@ impl<F: BlockFile> Log<F> {
 impl<F: BlockFile> Log<F> {
     //! Blocks
 
-    /// Allocates the `count` lowest free blocks of the file, growing it if too few are free.
+    /// Allocates `count` blocks of the file in a row, and gives the first one.
+    ///
+    /// # Note
+    /// - They come from the lowest free run that has them. With no such run the file grows.
     ///
     /// # Panics
     /// - If the file can't grow.
-    pub(crate) fn alloc(&self, count: u64) -> Vec<BlockId> {
-        self.state().allocator.alloc(count)
+    pub(crate) fn alloc_run(&self, count: u64) -> BlockId {
+        self.state().allocator.alloc_run(count)
     }
 
     /// Frees the `blocks` of the file.
@@ -704,7 +707,7 @@ mod tests {
     fn alloc_then_free() {
         let path: TempPath = TempPath::new("alloc_then_free");
         let log: Log<StdFile> = new_log(&path);
-        let blocks: Vec<BlockId> = log.alloc(2);
+        let blocks: Vec<BlockId> = log.alloc_run(2).run(2);
         assert_eq!(indexes(&blocks), [257, 258]);
         log.free(&blocks[..1]);
         let (_, allocator, _) = log.into_parts();

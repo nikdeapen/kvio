@@ -1,4 +1,4 @@
-use crate::disk::{BlockChain, BlockId, Encoding, InnerPage, LeafPage};
+use crate::disk::{BlockChain, BlockId, Encoding, InnerPage, LeafPage, NewRun};
 
 /// A page of a [Tree](crate::disk::Tree).
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -154,17 +154,17 @@ impl Page {
     ///
     /// # Note
     /// - It's the page's kind, its number of entries or keys, then its items.
-    /// - A leaf has no children.
+    /// - A leaf has no children. A large value of a leaf without a run gets one from the `new_run`.
     ///
     /// # Panics
     /// - If an inner page doesn't have a block for each child.
-    pub(crate) fn encode(&self, children: &[BlockId]) -> Vec<u8> {
+    pub(crate) fn encode(&self, children: &[BlockId], new_run: &mut NewRun<'_>) -> Vec<u8> {
         let mut buffer: Vec<u8> = Vec::with_capacity(self.encoded_len());
         match self {
             Self::Leaf(leaf) => {
                 buffer.push(Self::LEAF);
                 Encoding::put_number(&mut buffer, leaf.entries().len() as u64);
-                leaf.encode(&mut buffer);
+                leaf.encode(&mut buffer, new_run);
             }
             Self::Inner(inner) => {
                 buffer.push(Self::INNER);
@@ -202,16 +202,21 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::PageId;
+    use crate::disk::{PageId, ValueRun};
+
+    /// Gives a run for a large value, which the test has none of.
+    fn no_run(_: &[u8], _: u64, _: &[u8]) -> ValueRun {
+        panic!("a large value");
+    }
 
     #[test]
     fn encode_then_decode_a_leaf() {
         let mut leaf: LeafPage = LeafPage::default();
-        assert!(leaf.write(b"a", 1, Some(b"1".to_vec()), 0));
-        assert!(leaf.write(b"b", 1, Some(b"2".to_vec()), 0));
-        assert!(leaf.write(b"a", 2, None, 0));
+        assert!(leaf.write(b"a", 1, Some(b"1".to_vec()), 0, &mut Vec::default()));
+        assert!(leaf.write(b"b", 1, Some(b"2".to_vec()), 0, &mut Vec::default()));
+        assert!(leaf.write(b"a", 2, None, 0, &mut Vec::default()));
         let page: Page = Page::Leaf(leaf);
-        let bytes: Vec<u8> = page.encode(&[]);
+        let bytes: Vec<u8> = page.encode(&[], &mut no_run);
         assert_eq!(bytes.len(), page.encoded_len());
         assert_eq!(Page::decode(&bytes), Some((page, Vec::default())));
     }
@@ -222,7 +227,7 @@ mod tests {
         inner.insert(0, vec![(b"m".to_vec(), PageId::new(1))]);
         let page: Page = Page::Inner(inner);
         let blocks: [BlockId; 2] = [BlockId::new(5), BlockId::new(6)];
-        let bytes: Vec<u8> = page.encode(&blocks);
+        let bytes: Vec<u8> = page.encode(&blocks, &mut no_run);
         assert_eq!(bytes.len(), page.encoded_len());
         let (decoded, children): (Page, Vec<BlockId>) = Page::decode(&bytes).unwrap();
         assert!(matches!(decoded, Page::Inner(inner) if inner.keys() == [b"m"]));
@@ -231,7 +236,7 @@ mod tests {
 
     #[test]
     fn decode_a_broken_page() {
-        let leaf: Vec<u8> = Page::default().encode(&[]);
+        let leaf: Vec<u8> = Page::default().encode(&[], &mut no_run);
         let unknown: Vec<u8> = [vec![2], leaf[1..].to_vec()].concat();
         let longer: Vec<u8> = [leaf.as_slice(), &[0]].concat();
         let test_cases: &[(&str, &[u8])] = &[

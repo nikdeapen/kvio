@@ -78,15 +78,6 @@ impl BlockRuns {
         self.remove(start..start + len);
         Some(start)
     }
-
-    /// Removes the lowest block, and gives it.
-    pub(crate) fn pop_first(&mut self) -> Option<u64> {
-        let (start, end) = self.runs.pop_first()?;
-        if end > start + 1 {
-            self.runs.insert(start + 1, end);
-        }
-        Some(start)
-    }
 }
 
 #[cfg(test)]
@@ -162,12 +153,5 @@ mod tests {
         assert_eq!(set.take_run(2), Some(2));
         assert_eq!(set.take_run(2), None);
         assert_eq!(runs(&set), [(9, 10)]);
-    }
-
-    #[test]
-    fn pop_first() {
-        let mut set: BlockRuns = set(&[2..4, 6..7]);
-        let popped: Vec<Option<u64>> = (0..4).map(|_| set.pop_first()).collect();
-        assert_eq!(popped, [Some(2), Some(3), Some(6), None]);
     }
 }

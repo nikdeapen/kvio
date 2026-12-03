@@ -63,24 +63,6 @@ impl BlockAllocator {
 impl BlockAllocator {
     //! Allocate
 
-    /// Allocates the `count` lowest free blocks, growing the file if too few are free.
-    ///
-    /// # Panics
-    /// - If the file can't grow.
-    pub(crate) fn alloc(&mut self, count: u64) -> Vec<BlockId> {
-        let mut blocks: Vec<BlockId> = Vec::default();
-        while (blocks.len() as u64) < count {
-            match self.free.pop_first() {
-                Some(index) => blocks.push(BlockId::new(index)),
-                None => {
-                    let first: u64 = self.grow(count - blocks.len() as u64);
-                    blocks.extend((first..self.len).map(BlockId::new));
-                }
-            }
-        }
-        blocks
-    }
-
     /// Allocates `count` blocks in a row, and gives the first one.
     ///
     /// # Note
@@ -131,27 +113,12 @@ mod tests {
     /// A run, as its first block and the block after it.
     type Run = (u64, u64);
 
-    /// Gets the indexes of the `blocks`.
-    fn indexes(blocks: &[BlockId]) -> Vec<u64> {
-        blocks.iter().map(|block| block.index()).collect()
-    }
-
     #[test]
-    fn alloc_grows_the_file() {
+    fn alloc_run_grows_the_file() {
         let mut allocator: BlockAllocator = BlockAllocator::new(2);
-        assert_eq!(indexes(&allocator.alloc(3)), [2, 3, 4]);
+        assert_eq!(allocator.alloc_run(3), BlockId::new(2));
         assert_eq!(allocator.alloc_run(4), BlockId::new(5));
         assert_eq!(allocator.len(), 9);
-    }
-
-    #[test]
-    fn alloc_takes_the_lowest_free_blocks() {
-        let mut allocator: BlockAllocator = BlockAllocator::new(10);
-        allocator.free_run(3..5);
-        allocator.free_run(7..8);
-        assert_eq!(indexes(&allocator.alloc(4)), [3, 4, 7, 10]);
-        assert_eq!(allocator.len(), 11);
-        assert_eq!(allocator.free(), []);
     }
 
     #[test]

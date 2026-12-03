@@ -40,6 +40,11 @@ impl BlockId {
     pub(crate) fn offset(self) -> u64 {
         self.index * BlockBuf::BLOCK_SIZE as u64
     }
+
+    /// Gets the `count` blocks in a row from this one on.
+    pub(crate) fn run(self, count: u64) -> Vec<BlockId> {
+        (self.index..self.index + count).map(Self::new).collect()
+    }
 }
 
 #[cfg(test)]

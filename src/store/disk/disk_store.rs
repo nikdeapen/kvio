@@ -13,6 +13,7 @@ use std::sync::RwLockReadGuard;
 ///
 /// # Note
 /// - The file holds the pages of a tree of the entries, and a log of the commits after the tree.
+/// - A value over a quarter of a block has blocks of its own, which later checkpoints reuse.
 /// - A commit appends its writes to the log.
 /// - A checkpoint writes the changed pages while commits go on. Then the log before it is freed.
 /// - Closing the store writes a checkpoint. So does opening it, if its log has commits.
@@ -176,7 +177,7 @@ impl DiskStore {
     /// - Its pages take free blocks of the file.
     fn image(&self, latest: u64) -> Option<TreeImage> {
         let tree: RwLockReadGuard<Tree> = self.store.read();
-        (tree.version() != latest).then(|| tree.image(|count| self.log.alloc(count)))
+        (tree.version() != latest).then(|| tree.image(|count| self.log.alloc_run(count)))
     }
 
     /// Writes the checkpoint of the `image` after the `latest` one.
@@ -214,7 +215,7 @@ impl DiskStore {
         store: &IndexStore<Tree>,
         number: u64,
     ) -> Result<StoreHeader, Error> {
-        let image: TreeImage = store.read().image(|count| allocator.alloc(count));
+        let image: TreeImage = store.read().image(|count| allocator.alloc_run(count));
         image.write(file).await?;
         let (sequence, root): (u64, BlockId) = (image.version(), image.root());
         let header: StoreHeader =
@@ -338,7 +339,7 @@ impl Store for DiskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{BlockBuf, FaultFile, TempPath};
+    use crate::disk::{BlockBuf, BlockChain, FaultFile, Page, TempPath, ValueRun};
     use crate::store::suite::block_on;
     use crate::transact::{Durability, Transaction};
     use crate::{Delete, DeleteRange, Direction, Get, KeyValue, Scan, Set, SetStamped};
@@ -512,6 +513,23 @@ mod tests {
         drop(store);
         let store: DiskStore = open(&path).unwrap();
         assert_eq!((store.sequence(), entries(&store)), (8, before));
+    }
+
+    #[test]
+    fn reopen_keeps_large_values() {
+        let path: TempPath = TempPath::new("reopen_keeps_large_values");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        let large: Vec<u8> = (0..50_000).map(|index| index as u8).collect();
+        assert_eq!(block_on(store.set(b"a", &large)), Ok(()));
+        assert_eq!(block_on(store.set(b"b", b"1")), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        let expected: Vec<KeyValue> = vec![entry(b"a", &large), entry(b"b", b"2")];
+        for _ in 0..2 {
+            let store: DiskStore = open(&path).unwrap();
+            assert_eq!(entries(&store), expected);
+        }
     }
 
     #[test]
@@ -790,6 +808,31 @@ mod tests {
         let root: BlockId = store.header().root;
         drop(store);
         tear(&file, root, 100);
+        let broken = block_on(DiskStore::open_in(StoreFile::Fault(file)));
+        assert_eq!(kind(broken.unwrap_err()), Some(ErrorKind::InvalidData));
+    }
+
+    /// Reads the run of the first large value of the root of the store in the `file`.
+    fn first_run(file: &FaultFile) -> ValueRun {
+        let header: StoreHeader = block_on(StoreHeader::read(file)).unwrap();
+        let (bytes, _): (Vec<u8>, Vec<BlockId>) =
+            block_on(BlockChain::read(file, header.root)).unwrap();
+        let Some((Page::Leaf(leaf), _)) = Page::decode(&bytes) else {
+            panic!("the root isn't a leaf");
+        };
+        leaf.runs().next().unwrap()
+    }
+
+    #[test]
+    fn open_a_broken_value() {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+        assert_eq!(block_on(store.set(b"a", &[7; 10_000])), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        let run: ValueRun = first_run(&file);
+        assert_eq!(run.blocks().len(), 3);
+        tear(&file, run.blocks()[1], 100);
         let broken = block_on(DiskStore::open_in(StoreFile::Fault(file)));
         assert_eq!(kind(broken.unwrap_err()), Some(ErrorKind::InvalidData));
     }

@@ -1,4 +1,4 @@
-use crate::disk::{InnerPage, LeafEntry, Page};
+use crate::disk::{BlockId, InnerPage, LeafEntry, NewRun, Page, ValueRun};
 
 /// A page of a [Tree](crate::disk::Tree) that holds entries, in key order.
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
@@ -36,6 +36,11 @@ impl LeafPage {
     pub(crate) fn entry_lens(&self) -> Vec<usize> {
         self.entries.iter().map(LeafEntry::encoded_len).collect()
     }
+
+    /// Gets the runs of the large values that a checkpoint wrote.
+    pub(crate) fn runs(&self) -> impl Iterator<Item = ValueRun> {
+        self.entries.iter().flat_map(LeafEntry::runs)
+    }
 }
 
 impl LeafPage {
@@ -45,6 +50,7 @@ impl LeafPage {
     ///
     /// # Note
     /// - The versions of the key that no read from the `horizon` on can see are dropped.
+    /// - The blocks of the runs of the dropped versions go to the `retired` blocks.
     /// - It gives whether the page changed.
     pub(crate) fn write(
         &mut self,
@@ -52,10 +58,11 @@ impl LeafPage {
         version: u64,
         value: Option<Vec<u8>>,
         horizon: u64,
+        retired: &mut Vec<BlockId>,
     ) -> bool {
         match (self.search(key), value) {
             (Ok(index), value) => {
-                self.entries[index].write(version, value, horizon);
+                self.entries[index].write(version, value, horizon, retired);
                 self.remove_if_empty(index);
             }
             (Err(index), Some(value)) => {
@@ -70,14 +77,34 @@ impl LeafPage {
     /// Drops the versions of the `key` that no read from the `horizon` on can see.
     ///
     /// # Note
+    /// - The blocks of the runs of the dropped versions go to the `retired` blocks.
     /// - It gives whether the page changed.
-    pub(crate) fn prune(&mut self, key: &[u8], horizon: u64) -> bool {
+    pub(crate) fn prune(&mut self, key: &[u8], horizon: u64, retired: &mut Vec<BlockId>) -> bool {
         let Ok(index) = self.search(key) else {
             return false;
         };
-        let is_pruned: bool = self.entries[index].prune(horizon);
+        let is_pruned: bool = self.entries[index].prune(horizon, retired);
         self.remove_if_empty(index);
         is_pruned
+    }
+
+    /// Gives the large value of the `key` and `version` the `run` that a checkpoint wrote it to.
+    ///
+    /// # Note
+    /// - It gives whether the page still has the value.
+    pub(crate) fn save_run(&mut self, key: &[u8], version: u64, run: ValueRun) -> bool {
+        let Ok(index) = self.search(key) else {
+            return false;
+        };
+        self.entries[index].save_run(version, run)
+    }
+
+    /// Gets each large value whose bytes are yet to be read, with its run.
+    ///
+    /// # Note
+    /// - A page that is decoded has the runs of its large values, but not their bytes.
+    pub(crate) fn unread_values(&mut self) -> impl Iterator<Item = (ValueRun, &mut Vec<u8>)> {
+        self.entries.iter_mut().flat_map(LeafEntry::unread_values)
     }
 
     /// Removes the entry at the `index` if it has no versions left.
@@ -133,9 +160,10 @@ impl LeafPage {
     ///
     /// # Note
     /// - The page's header comes before them. See [Page::encode].
-    pub(crate) fn encode(&self, buffer: &mut Vec<u8>) {
+    /// - A large value without a run gets one from the `new_run`.
+    pub(crate) fn encode(&self, buffer: &mut Vec<u8>, new_run: &mut NewRun<'_>) {
         for entry in &self.entries {
-            entry.encode(buffer);
+            entry.encode(buffer, new_run);
         }
     }
 
@@ -160,7 +188,7 @@ mod tests {
     fn page(keys: &[&[u8]]) -> LeafPage {
         let mut page: LeafPage = LeafPage::default();
         for key in keys {
-            assert!(page.write(key, 1, Some(key.to_vec()), 1));
+            assert!(page.write(key, 1, Some(key.to_vec()), 1, &mut Vec::default()));
         }
         page
     }
@@ -177,14 +205,14 @@ mod tests {
     fn write_keeps_keys_in_order() {
         let mut page: LeafPage = page(&[b"c", b"a", b"b"]);
         assert_eq!(keys(&page), [b"a", b"b", b"c"]);
-        assert!(page.write(b"b", 2, Some(b"2".to_vec()), 2));
+        assert!(page.write(b"b", 2, Some(b"2".to_vec()), 2, &mut Vec::default()));
         let found: Option<(u64, &[u8])> = page
             .get(b"b")
             .and_then(|entry| entry.at(2))
             .map(|at| (at.version, at.value));
         assert_eq!(found, Some((2, b"2".as_slice())));
-        assert!(page.write(b"a", 3, None, 3));
-        assert!(!page.write(b"d", 3, None, 3));
+        assert!(page.write(b"a", 3, None, 3, &mut Vec::default()));
+        assert!(!page.write(b"d", 3, None, 3, &mut Vec::default()));
         assert_eq!(keys(&page), [b"b", b"c"]);
         assert_eq!(page.get(b"a"), None);
     }
@@ -192,13 +220,13 @@ mod tests {
     #[test]
     fn deletes_wait_for_the_horizon() {
         let mut page: LeafPage = page(&[b"a", b"b"]);
-        assert!(page.write(b"a", 2, None, 1));
-        assert!(page.write(b"b", 2, Some(b"2".to_vec()), 1));
+        assert!(page.write(b"a", 2, None, 1, &mut Vec::default()));
+        assert!(page.write(b"b", 2, Some(b"2".to_vec()), 1, &mut Vec::default()));
         assert_eq!(keys(&page), [b"a", b"b"]);
-        assert!(!page.prune(b"a", 1));
-        assert!(page.prune(b"a", 2));
-        assert!(page.prune(b"b", 2));
-        assert!(!page.prune(b"c", 2));
+        assert!(!page.prune(b"a", 1, &mut Vec::default()));
+        assert!(page.prune(b"a", 2, &mut Vec::default()));
+        assert!(page.prune(b"b", 2, &mut Vec::default()));
+        assert!(!page.prune(b"c", 2, &mut Vec::default()));
         assert_eq!(keys(&page), [b"b"]);
         assert_eq!(page.get(b"b").map(LeafEntry::len), Some(1));
     }

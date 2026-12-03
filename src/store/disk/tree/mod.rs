@@ -8,6 +8,8 @@ pub(crate) use page_table::*;
 pub(crate) use tree::*;
 pub(crate) use tree_image::*;
 pub(crate) use tree_range::*;
+pub(crate) use value_image::*;
+pub(crate) use value_run::*;
 
 mod inner_page;
 mod leaf_entry;
@@ -19,3 +21,5 @@ mod page_table;
 mod tree;
 mod tree_image;
 mod tree_range;
+mod value_image;
+mod value_run;

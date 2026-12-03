@@ -1,0 +1,190 @@
+use crate::Error;
+use crate::disk::{BlockBuf, BlockChain, BlockFile, BlockId, Encoding};
+
+/// Where a large value of a [Tree](crate::disk::Tree) is in a file: a run of blocks of its own.
+///
+/// # Note
+/// - The value fills the blocks from the first one on. The rest of the last block is zeros.
+/// - The checksum is the crc32c of the value.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) struct ValueRun {
+    first: BlockId,
+    len: u64,
+    checksum: u32,
+}
+
+impl ValueRun {
+    //! Constants
+
+    /// The length of an encoded run: its first block, the value's length, then its checksum.
+    pub(crate) const ENCODED_LEN: usize = 20;
+}
+
+impl ValueRun {
+    //! Construction
+
+    /// Creates the [ValueRun] of the `value`, from the `first` block on.
+    pub(crate) fn new(first: BlockId, value: &[u8]) -> Self {
+        Self {
+            first,
+            len: value.len() as u64,
+            checksum: crc32c::crc32c(value),
+        }
+    }
+}
+
+impl ValueRun {
+    //! Properties
+
+    /// Gets the number of blocks that a value of `len` bytes takes.
+    pub(crate) fn blocks_for(len: u64) -> u64 {
+        len.div_ceil(BlockBuf::BLOCK_SIZE as u64)
+    }
+
+    /// Gets the length of the value.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Gets the blocks.
+    pub(crate) fn blocks(&self) -> Vec<BlockId> {
+        self.first.run(Self::blocks_for(self.len))
+    }
+}
+
+impl ValueRun {
+    //! Encoding
+
+    /// Appends the encoded run to the `buffer`.
+    pub(crate) fn encode(&self, buffer: &mut Vec<u8>) {
+        Encoding::put_number(buffer, self.first.index());
+        Encoding::put_number(buffer, self.len);
+        buffer.extend_from_slice(&self.checksum.to_le_bytes());
+    }
+
+    /// Takes an encoded run from the front of the `bytes`.
+    ///
+    /// # Note
+    /// - It gives `None` if the bytes don't start with a whole run, or one that a file can't have.
+    pub(crate) fn decode(bytes: &mut &[u8]) -> Option<Self> {
+        let first: u64 = Encoding::take_number(bytes)?;
+        let len: u64 = Encoding::take_number(bytes)?;
+        let (checksum, rest): (&[u8; 4], &[u8]) = bytes.split_first_chunk()?;
+        *bytes = rest;
+        let end: u64 = first.checked_add(Self::blocks_for(len))?;
+        if first > BlockId::MAX_INDEX || end > BlockId::MAX_INDEX + 1 {
+            return None;
+        }
+        Some(Self {
+            first: BlockId::new(first),
+            len,
+            checksum: u32::from_le_bytes(*checksum),
+        })
+    }
+}
+
+impl ValueRun {
+    //! Read & Write
+
+    /// Writes the `value` to the blocks of the `file`.
+    ///
+    /// # Note
+    /// - The blocks aren't durable until the file is synced.
+    ///
+    /// # Panics
+    /// - If the `value` isn't the one of the run.
+    pub(crate) async fn write(&self, file: &impl BlockFile, value: &[u8]) -> Result<(), Error> {
+        debug_assert_eq!(*self, Self::new(self.first, value));
+
+        let mut buffer: BlockBuf = BlockBuf::new(Self::blocks_for(self.len) as usize);
+        buffer.as_bytes_mut()[..value.len()].copy_from_slice(value);
+        file.write(self.first, buffer).await?;
+        Ok(())
+    }
+
+    /// Reads the value from the blocks of the `file`.
+    ///
+    /// # Errors
+    /// - [BlockChain::CORRUPT] if the blocks go past the end of the file, or don't hold the value.
+    pub(crate) async fn read(&self, file: &impl BlockFile) -> Result<Vec<u8>, Error> {
+        let count: u64 = Self::blocks_for(self.len);
+        if self.first.index() + count > file.blocks().await? {
+            return Err(BlockChain::CORRUPT);
+        }
+        let buffer: BlockBuf = file.read(self.first, BlockBuf::new(count as usize)).await?;
+        let value: &[u8] = &buffer.as_bytes()[..self.len as usize];
+        if crc32c::crc32c(value) != self.checksum {
+            return Err(BlockChain::CORRUPT);
+        }
+        Ok(value.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::{CrashWrite, MemoryFile};
+    use crate::store::suite::block_on;
+
+    #[test]
+    fn encode_then_decode() {
+        let run: ValueRun = ValueRun::new(BlockId::new(7), &[3; 5000]);
+        let mut buffer: Vec<u8> = Vec::default();
+        run.encode(&mut buffer);
+        assert_eq!(buffer.len(), ValueRun::ENCODED_LEN);
+        buffer.push(9);
+        let mut rest: &[u8] = &buffer;
+        assert_eq!(ValueRun::decode(&mut rest), Some(run));
+        assert_eq!(rest, [9]);
+        assert_eq!(run.blocks(), BlockId::new(7).run(2));
+        for len in 0..ValueRun::ENCODED_LEN {
+            assert_eq!(ValueRun::decode(&mut &buffer[..len]), None, "len: {len}");
+        }
+    }
+
+    #[test]
+    fn decode_a_run_past_the_last_block() {
+        let test_cases: &[(u64, u64, bool)] = &[
+            (BlockId::MAX_INDEX, 4096, true),
+            (BlockId::MAX_INDEX, 4097, false),
+            (BlockId::MAX_INDEX + 1, 1, false),
+            (u64::MAX, u64::MAX, false),
+        ];
+        for (first, len, expected) in test_cases {
+            let mut buffer: Vec<u8> = Vec::default();
+            Encoding::put_number(&mut buffer, *first);
+            Encoding::put_number(&mut buffer, *len);
+            buffer.extend_from_slice(&[0; 4]);
+            let decoded: Option<ValueRun> = ValueRun::decode(&mut &buffer[..]);
+            assert_eq!(decoded.is_some(), *expected, "first: {first}, len: {len}");
+        }
+    }
+
+    #[test]
+    fn read_a_written_value() {
+        let file: MemoryFile = MemoryFile::new();
+        let value: Vec<u8> = (0..9000).map(|index| index as u8).collect();
+        let run: ValueRun = ValueRun::new(BlockId::new(2), &value);
+        block_on(run.write(&file, &value)).unwrap();
+        block_on(file.sync()).unwrap();
+        let synced: MemoryFile = file.crash(|_| CrashWrite::Lost);
+        assert_eq!(block_on(file.blocks()), Ok(5));
+        assert_eq!(block_on(run.read(&synced)), Ok(value));
+    }
+
+    #[test]
+    fn read_a_broken_value() {
+        let file: MemoryFile = MemoryFile::new();
+        let run: ValueRun = ValueRun::new(BlockId::new(0), &[1; 5000]);
+        block_on(run.write(&file, &[1; 5000])).unwrap();
+        let other: ValueRun = ValueRun::new(BlockId::new(0), &[2; 5000]);
+        let past: ValueRun = ValueRun::new(BlockId::new(1), &[1; 5000]);
+        for (name, run) in [("other value", other), ("past the end", past)] {
+            assert_eq!(
+                block_on(run.read(&file)),
+                Err(BlockChain::CORRUPT),
+                "case: {name}"
+            );
+        }
+    }
+}
