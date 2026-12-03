@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockBuf, BlockChain, BlockFile, BlockId, DiskStore, DiskTransaction, FaultFile, FreeMap,
-    LogRecord, LogSegment, MemoryFile, Page, StoreFile, StoreHeader, Tree,
+    BlockBuf, BlockChain, BlockFile, BlockId, DiskOptions, DiskStore, DiskTransaction, FaultFile,
+    FreeMap, LogRecord, LogSegment, MemoryFile, Page, StoreFile, StoreHeader, Tree,
 };
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
@@ -55,8 +55,16 @@ fn entries(store: &DiskStore) -> Vec<KeyValue> {
 
 /// Opens the store in the `file`, once its map of the free blocks checks out.
 fn open(file: &FaultFile) -> Result<DiskStore, Error> {
+    open_with(file, DiskOptions::default())
+}
+
+/// Opens the store in the `file` with the `options`, once its map of the free blocks checks out.
+fn open_with(file: &FaultFile, options: DiskOptions) -> Result<DiskStore, Error> {
     check_map(file);
-    block_on(DiskStore::open_in(StoreFile::Fault(file.clone())))
+    block_on(DiskStore::open_in_with(
+        StoreFile::Fault(file.clone()),
+        options,
+    ))
 }
 
 /// Checks that the map of the free blocks of the `file` has each block that its tree doesn't.
@@ -148,11 +156,16 @@ fn after_commit(store: DiskStore, file: &FaultFile, number: u64) -> (DiskStore, 
 /// - It gives the entries after each number of commits, from none on.
 /// - It also gives the number of commits that were durable before the `crash` op, if the store was.
 fn run(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
-    run_commits(file, crash, COMMITS, |store, number| {
-        let immediate: bool = commit(&store, number);
-        let (store, synced): (DiskStore, bool) = after_commit(store, file, number);
-        (store, immediate || synced)
-    })
+    run_commits(
+        file,
+        crash,
+        (COMMITS, DiskOptions::default()),
+        |store, number| {
+            let immediate: bool = commit(&store, number);
+            let (store, synced): (DiskStore, bool) = after_commit(store, file, number);
+            (store, immediate || synced)
+        },
+    )
 }
 
 /// Runs the commits of [ACROSS_SEGMENTS] on a store in the `file`.
@@ -161,7 +174,8 @@ fn run(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
 /// - It gives what [run] gives.
 fn run_across_segments(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
     let commits: u64 = ACROSS_SEGMENTS.len() as u64;
-    run_commits(file, crash, commits, |store, number| {
+    let options: DiskOptions = DiskOptions::default();
+    run_commits(file, crash, (commits, options), |store, number| {
         let (len, durability): (usize, Durability) = ACROSS_SEGMENTS[number as usize];
         let transaction: DiskTransaction<'_> = store.begin();
         let key: [u8; 1] = [b'a' + (number % 2) as u8];
@@ -199,10 +213,15 @@ fn write_tree(transaction: &DiskTransaction<'_>, number: u64) {
 /// Runs the commits of a store in the `file`, whose tree has more than one level.
 ///
 /// # Note
+/// - The store has the `options`.
 /// - A checkpoint comes after each even commit. The store is closed and opened after the third.
 /// - It gives what [run] gives.
-fn run_tree(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
-    run_commits(file, crash, TREE_COMMITS, |store, number| {
+fn run_tree(
+    file: &FaultFile,
+    crash: u64,
+    options: DiskOptions,
+) -> (Vec<Vec<KeyValue>>, Option<u64>) {
+    run_commits(file, crash, (TREE_COMMITS, options), |store, number| {
         let transaction: DiskTransaction<'_> = store.begin();
         write_tree(&transaction, number);
         assert!(block_on(transaction.commit()).is_ok());
@@ -211,7 +230,7 @@ fn run_tree(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
         }
         if number == 3 {
             assert_eq!(block_on(store.close()), Ok(()));
-            return (open(file).unwrap(), true);
+            return (open_with(file, options).unwrap(), true);
         }
         (store, true)
     })
@@ -220,15 +239,16 @@ fn run_tree(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
 /// Runs the number of `commits` on a store in the `file`, each with the `commit`.
 ///
 /// # Note
+/// - The store has the `options`.
 /// - The `commit` gets the store and the commit's number. It gives the store and if it is durable.
 /// - It gives what [run] gives.
 fn run_commits(
     file: &FaultFile,
     crash: u64,
-    commits: u64,
+    (commits, options): (u64, DiskOptions),
     mut commit: impl FnMut(DiskStore, u64) -> (DiskStore, bool),
 ) -> (Vec<Vec<KeyValue>>, Option<u64>) {
-    let created = DiskStore::create_in(StoreFile::Fault(file.clone()));
+    let created = DiskStore::create_in_with(StoreFile::Fault(file.clone()), options);
     let mut store: DiskStore = block_on(created).unwrap();
     let mut states: Vec<Vec<KeyValue>> = vec![Vec::default()];
     let mut durable: Option<u64> = (file.ops() <= crash).then_some(0);
@@ -248,8 +268,21 @@ fn run_commits(
 /// # Note
 /// - The number is at least the `durable` commits. There can be no store if it isn't durable.
 fn check(crashed: MemoryFile, states: &[Vec<KeyValue>], durable: Option<u64>, case: &str) {
+    check_with(crashed, (states, durable), DiskOptions::default(), case);
+}
+
+/// Checks the `crashed` file as [check] does, with a store opened with the `options`.
+///
+/// # Note
+/// - The `run` is the entries after each number of commits, and the number that were durable.
+fn check_with(
+    crashed: MemoryFile,
+    (states, durable): (&[Vec<KeyValue>], Option<u64>),
+    options: DiskOptions,
+    case: &str,
+) {
     let file: FaultFile = FaultFile::over(crashed);
-    let store: DiskStore = match open(&file) {
+    let store: DiskStore = match open_with(&file, options) {
         Err(Error::UnknownFormat) if durable.is_none() => return,
         opened => opened.unwrap(),
     };
@@ -259,22 +292,25 @@ fn check(crashed: MemoryFile, states: &[Vec<KeyValue>], durable: Option<u64>, ca
         "{case}, sequence: {sequence}"
     );
     assert_eq!(entries(&store), states[sequence as usize], "{case}");
-    check_goes_on(store, &file, case);
+    check_goes_on(store, &file, options, case);
 }
 
 /// Checks that the `store` in the `file` goes on after a crash, through another crash.
 ///
 /// # Note
+/// - The store is opened again with the `options`.
+///
+/// # Note
 /// - The second crash comes before the sync of a new commit, and keeps its write.
 /// - It must not bring back a commit that the first crash dropped.
-fn check_goes_on(store: DiskStore, file: &FaultFile, case: &str) {
+fn check_goes_on(store: DiskStore, file: &FaultFile, options: DiskOptions, case: &str) {
     let mut expected: Vec<KeyValue> = entries(&store);
     file.crash_before(file.ops() + 1, 1);
     assert_eq!(block_on(store.set(b"after", b"crash")), Ok(()));
     let sequence: u64 = store.sequence();
     drop(store);
     let crashed: FaultFile = FaultFile::over(file.take_crashed().unwrap());
-    let store: DiskStore = open(&crashed).unwrap();
+    let store: DiskStore = open_with(&crashed, options).unwrap();
     expected.push((b"after".to_vec(), b"crash".to_vec()));
     expected.sort();
     assert_eq!(store.sequence(), sequence, "{case}");
@@ -355,11 +391,11 @@ fn assert_root_is_inner(file: &FaultFile) {
     assert!(root.is_some_and(|root| !root.is_leaf()));
 }
 
-#[test]
-fn crash_in_a_tree_of_more_than_one_level() {
+/// Crashes a run of [run_tree] with the `options` before each write and sync.
+fn crash_each_op_of_a_tree(options: DiskOptions) {
     let ops: u64 = {
         let file: FaultFile = FaultFile::new();
-        run_tree(&file, u64::MAX);
+        run_tree(&file, u64::MAX, options);
         assert_root_is_inner(&file);
         file.ops()
     };
@@ -367,16 +403,22 @@ fn crash_in_a_tree_of_more_than_one_level() {
         for seed in SEEDS {
             let file: FaultFile = FaultFile::new();
             file.crash_before(crash, seed);
-            let (states, durable): (Vec<Vec<KeyValue>>, Option<u64>) = run_tree(&file, crash);
+            let run: (Vec<Vec<KeyValue>>, Option<u64>) = run_tree(&file, crash, options);
             let crashed: MemoryFile = file.take_crashed().unwrap();
-            check(
-                crashed,
-                &states,
-                durable,
-                &format!("crash: {crash}, seed: {seed}"),
-            );
+            let case: String = format!("{options:?}, crash: {crash}, seed: {seed}");
+            check_with(crashed, (&run.0, run.1), options, &case);
         }
     }
+}
+
+#[test]
+fn crash_in_a_tree_of_more_than_one_level() {
+    crash_each_op_of_a_tree(DiskOptions::default());
+}
+
+#[test]
+fn crash_in_a_tree_whose_pages_dont_fit_in_memory() {
+    crash_each_op_of_a_tree(DiskOptions::SMALL_CACHE);
 }
 
 #[test]

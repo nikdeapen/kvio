@@ -118,6 +118,18 @@ impl LeafEntry {
         Self::OVERHEAD + self.key.len() + versions
     }
 
+    /// Gets the number of bytes of the large values in memory, which no checkpoint wrote yet.
+    pub(crate) fn large_len(&self) -> usize {
+        let values = self
+            .versions
+            .iter()
+            .filter_map(|version| match &version.value {
+                Some(Value::Bytes(bytes)) if bytes.len() > Self::MAX_INLINE => Some(bytes.len()),
+                _ => None,
+            });
+        values.sum()
+    }
+
     /// Gets the runs of the large values that a checkpoint wrote.
     #[cfg(test)]
     pub(crate) fn runs(&self) -> impl Iterator<Item = ValueRun> {

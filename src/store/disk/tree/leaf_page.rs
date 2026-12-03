@@ -32,6 +32,15 @@ impl LeafPage {
         Page::HEADER_LEN + entries
     }
 
+    /// Gets the number of bytes that the page counts for in memory.
+    ///
+    /// # Note
+    /// - It's the encoded length, and the bytes of the large values in memory.
+    pub(crate) fn memory_len(&self) -> usize {
+        let large: usize = self.entries.iter().map(LeafEntry::large_len).sum();
+        self.encoded_len() + large
+    }
+
     /// Gets the length of each encoded entry.
     pub(crate) fn entry_lens(&self) -> Vec<usize> {
         self.entries.iter().map(LeafEntry::encoded_len).collect()

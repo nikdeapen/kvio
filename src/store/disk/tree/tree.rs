@@ -22,6 +22,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// - Once a checkpoint writes a large value, a read reads it from the file. See [Index::pin].
 /// - A tree read from a file reads each page the first time a read or commit needs it.
 /// - A page that shrinks merges only with a sibling that was read. Else a later write merges it.
+/// - Pages are dropped from memory past the bytes it keeps. See [Tree::set_cache_bytes].
 #[derive(Debug)]
 pub(crate) struct Tree {
     version: u64,
@@ -36,6 +37,9 @@ pub(crate) struct Tree {
 
     /// The blocks of the map of the free blocks of the checkpoint that the tree was last saved in.
     map: Vec<BlockId>,
+
+    /// The number of bytes that the pages in memory can count for.
+    cache_bytes: usize,
 }
 
 /// A step down a [Tree], as an inner page and the index of the child it goes to.
@@ -76,6 +80,7 @@ impl Tree {
             pins: Mutex::default(),
             stale: VecDeque::default(),
             map: Vec::default(),
+            cache_bytes: usize::MAX,
         }
     }
 }
@@ -222,6 +227,19 @@ impl Index for Tree {
         self.pages.add_read(&missing, page, blocks);
     }
 
+    fn uses(&self) -> u64 {
+        self.pages.uses()
+    }
+
+    fn hold(&mut self, uses: u64) {
+        self.pages.hold(uses);
+    }
+
+    fn release(&mut self, uses: u64) {
+        self.pages.release(uses);
+        self.trim();
+    }
+
     fn pin(&self) -> u64 {
         *self.pins().entry(self.version).or_default() += 1;
         self.version
@@ -266,6 +284,62 @@ impl Index for Tree {
         }
         for (key, value) in keys {
             self.write(&key, value, horizon);
+        }
+        self.trim();
+    }
+}
+
+impl Tree {
+    //! Memory
+
+    /// Sets the number of bytes that the pages in memory can count for. See [Page::memory_len].
+    ///
+    /// # Note
+    /// - Past it, pages that are as their copy in the file are dropped, least recently used first.
+    /// - Changed pages stay until they're written. See [Tree::early_image].
+    /// - A page stays while a page below it is in memory.
+    /// - The held pages stay. A read or commit that loads a page holds the others it used.
+    pub(crate) fn set_cache_bytes(&mut self, bytes: usize) {
+        self.cache_bytes = bytes;
+        self.trim();
+    }
+
+    /// Checks whether the pages in memory count for more bytes than the tree keeps.
+    pub(crate) fn is_over_cache(&self) -> bool {
+        self.pages.memory_len() > self.cache_bytes
+    }
+
+    /// Gets the number of bytes that the pages in memory count for.
+    #[cfg(test)]
+    pub(crate) fn memory_len(&self) -> usize {
+        self.pages.memory_len()
+    }
+
+    /// Checks whether the count of the bytes that the pages in memory count for is up to date.
+    #[cfg(test)]
+    pub(crate) fn is_counted(&self) -> bool {
+        self.pages.memory_len() == self.pages.pages_len()
+    }
+
+    /// Checks whether the root is a leaf, so the tree has one page.
+    #[cfg(test)]
+    pub(crate) fn is_root_leaf(&self) -> bool {
+        matches!(self.pages.page(self.root), Ok(Page::Leaf(_)))
+    }
+
+    /// Gets the number of bytes that a drop of pages brings the pages in memory down to.
+    ///
+    /// # Note
+    /// - It's below the bytes the tree keeps, so a drop makes room for more than one page.
+    fn low_mark(&self) -> usize {
+        self.cache_bytes / 8 * 7
+    }
+
+    /// Drops pages from memory, down to the low mark, if they count for more bytes than it keeps.
+    fn trim(&mut self) {
+        self.pages.count_lens();
+        if self.is_over_cache() {
+            self.pages.drop_pages(self.low_mark());
         }
     }
 }
@@ -595,6 +669,7 @@ impl Tree {
         for value in values {
             self.save_run(value);
         }
+        self.trim();
         free
     }
 
@@ -656,6 +731,52 @@ impl Tree {
             }
         }
         blocks
+    }
+}
+
+impl Tree {
+    //! Early Writes
+
+    /// Encodes changed leaves into new blocks of the `alloc`, if pages are over the bytes it keeps.
+    ///
+    /// # Note
+    /// - It takes the least recently used leaves first, until the rest are down to the low mark.
+    /// - A leaf without entries isn't written early.
+    /// - The image has no map. Save it with [Tree::save_early] once its pages are written.
+    pub(crate) fn early_image(&self, mut alloc: impl FnMut(u64) -> BlockId) -> Option<TreeImage> {
+        if !self.is_over_cache() {
+            return None;
+        }
+        let excess: usize = self.pages.memory_len() - self.low_mark();
+        let leaves: Vec<PageId> = self.pages.changed_leaves(excess);
+        if leaves.is_empty() {
+            return None;
+        }
+        let mut image: TreeImage = TreeImage::new(self.version, self.pages.clock(), 0);
+        for id in leaves {
+            let _: BlockId = self.encode(id, &mut alloc, &mut image);
+        }
+        Some(image)
+    }
+
+    /// Gives each leaf of the early `image` its new blocks, once they're written.
+    ///
+    /// # Note
+    /// - A leaf that changed since the image keeps its old blocks. The new ones are retired.
+    /// - Else its old blocks are retired, and the next checkpoint names its new ones.
+    /// - The pages above a changed leaf changed with it, so that checkpoint writes them.
+    /// - Then the leaves can be dropped from memory.
+    pub(crate) fn save_early(&mut self, image: TreeImage) {
+        let time: u64 = image.clock();
+        let (pages, values, _): (Vec<PageImage>, Vec<ValueImage>, Vec<BlockId>) =
+            image.into_parts();
+        for page in pages {
+            self.pages.save_early(page.id, time, page.blocks);
+        }
+        for value in values {
+            self.save_run(value);
+        }
+        self.trim();
     }
 }
 

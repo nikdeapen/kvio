@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockBuf, BlockChain, BlockFile, BlockId, DiskStore, DiskTransaction, FaultFile, LogSegment,
-    Page, StoreFile, StoreHeader,
+    BlockBuf, BlockChain, BlockFile, BlockId, DiskOptions, DiskStore, DiskTransaction, FaultFile,
+    LogSegment, Page, StoreFile, StoreHeader,
 };
 use crate::store::suite::{Random, block_on};
 use crate::transact::Transaction;
@@ -46,7 +46,23 @@ fn create_closed(file: &FaultFile, numbers: impl Iterator<Item = u64> + Clone) -
 
 /// Opens the store in the `file`.
 fn open(file: &FaultFile) -> DiskStore {
-    block_on(DiskStore::open_in(StoreFile::Fault(file.clone()))).unwrap()
+    open_with(file, DiskOptions::default())
+}
+
+/// Opens the store in the `file` with the `options`.
+fn open_with(file: &FaultFile, options: DiskOptions) -> DiskStore {
+    block_on(DiskStore::open_in_with(
+        StoreFile::Fault(file.clone()),
+        options,
+    ))
+    .unwrap()
+}
+
+/// Checks that the pages of the `store` in memory count for no more bytes than the `options` keep.
+fn assert_within_cache(store: &DiskStore, options: DiskOptions, case: &str) {
+    assert!(store.tree().is_counted(), "{case}");
+    let len: usize = store.tree().memory_len();
+    assert!(len <= options.cache_bytes, "{case}, len: {len}");
 }
 
 /// Gets every entry of the `store`.
@@ -201,13 +217,16 @@ fn check_reads(random: &mut Random, reader: &(impl Get + Scan + CountRange), mod
     }
 }
 
-#[test]
-fn random_rounds_across_reopens() {
+/// Makes random rounds of reads and commits, each on the store opened again with the `options`.
+///
+/// # Note
+/// - A snapshot from the start of a round reads as of then.
+fn random_rounds(options: DiskOptions) {
     let mut random: Random = Random::new(3);
     let file: FaultFile = FaultFile::new();
     let mut model: Model = create_closed(&file, (0..4000).step_by(2));
     for round in 0..8 {
-        let store: DiskStore = open(&file);
+        let store: DiskStore = open_with(&file, options);
         let snapshot = store.snapshot();
         let seen: Model = model.clone();
         check_reads(&mut random, &store, &model);
@@ -216,18 +235,39 @@ fn random_rounds_across_reopens() {
         }
         check_reads(&mut random, &snapshot, &seen);
         check_reads(&mut random, &store, &model);
+        assert_within_cache(&store, options, &format!("round: {round}"));
         drop(snapshot);
         assert_eq!(block_on(store.close()), Ok(()), "round: {round}");
     }
-    let store: DiskStore = open(&file);
+    let store: DiskStore = open_with(&file, options);
     assert_eq!(entries(&store), Ok(model.into_iter().collect()));
 }
 
 #[test]
+fn random_rounds_across_reopens() {
+    random_rounds(DiskOptions::default());
+}
+
+#[test]
+fn random_rounds_with_a_small_cache() {
+    random_rounds(DiskOptions::SMALL_CACHE);
+}
+
+#[test]
 fn threads_read_and_commit_right_after_an_open() {
+    threads_read_and_commit(DiskOptions::default());
+}
+
+#[test]
+fn threads_read_and_commit_with_a_small_cache() {
+    threads_read_and_commit(DiskOptions::SMALL_CACHE);
+}
+
+/// Makes reads and commits from threads on a store opened with the `options`.
+fn threads_read_and_commit(options: DiskOptions) {
     let file: FaultFile = FaultFile::new();
     let mut model: Model = create_closed(&file, 0..4000);
-    let store: DiskStore = open(&file);
+    let store: DiskStore = open_with(&file, options);
     thread::scope(|scope| {
         for thread in 0..4 {
             let store: &DiskStore = &store;

@@ -38,6 +38,19 @@ impl PendingImage<'_> {
     }
 }
 
+impl PendingImage<'_> {
+    //! Early Writes
+
+    /// Saves the early `image` in the tree, once its pages are written.
+    ///
+    /// # Note
+    /// - The `image` is the one this was created with.
+    pub(crate) fn save_early(mut self, image: TreeImage) {
+        self.blocks.clear();
+        self.store.write().save_early(image);
+    }
+}
+
 impl Drop for PendingImage<'_> {
     fn drop(&mut self) {
         if !self.blocks.is_empty() {

@@ -1,0 +1,235 @@
+use crate::disk::{
+    BlockFile, DiskOptions, DiskSnapshot, DiskStore, DiskTransaction, FaultFile, StoreFile,
+};
+use crate::store::suite::block_on;
+use crate::transact::{Durability, Transaction};
+use crate::{Direction, Error, Get, Index, KeyValue, Scan, Set, Store};
+use std::collections::BTreeMap;
+use std::ops::{Bound, Range};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+/// The keys and values that a store should have.
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// The seeds of the crashes of a store. See [FaultFile::crash].
+const SEEDS: Range<u64> = 0..12;
+
+/// Makes the key of the `number`.
+fn key(number: u64) -> Vec<u8> {
+    number.to_be_bytes().to_vec()
+}
+
+/// Creates a store with a small cache in the `file`.
+fn create(file: &FaultFile) -> DiskStore {
+    let created =
+        DiskStore::create_in_with(StoreFile::Fault(file.clone()), DiskOptions::SMALL_CACHE);
+    block_on(created).unwrap()
+}
+
+/// Opens the store in the `file` with a small cache.
+fn open(file: &FaultFile) -> DiskStore {
+    let opened = DiskStore::open_in_with(StoreFile::Fault(file.clone()), DiskOptions::SMALL_CACHE);
+    block_on(opened).unwrap()
+}
+
+/// Gets every entry of the `reader`.
+fn all_entries(reader: &impl Scan) -> Model {
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+    let entries = block_on(reader.scan(start, end, Direction::Forward, usize::MAX)).unwrap();
+    entries.into_iter().collect()
+}
+
+/// Makes the entries of the keys of the `numbers`, each with a value of the `byte`.
+fn entries_of(numbers: Range<u64>, byte: u8) -> Model {
+    numbers
+        .map(|number| (key(number), vec![byte; 100]))
+        .collect()
+}
+
+/// Sets the entries of the keys of the `numbers` in one commit of the `store`.
+///
+/// # Note
+/// - The commit has the `durability`.
+/// - It gives the entries, as [entries_of] makes them with the `byte`.
+fn set_keys(store: &DiskStore, numbers: Range<u64>, byte: u8, durability: Durability) -> Model {
+    let transaction: DiskTransaction<'_> = store.begin();
+    let model: Model = entries_of(numbers, byte);
+    for (key, value) in &model {
+        assert_eq!(block_on(transaction.set(key, value)), Ok(()));
+    }
+    assert!(block_on(transaction.commit_with_durability(durability)).is_ok());
+    model
+}
+
+/// Checks that the pages of the `store` in memory count for no more bytes than its cache.
+fn assert_within_cache(store: &DiskStore, case: &str) {
+    assert!(store.tree().is_counted(), "{case}");
+    let len: usize = store.tree().memory_len();
+    assert!(
+        len <= DiskOptions::SMALL_CACHE.cache_bytes,
+        "{case}, len: {len}"
+    );
+}
+
+/// Checks that the `snapshot` reads some of the entries of the `model`.
+fn check_gets(snapshot: &DiskSnapshot, model: &Model, case: &str) {
+    for (key, value) in model.iter().step_by(31) {
+        let found: Option<Vec<u8>> = block_on(snapshot.get(key)).unwrap();
+        assert_eq!(found.as_ref(), Some(value), "{case}, key: {key:?}");
+    }
+}
+
+#[test]
+fn pages_stay_within_the_cache() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let mut model: Model = Model::default();
+    for round in 0..6 {
+        let numbers: Range<u64> = round * 200..round * 200 + 400;
+        model.extend(set_keys(
+            &store,
+            numbers,
+            round as u8,
+            Durability::Immediate,
+        ));
+        assert_within_cache(&store, &format!("round: {round}, commit"));
+        assert_eq!(all_entries(&store), model, "round: {round}");
+        assert_within_cache(&store, &format!("round: {round}, scan"));
+        check_gets(&store.snapshot(), &model, &format!("round: {round}"));
+        assert_within_cache(&store, &format!("round: {round}, gets"));
+        if round % 2 == 1 {
+            assert_eq!(block_on(store.checkpoint()), Ok(()));
+            assert_within_cache(&store, &format!("round: {round}, checkpoint"));
+        }
+    }
+    assert_eq!(block_on(store.close()), Ok(()));
+    let store: DiskStore = open(&file);
+    assert_eq!(all_entries(&store), model);
+    assert_within_cache(&store, "open");
+}
+
+#[test]
+fn a_transaction_checks_more_reads_than_fit_in_memory() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let model: Model = set_keys(&store, 0..1000, 1, Durability::Immediate);
+    let transaction: DiskTransaction<'_> = store.begin();
+    let (start, end): (Vec<u8>, Vec<u8>) = (key(0), key(1000));
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) =
+        (Bound::Included(&start), Bound::Excluded(&end));
+    let scan = transaction.scan(start, end, Direction::Forward, usize::MAX);
+    assert_eq!(block_on(scan).map(|entries| entries.len()), Ok(model.len()));
+    assert_eq!(block_on(store.set(b"other", b"1")), Ok(()));
+    assert_eq!(block_on(transaction.get(&key(5))), Ok(Some(vec![1; 100])));
+    assert_within_cache(&store, "check");
+    assert!(block_on(transaction.commit()).is_ok());
+}
+
+#[test]
+fn a_scan_drops_the_pages_it_passed_while_it_runs() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let model: Model = set_keys(&store, 0..1000, 1, Durability::Immediate);
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    let Err(missing) = Index::get(&*store.tree(), &key(750)) else {
+        panic!("the leaf of the key is in memory");
+    };
+    file.stall_reads_at(Some(missing.block));
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+    let mut scan = pin!(store.scan(start, end, Direction::Forward, usize::MAX));
+    let mut context: Context = Context::from_waker(Waker::noop());
+    assert!(scan.as_mut().poll(&mut context).is_pending());
+    assert!(store.tree().is_counted());
+    let len: usize = store.tree().memory_len();
+    assert!(
+        len <= 2 * DiskOptions::SMALL_CACHE.cache_bytes,
+        "len: {len}"
+    );
+    file.stall_reads_at(None);
+    let Poll::Ready(entries) = scan.as_mut().poll(&mut context) else {
+        panic!("the scan still waits");
+    };
+    let entries: Result<Vec<KeyValue>, Error> = entries;
+    assert_eq!(
+        entries.map(|entries| entries.into_iter().collect()),
+        Ok(model)
+    );
+}
+
+#[test]
+fn a_failed_early_write_leaves_the_pages_to_the_checkpoint() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    file.fail_from(file.ops());
+    let model: Model = set_keys(&store, 0..1000, 1, Durability::Deferred);
+    let len: usize = store.tree().memory_len();
+    assert!(len > DiskOptions::SMALL_CACHE.cache_bytes, "len: {len}");
+    file.fail_from(u64::MAX);
+    assert_eq!(all_entries(&store), model);
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_within_cache(&store, "checkpoint");
+    assert_eq!(block_on(store.close()), Ok(()));
+    assert_eq!(all_entries(&open(&file)), model);
+}
+
+#[test]
+fn a_crash_after_early_writes_opens_a_logged_state() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let first: Model = set_keys(&store, 0..1000, 1, Durability::Immediate);
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    let second: Model = set_keys(&store, 0..1000, 2, Durability::Deferred);
+    assert_within_cache(&store, "deferred commit");
+    assert_eq!(all_entries(&store), second);
+    for seed in SEEDS {
+        let crashed: FaultFile = FaultFile::over(file.crash(seed));
+        let store: DiskStore = open(&crashed);
+        let expected: &Model = if store.sequence() == 1 {
+            &first
+        } else {
+            &second
+        };
+        assert_eq!(all_entries(&store), *expected, "seed: {seed}");
+    }
+}
+
+#[test]
+fn early_writes_keep_the_file_bounded() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let mut lens: Vec<u64> = Vec::default();
+    for round in 0..30 {
+        set_keys(&store, 0..300, round, Durability::Immediate);
+        if round % 3 == 2 {
+            assert_eq!(block_on(store.checkpoint()), Ok(()));
+        }
+        lens.push(block_on(file.blocks()).unwrap());
+    }
+    let (early, late): (&[u64], &[u64]) = lens.split_at(15);
+    assert!(late.iter().max() <= early.iter().max(), "lens: {lens:?}");
+    assert_eq!(block_on(store.close()), Ok(()));
+    let store: DiskStore = open(&file);
+    assert_eq!(all_entries(&store), entries_of(0..300, 29));
+}
+
+#[test]
+fn large_values_of_a_root_leaf_are_written_early() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let transaction: DiskTransaction<'_> = store.begin();
+    let model: Model = (0..10)
+        .map(|number| (key(number), vec![number as u8; 3000]))
+        .collect();
+    for (key, value) in &model {
+        assert_eq!(block_on(transaction.set(key, value)), Ok(()));
+    }
+    assert!(block_on(transaction.commit()).is_ok());
+    assert!(store.tree().is_root_leaf());
+    assert_eq!(store.tree().bytes_len(), 0);
+    assert_within_cache(&store, "commit");
+    assert_eq!(all_entries(&store), model);
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_eq!(block_on(store.close()), Ok(()));
+    assert_eq!(all_entries(&open(&file)), model);
+}

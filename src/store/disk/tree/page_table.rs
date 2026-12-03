@@ -1,5 +1,7 @@
 use crate::disk::{BlockId, MissingPage, Page, PageId};
+use std::collections::BTreeMap;
 use std::mem;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The pages of a [Tree](crate::disk::Tree) by id, with where each one is in the file.
 ///
@@ -9,6 +11,9 @@ use std::mem;
 /// - A clock counts the adds, changes and removes. Each page has the times of its own.
 /// - A removed page's blocks are retired, and freed once a checkpoint without them is on disk.
 /// - A page can be in the file and yet to be read. Then only its first block is known.
+/// - A page that is as its copy can be dropped from memory. Then it's yet to be read again.
+/// - Each use of a page is counted, so the least recently used pages are dropped first.
+/// - The pages used after a count of uses can be held, so they aren't dropped while held.
 #[derive(Debug, Default)]
 pub(crate) struct PageTable {
     slots: Vec<Slot>,
@@ -16,11 +21,23 @@ pub(crate) struct PageTable {
     /// The ids of the removed pages.
     free: Vec<PageId>,
 
-    /// The time of the last add, change or remove.
+    /// The time of the last add, change, remove or drop.
     clock: u64,
 
     /// The blocks that no page has, which the file's checkpoint may still name.
     retired: Vec<BlockId>,
+
+    /// The number of bytes that the pages in memory count for. See [Page::memory_len].
+    memory_len: usize,
+
+    /// The pages that may have changed in memory since their lengths were counted.
+    resized: Vec<PageId>,
+
+    /// The number of uses of the pages so far.
+    uses: AtomicU64,
+
+    /// The counts of uses after which the pages used are held, each with its number of holds.
+    holds: BTreeMap<u64, usize>,
 }
 
 /// A page of a [PageTable], with its copy in the file.
@@ -34,7 +51,7 @@ struct Slot {
     /// The blocks of the page's copy in the file. A page that was never saved has none.
     blocks: Vec<BlockId>,
 
-    /// The time the page was added, or removed if it was.
+    /// The time the page was added, or removed or dropped from memory if it was since.
     added: u64,
 
     /// The time the page last changed.
@@ -42,6 +59,12 @@ struct Slot {
 
     /// The time the page was as its copy in the file is.
     saved: u64,
+
+    /// The number of bytes that the page counted for when it was last counted.
+    len: usize,
+
+    /// The number of uses of the table's pages when the page was last used.
+    used: AtomicU64,
 }
 
 impl PageTable {
@@ -56,6 +79,7 @@ impl PageTable {
     /// - If the table doesn't have a page with the `id`.
     pub(crate) fn page(&self, id: PageId) -> Result<&Page, MissingPage> {
         let slot: &Slot = &self.slots[id.index()];
+        self.use_slot(slot);
         if let Some(page) = &slot.page {
             return Ok(page);
         }
@@ -67,14 +91,22 @@ impl PageTable {
         })
     }
 
+    /// Marks the `slot` as used now.
+    fn use_slot(&self, slot: &Slot) {
+        let uses: u64 = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
+        slot.used.store(uses, Ordering::Relaxed);
+    }
+
     /// Gets the page with the `id` to change it, unless it's yet to be read from the file.
     ///
     /// # Note
     /// - It doesn't mark the page as changed. See [PageTable::touch].
+    /// - Its length is counted again at the next count. See [PageTable::count_lens].
     ///
     /// # Panics
     /// - If the table never had a page with the `id`.
     pub(crate) fn page_mut(&mut self, id: PageId) -> Option<&mut Page> {
+        self.resized.push(id);
         self.slots[id.index()].page.as_mut()
     }
 
@@ -180,6 +212,8 @@ impl PageTable {
     fn add_slot(&mut self, page: Option<Page>, level: u8, blocks: Vec<BlockId>) -> PageId {
         let time: u64 = self.tick();
         let saved: u64 = if blocks.is_empty() { 0 } else { time };
+        let len: usize = page.as_ref().map_or(0, Page::memory_len);
+        self.memory_len += len;
         let slot: Slot = Slot {
             page,
             level,
@@ -187,6 +221,8 @@ impl PageTable {
             added: time,
             changed: time,
             saved,
+            len,
+            used: AtomicU64::new(self.uses.fetch_add(1, Ordering::Relaxed) + 1),
         };
         match self.free.pop() {
             Some(id) => {
@@ -221,6 +257,7 @@ impl PageTable {
         let time: u64 = self.tick();
         let slot: Slot = mem::take(&mut self.slots[id.index()]);
         self.slots[id.index()].added = time;
+        self.memory_len -= slot.len;
         self.retired.extend(slot.blocks);
         self.free.push(id);
         slot.page
@@ -228,14 +265,175 @@ impl PageTable {
 
     /// Puts the `page` that was read from the `blocks` in the place of the `missing` page.
     ///
+    /// # Note
+    /// - It counts as used now.
+    ///
     /// # Panics
     /// - If the page isn't missing there now. See [PageTable::is_missing].
     pub(crate) fn add_read(&mut self, missing: &MissingPage, page: Page, blocks: Vec<BlockId>) {
         debug_assert!(self.is_missing(missing));
 
+        let used: u64 = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
         let slot: &mut Slot = &mut self.slots[missing.id.index()];
+        slot.len = page.memory_len();
+        self.memory_len += slot.len;
         slot.page = Some(page);
         slot.blocks = blocks;
+        slot.used.store(used, Ordering::Relaxed);
+    }
+}
+
+impl PageTable {
+    //! Memory
+
+    /// Gets the number of bytes that the pages in memory count for, as of the last count.
+    pub(crate) fn memory_len(&self) -> usize {
+        self.memory_len
+    }
+
+    /// Gets the number of bytes that the pages in memory count for now, by counting each one.
+    #[cfg(test)]
+    pub(crate) fn pages_len(&self) -> usize {
+        let pages = self.slots.iter().filter_map(|slot| slot.page.as_ref());
+        pages.map(Page::memory_len).sum()
+    }
+
+    /// Counts the lengths of the pages that may have changed since they were counted.
+    pub(crate) fn count_lens(&mut self) {
+        for id in mem::take(&mut self.resized) {
+            let slot: &mut Slot = &mut self.slots[id.index()];
+            let len: usize = slot.page.as_ref().map_or(0, Page::memory_len);
+            self.memory_len = self.memory_len - slot.len + len;
+            slot.len = len;
+        }
+    }
+
+    /// Gets the number of uses of the pages so far.
+    pub(crate) fn uses(&self) -> u64 {
+        self.uses.load(Ordering::Relaxed)
+    }
+
+    /// Holds the pages used after the `uses` count, until the hold is released.
+    pub(crate) fn hold(&mut self, uses: u64) {
+        *self.holds.entry(uses).or_default() += 1;
+    }
+
+    /// Releases a hold of the pages used after the `uses` count.
+    ///
+    /// # Panics
+    /// - If there is no such hold.
+    pub(crate) fn release(&mut self, uses: u64) {
+        debug_assert!(self.holds.contains_key(&uses));
+
+        if let Some(count) = self.holds.get_mut(&uses) {
+            *count -= 1;
+            if *count == 0 {
+                self.holds.remove(&uses);
+            }
+        }
+    }
+
+    /// Drops pages from memory until they count for the `target` number of bytes or fewer.
+    ///
+    /// # Note
+    /// - It drops the least recently used pages first. Each one is yet to be read once dropped.
+    /// - It drops only pages that are as their copy in the file is.
+    /// - It leaves the held pages, and inner pages with children in memory.
+    pub(crate) fn drop_pages(&mut self, target: usize) {
+        while self.memory_len > target {
+            let mut droppable: Vec<(u64, PageId)> = self.droppable();
+            if droppable.is_empty() {
+                return;
+            }
+            droppable.sort_unstable_by_key(|(used, _)| *used);
+            for (_, id) in droppable {
+                if self.memory_len <= target {
+                    return;
+                }
+                self.drop_page(id);
+            }
+        }
+    }
+
+    /// Gets the pages that can be dropped now, each with the number of uses at its last use.
+    fn droppable(&self) -> Vec<(u64, PageId)> {
+        let held: u64 = self.holds.keys().next().copied().unwrap_or(u64::MAX);
+        let ids = (0..self.slots.len()).map(PageId::new);
+        let ids = ids.filter(|id| self.is_droppable(*id));
+        let used = ids.map(|id| (self.slots[id.index()].used.load(Ordering::Relaxed), id));
+        used.filter(|(used, _)| *used <= held).collect()
+    }
+
+    /// Checks whether the page with the `id` can be dropped, unless it's held.
+    fn is_droppable(&self, id: PageId) -> bool {
+        let slot: &Slot = &self.slots[id.index()];
+        let has_children: bool = match &slot.page {
+            None => return false,
+            Some(Page::Leaf(_)) => false,
+            Some(Page::Inner(inner)) => inner
+                .children()
+                .iter()
+                .any(|child| self.slots[child.index()].page.is_some()),
+        };
+        !has_children && slot.changed <= slot.saved
+    }
+
+    /// Gets changed leaves that count for the `excess` number of bytes, least recently used first.
+    ///
+    /// # Note
+    /// - It leaves out leaves without entries.
+    /// - It gives fewer if the changed leaves count for fewer bytes.
+    pub(crate) fn changed_leaves(&self, excess: usize) -> Vec<PageId> {
+        let ids = (0..self.slots.len()).map(PageId::new);
+        let ids = ids.filter(|id| self.is_changed_leaf(*id));
+        let mut leaves: Vec<(u64, PageId)> = ids
+            .map(|id| (self.slots[id.index()].used.load(Ordering::Relaxed), id))
+            .collect();
+        leaves.sort_unstable_by_key(|(used, _)| *used);
+        let mut len: usize = 0;
+        let taken = leaves.into_iter().take_while(|(_, id)| {
+            let is_short: bool = len < excess;
+            len += self.slots[id.index()].len;
+            is_short
+        });
+        taken.map(|(_, id)| id).collect()
+    }
+
+    /// Checks whether the page with the `id` is a changed leaf in memory, with entries.
+    fn is_changed_leaf(&self, id: PageId) -> bool {
+        let slot: &Slot = &self.slots[id.index()];
+        let has_entries: bool =
+            matches!(&slot.page, Some(Page::Leaf(leaf)) if !leaf.entries().is_empty());
+        has_entries && slot.changed > slot.saved
+    }
+
+    /// Drops the page with the `id` from memory. Then it's yet to be read from its copy.
+    ///
+    /// # Note
+    /// - An inner page's children are yet to be read. They leave the table, as its copy has them.
+    fn drop_page(&mut self, id: PageId) {
+        let time: u64 = self.tick();
+        let slot: &mut Slot = &mut self.slots[id.index()];
+        let page: Option<Page> = slot.page.take();
+        slot.added = time;
+        self.memory_len -= mem::take(&mut slot.len);
+        if let Some(Page::Inner(inner)) = page {
+            for child in inner.children() {
+                self.free_slot(*child);
+            }
+        }
+    }
+
+    /// Frees the slot of the page with the `id`, which is yet to be read. Its blocks stay as is.
+    fn free_slot(&mut self, id: PageId) {
+        debug_assert!(self.slots[id.index()].page.is_none());
+
+        let added: u64 = self.tick();
+        self.slots[id.index()] = Slot {
+            added,
+            ..Slot::default()
+        };
+        self.free.push(id);
     }
 }
 
@@ -259,6 +457,26 @@ impl PageTable {
         }
         slot.saved = time;
         mem::replace(&mut slot.blocks, blocks)
+    }
+
+    /// Gives the page with the `id` the `blocks` of the copy that an early write made of it.
+    ///
+    /// # Note
+    /// - The copy is of the page as of the `time`.
+    /// - A page that changed or was removed since then leaves the copy. Its blocks are retired.
+    /// - Else the page's old blocks are retired.
+    ///
+    /// # Panics
+    /// - If the table never had a page with the `id`.
+    pub(crate) fn save_early(&mut self, id: PageId, time: u64, blocks: Vec<BlockId>) {
+        let slot: &mut Slot = &mut self.slots[id.index()];
+        if slot.added > time || slot.changed > time {
+            self.retired.extend(blocks);
+            return;
+        }
+        slot.saved = time;
+        let old: Vec<BlockId> = mem::replace(&mut slot.blocks, blocks);
+        self.retired.extend(old);
     }
 
     /// Retires the `blocks`.
@@ -334,6 +552,130 @@ mod tests {
         assert_eq!(table.retired().len(), 3);
         assert_eq!(table.take_retired(2), blocks(&[2, 7]));
         assert_eq!(table.take_retired(1), blocks(&[8]));
+    }
+
+    /// Makes a leaf with a value of the `key`.
+    fn leaf(key: &[u8]) -> Page {
+        let mut leaf: LeafPage = LeafPage::default();
+        assert!(leaf.write(key, 1, Some(b"value".to_vec()), 0, &mut Vec::default()));
+        Page::Leaf(leaf)
+    }
+
+    /// Adds the `page` to the `table`, as read from the block with the `index`, and gives its id.
+    fn add_read_page(table: &mut PageTable, page: Page, index: u64) -> PageId {
+        let missing: MissingPage = table.add_unread(BlockId::new(index), page.level());
+        table.add_read(&missing, page, blocks(&[index]));
+        missing.id
+    }
+
+    /// Checks which of the pages with the `ids` are in memory.
+    fn in_memory(table: &PageTable, ids: &[PageId]) -> Vec<bool> {
+        ids.iter().map(|id| table.page(*id).is_ok()).collect()
+    }
+
+    #[test]
+    fn drop_pages_drops_the_least_recently_used_first() {
+        let mut table: PageTable = PageTable::default();
+        let ids: Vec<PageId> = (0..4)
+            .map(|index| add_read_page(&mut table, leaf(b"a"), index))
+            .collect();
+        let len: usize = leaf(b"a").memory_len();
+        assert_eq!(table.memory_len(), 4 * len);
+        assert_eq!(in_memory(&table, &[ids[0], ids[2]]), [true, true]);
+        table.drop_pages(2 * len);
+        assert_eq!(in_memory(&table, &ids), [true, false, true, false]);
+        assert_eq!(table.memory_len(), 2 * len);
+    }
+
+    #[test]
+    fn held_and_changed_pages_stay() {
+        let mut table: PageTable = PageTable::default();
+        let old: PageId = add_read_page(&mut table, leaf(b"a"), 0);
+        let uses: u64 = table.uses();
+        table.hold(uses);
+        let held: PageId = add_read_page(&mut table, leaf(b"b"), 1);
+        let changed: PageId = table.add(leaf(b"c"));
+        table.drop_pages(0);
+        assert_eq!(
+            in_memory(&table, &[old, held, changed]),
+            [false, true, true]
+        );
+        table.release(uses);
+        table.drop_pages(0);
+        assert_eq!(
+            in_memory(&table, &[old, held, changed]),
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn a_dropped_inner_page_frees_its_children() {
+        let mut table: PageTable = PageTable::default();
+        let child: MissingPage = table.add_unread(BlockId::new(1), 0);
+        let inner: Page = Page::Inner(InnerPage::new(child.id, 1));
+        let inner: PageId = add_read_page(&mut table, inner, 0);
+        table.add_read(&child, leaf(b"a"), blocks(&[1]));
+        assert_eq!(table.len(), 2);
+        table.drop_pages(0);
+        assert_eq!(in_memory(&table, &[inner]), [false]);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.add_unread(BlockId::new(2), 0).id, child.id);
+        assert_eq!(table.retired(), []);
+    }
+
+    #[test]
+    fn count_lens_counts_pages_that_changed_in_memory() {
+        let mut table: PageTable = PageTable::default();
+        let page: PageId = table.add(Page::default());
+        let empty: usize = table.memory_len();
+        let Some(Page::Leaf(leaf)) = table.page_mut(page) else {
+            panic!("the page is a leaf");
+        };
+        assert!(leaf.write(b"a", 1, Some(vec![1; 2000]), 0, &mut Vec::default()));
+        assert_eq!(table.memory_len(), empty);
+        table.count_lens();
+        let len: usize = table.page(page).map(Page::memory_len).unwrap();
+        assert!(len > empty + 2000, "len: {len}");
+        assert_eq!(table.memory_len(), len);
+    }
+
+    #[test]
+    fn save_early_takes_the_blocks_of_unchanged_pages() {
+        let mut table: PageTable = PageTable::default();
+        let page: PageId = table.add(Page::default());
+        let time: u64 = table.clock();
+        table.touch(page);
+        table.save_early(page, time, blocks(&[3]));
+        assert!(table.is_changed(page) && table.blocks(page).is_empty());
+        let time: u64 = table.clock();
+        table.save_early(page, time, blocks(&[4]));
+        assert!(!table.is_changed(page));
+        assert_eq!(table.blocks(page), blocks(&[4]));
+        table.save_early(page, time, blocks(&[5]));
+        assert_eq!(table.blocks(page), blocks(&[5]));
+        table.remove(page);
+        table.save_early(page, time, blocks(&[6]));
+        assert_eq!(table.retired(), blocks(&[3, 4, 5, 6]));
+    }
+
+    #[test]
+    fn changed_leaves_are_the_least_recently_used_first() {
+        let mut table: PageTable = PageTable::default();
+        let leaves: Vec<PageId> = (0..4).map(|_| table.add(leaf(b"a"))).collect();
+        let _: PageId = table.add(Page::default());
+        let _: PageId = add_read_page(&mut table, leaf(b"b"), 0);
+        assert_eq!(in_memory(&table, &[leaves[0]]), [true]);
+        let len: usize = leaf(b"a").memory_len();
+        let test_cases: &[(usize, &[PageId])] = &[
+            (0, &[]),
+            (1, &[leaves[1]]),
+            (len, &[leaves[1]]),
+            (len + 1, &[leaves[1], leaves[2]]),
+            (10 * len, &[leaves[1], leaves[2], leaves[3], leaves[0]]),
+        ];
+        for (excess, expected) in test_cases {
+            assert_eq!(table.changed_leaves(*excess), *expected, "excess: {excess}");
+        }
     }
 
     #[test]

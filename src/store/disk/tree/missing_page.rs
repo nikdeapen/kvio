@@ -9,7 +9,10 @@ pub(crate) struct MissingPage {
     /// The first block of the page's copy in the file.
     pub(crate) block: BlockId,
 
-    /// The time the page was added to the tree, which tells it from a later page with its id.
+    /// The time the page was added to the tree, or last dropped from memory.
+    ///
+    /// # Note
+    /// - It tells the page from a later page with its id, or a later drop of it.
     pub(crate) added: u64,
 
     /// The page's level. A leaf's level is zero.

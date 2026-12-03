@@ -14,6 +14,7 @@ pub(crate) type Committed<'a, S, M> = Result<(&'a [u8], IndexEntry<'a, S>), M>;
 /// - Parts of it can be in a file and yet to be loaded. A read that needs one stops at it.
 /// - A part is loaded without a lock on the index, then added to it.
 /// - A value can be in the file only. It's read from there without a lock, under a pin.
+/// - Parts can be dropped from memory. A read that loads a part holds the others it used.
 pub(crate) trait Index: Send + Sync {
     /// The file that the parts of the index are loaded from.
     type File: Sync;
@@ -71,6 +72,24 @@ pub(crate) trait Index: Send + Sync {
 
     /// Adds the `loaded` part, unless the index changed since the part was missing.
     fn add_loaded(&mut self, loaded: Self::Loaded);
+
+    /// Gets the number of uses of the index's parts so far.
+    fn uses(&self) -> u64;
+
+    /// Holds the parts used after the `uses` count in memory, until the hold is released.
+    ///
+    /// # Note
+    /// - A part loaded after the hold counts as used after it.
+    fn hold(&mut self, uses: u64);
+
+    /// Releases a hold of the parts used after the `uses` count.
+    ///
+    /// # Note
+    /// - Then the parts it held can be dropped from memory.
+    ///
+    /// # Panics
+    /// - If there is no such hold.
+    fn release(&mut self, uses: u64);
 
     /// Pins the current version, so the index keeps the values that a read as of it sees.
     ///

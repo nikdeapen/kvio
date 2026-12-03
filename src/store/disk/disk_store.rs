@@ -1,7 +1,7 @@
 use crate::disk::{
-    BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskSnapshot, DiskTransaction,
-    FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment, PendingImage, StdFile, StoreFile,
-    StoreHeader, Tree, TreeImage,
+    BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions, DiskSnapshot,
+    DiskTransaction, FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment, PendingImage,
+    StdFile, StoreFile, StoreHeader, Tree, TreeImage,
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexStore, KeyRange, KeyWrites, Store};
@@ -22,7 +22,7 @@ use std::sync::RwLockReadGuard;
 /// - The new pages and log take free blocks of the file. The old ones are freed after them.
 /// - The file grows when too few blocks are free, and shrinks when a close or open frees its end.
 /// - Opening the store reads the root page. A page is read once a read or commit needs it.
-/// - A page that was read stays in memory, so the pages that are read must fit there.
+/// - Pages are dropped from memory past the bytes it keeps. See [DiskOptions::cache_bytes].
 /// - A page that isn't whole fails the read or commit that needs it. So does a value.
 /// - A file is open in one store at a time.
 /// - A failed write to the log fails the store for good. A failed store still reads.
@@ -37,7 +37,7 @@ pub struct DiskStore {
 impl DiskStore {
     //! Construction
 
-    /// Creates the [DiskStore] in a new file at the `path`.
+    /// Creates the [DiskStore] in a new file at the `path`, with the default options.
     ///
     /// # Note
     /// - The file is durable once this returns.
@@ -45,22 +45,44 @@ impl DiskStore {
     /// # Errors
     /// - An I/O error with `AlreadyExists` if there is a file at the `path`.
     pub async fn create(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file: StdFile = StdFile::create(path.as_ref())?;
-        Self::create_in(StoreFile::Std(file)).await
+        Self::create_with(path, DiskOptions::default()).await
     }
 
-    /// Creates the [DiskStore] in the `file`, which has no blocks.
+    /// Creates the [DiskStore] in a new file at the `path`, with the `options`.
+    ///
+    /// # Note
+    /// - The file is durable once this returns.
+    ///
+    /// # Errors
+    /// - An I/O error with `AlreadyExists` if there is a file at the `path`.
+    pub async fn create_with(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self, Error> {
+        let file: StdFile = StdFile::create(path.as_ref())?;
+        Self::create_in_with(StoreFile::Std(file), options).await
+    }
+
+    /// Creates the [DiskStore] in the `file`, which has no blocks, with the default options.
+    #[cfg(test)]
     pub(crate) async fn create_in(file: StoreFile) -> Result<Self, Error> {
+        Self::create_in_with(file, DiskOptions::default()).await
+    }
+
+    /// Creates the [DiskStore] in the `file`, which has no blocks, with the `options`.
+    pub(crate) async fn create_in_with(
+        file: StoreFile,
+        options: DiskOptions,
+    ) -> Result<Self, Error> {
         let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
         let store: IndexStore<Tree> = IndexStore::default();
+        store.write().set_cache_bytes(options.cache_bytes);
         let header: StoreHeader =
             Self::write_checkpoint(&file, &mut allocator, &store, 0, &[]).await?;
         Ok(Self::from_parts(store, file, allocator, header))
     }
 
-    /// Opens the [DiskStore] in the file at the `path`, with the entries of its tree and log.
+    /// Opens the [DiskStore] in the file at the `path`, with the default options.
     ///
     /// # Note
+    /// - It has the entries of the file's tree and log.
     /// - A crash can cut the log short. Then the commits before the cut are kept, and no others.
     ///
     /// # Errors
@@ -69,21 +91,42 @@ impl DiskStore {
     /// - [Error::FileInUse] if the file is open in another store.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file: StdFile = StdFile::open(path.as_ref())?;
-        Self::open_in(StoreFile::Std(file)).await
+        Self::open_with(path, DiskOptions::default()).await
     }
 
-    /// Opens the [DiskStore] in the `file`, with the entries of its tree and log.
+    /// Opens the [DiskStore] in the file at the `path`, with the `options`.
+    ///
+    /// # Note
+    /// - It opens the store as [DiskStore::open] does.
+    ///
+    /// # Errors
+    /// - The errors of [DiskStore::open].
+    pub async fn open_with(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self, Error> {
+        let file: StdFile = StdFile::open(path.as_ref())?;
+        Self::open_in_with(StoreFile::Std(file), options).await
+    }
+
+    /// Opens the [DiskStore] in the `file`, with the default options.
+    ///
+    /// # Errors
+    /// - The errors of [DiskStore::open_in_with].
+    #[cfg(test)]
+    pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
+        Self::open_in_with(file, DiskOptions::default()).await
+    }
+
+    /// Opens the [DiskStore] in the `file` with the `options`, as [DiskStore::open] does.
     ///
     /// # Errors
     /// - An I/O error with `InvalidData` if the tree's root page or the map isn't whole.
     /// - An I/O error with `InvalidData` if a page that the log's commits change isn't whole.
     /// - [Error::UnknownFormat] if the file isn't a store.
-    pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
+    pub(crate) async fn open_in_with(file: StoreFile, options: DiskOptions) -> Result<Self, Error> {
         let opened: StoreHeader = StoreHeader::read(&file).await?;
         let (map, map_blocks): (FreeMap, Vec<BlockId>) = FreeMap::read(&file, opened.map).await?;
-        let tree: Tree =
+        let mut tree: Tree =
             Tree::read(&file, opened.root, opened.sequence, map_blocks.clone()).await?;
+        tree.set_cache_bytes(options.cache_bytes);
         let store: IndexStore<Tree> = IndexStore::new(tree);
         let segments: Vec<BlockId> = Self::replay(&file, opened, &store).await?;
         let held: Vec<Range<u64>> = Self::held(&map_blocks, &segments);
@@ -339,6 +382,42 @@ impl DiskStore {
 }
 
 impl DiskStore {
+    //! Early Writes
+
+    /// Writes changed leaves early, if the tree's pages count for more bytes than it keeps.
+    ///
+    /// # Note
+    /// - It waits for no checkpoint. A checkpoint that is being written writes the leaves.
+    /// - Once they're written, they can be dropped from memory. A crash leaves them unnamed.
+    /// - A failed write leaves them in memory, for the next checkpoint to write.
+    pub(super) async fn write_early(&self) {
+        if !self.store.read().is_over_cache() {
+            return;
+        }
+        let Some(_turn) = self.checkpoints.try_turn() else {
+            return;
+        };
+        let image: Option<TreeImage> = self
+            .store
+            .read()
+            .early_image(|count| self.log.alloc_run(count));
+        let Some(image) = image else {
+            return;
+        };
+        let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
+        let written: Result<(), Error> = image.write_pages(self.log.file()).await;
+        if written.is_ok() {
+            pending.save_early(image);
+        }
+    }
+
+    /// Gets the log.
+    pub(super) fn log(&self) -> &Log<StoreFile> {
+        &self.log
+    }
+}
+
+impl DiskStore {
     //! Close
 
     /// Makes every commit durable, writes a checkpoint, then closes the store's file.
@@ -369,7 +448,7 @@ impl Store for DiskStore {
     type Snapshot<'a> = DiskSnapshot<'a>;
 
     fn begin_with_isolation(&self, isolation: Isolation) -> DiskTransaction<'_> {
-        DiskTransaction::new(self.store.begin(isolation, self.log.file()), &self.log)
+        DiskTransaction::new(self.store.begin(isolation, self.log.file()), self)
     }
 
     fn snapshot(&self) -> DiskSnapshot<'_> {
@@ -408,6 +487,12 @@ mod tests {
     fn new_memory_store() -> DiskStore {
         let file: StoreFile = StoreFile::Fault(FaultFile::new());
         block_on(DiskStore::create_in(file)).unwrap()
+    }
+
+    /// Creates a store in a new file in memory, with a small cache.
+    fn new_small_cache_store() -> DiskStore {
+        let file: StoreFile = StoreFile::Fault(FaultFile::new());
+        block_on(DiskStore::create_in_with(file, DiskOptions::SMALL_CACHE)).unwrap()
     }
 
     /// Reads the number of blocks of the file at the `path`.
@@ -964,5 +1049,11 @@ mod tests {
         use super::*;
 
         crate::store::suite::store_suite!(new_memory_store());
+    }
+
+    mod small_cache {
+        use super::*;
+
+        crate::store::suite::store_suite!(new_small_cache_store());
     }
 }

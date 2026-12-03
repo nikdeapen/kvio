@@ -77,6 +77,14 @@ impl Index for MemoryIndex {
         match loaded {}
     }
 
+    fn uses(&self) -> u64 {
+        0
+    }
+
+    fn hold(&mut self, _uses: u64) {}
+
+    fn release(&mut self, _uses: u64) {}
+
     fn pin(&self) -> u64 {
         self.version
     }

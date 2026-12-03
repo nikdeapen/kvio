@@ -173,13 +173,22 @@ impl TreeImage {
     /// # Panics
     /// - If the map wasn't added.
     pub(crate) async fn write(&self, file: &impl BlockFile) -> Result<(), Error> {
+        self.write_pages(file).await?;
+        BlockChain::write(file, &self.map, &self.map_bytes).await?;
+        file.sync().await
+    }
+
+    /// Writes the large values and the pages to their blocks of the `file`, without a sync.
+    ///
+    /// # Note
+    /// - It's for an early write of pages, which no checkpoint names yet.
+    pub(crate) async fn write_pages(&self, file: &impl BlockFile) -> Result<(), Error> {
         for value in &self.values {
             value.run.write(file, &value.bytes).await?;
         }
         for page in &self.pages {
             BlockChain::write(file, &page.blocks, &page.bytes).await?;
         }
-        BlockChain::write(file, &self.map, &self.map_bytes).await?;
-        file.sync().await
+        Ok(())
     }
 }

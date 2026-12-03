@@ -62,6 +62,17 @@ impl Page {
         }
     }
 
+    /// Gets the number of bytes that the page counts for in memory.
+    ///
+    /// # Note
+    /// - It's the encoded length, and the bytes of a leaf's large values in memory.
+    pub(crate) fn memory_len(&self) -> usize {
+        match self {
+            Self::Leaf(leaf) => leaf.memory_len(),
+            Self::Inner(inner) => inner.encoded_len(),
+        }
+    }
+
     /// Gets the length of the encoded page that a merge of the `right` page would make.
     ///
     /// # Note

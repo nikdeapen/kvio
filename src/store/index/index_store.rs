@@ -1,5 +1,5 @@
 use crate::transact::Isolation;
-use crate::{Direction, Error, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
+use crate::{Direction, Error, HeldUses, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ops::Bound;
@@ -82,6 +82,7 @@ impl<I: Index> IndexStore<I> {
     ///
     /// # Note
     /// - Each missing part is loaded from the `file` before the next attempt.
+    /// - The parts that an attempt used stay in memory until the next one, so each gets further.
     ///
     /// # Errors
     /// - The error that the attempt failed with, or that a load failed with.
@@ -90,12 +91,15 @@ impl<I: Index> IndexStore<I> {
         file: &I::File,
         mut attempt: impl FnMut() -> Result<T, ReadStop<I::Missing>>,
     ) -> Result<T, Error> {
+        let mut _held: Option<HeldUses<I>> = None;
         loop {
+            let uses: u64 = self.read().uses();
             let missing: I::Missing = match attempt() {
                 Ok(value) => return Ok(value),
                 Err(ReadStop::Failed(error)) => return Err(error),
                 Err(ReadStop::Missing(missing)) => missing,
             };
+            _held = Some(HeldUses::new(self, uses));
             self.load(file, missing).await?;
         }
     }

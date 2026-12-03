@@ -1,4 +1,4 @@
-use crate::disk::{Log, StoreFile, Tree};
+use crate::disk::{DiskStore, Log, StoreFile, Tree};
 use crate::transact::{Durability, Isolation, Savepoint, Transaction};
 use crate::{
     CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, IndexTransaction,
@@ -10,18 +10,19 @@ use std::ops::Bound;
 ///
 /// # Note
 /// - Its commit appends its writes to the store's log before it applies them.
+/// - Then it writes changed pages early, if they count for more bytes than the store keeps.
 #[derive(Debug)]
 pub struct DiskTransaction<'a> {
     transaction: IndexTransaction<'a, Tree>,
-    log: &'a Log<StoreFile>,
+    store: &'a DiskStore,
 }
 
 impl<'a> DiskTransaction<'a> {
     //! Construction
 
-    /// Creates the [DiskTransaction] of the `transaction` on the store's entries.
-    pub(super) fn new(transaction: IndexTransaction<'a, Tree>, log: &'a Log<StoreFile>) -> Self {
-        Self { transaction, log }
+    /// Creates the [DiskTransaction] of the `transaction` on the entries of the `store`.
+    pub(super) fn new(transaction: IndexTransaction<'a, Tree>, store: &'a DiskStore) -> Self {
+        Self { transaction, store }
     }
 }
 
@@ -125,7 +126,7 @@ impl Transaction for DiskTransaction<'_> {
     }
 
     async fn commit_with_durability(self, durability: Durability) -> Result<u64, Error> {
-        let log: &Log<StoreFile> = self.log;
+        let (store, log): (&DiskStore, &Log<StoreFile>) = (self.store, self.store.log());
         let mut logged: bool = false;
         let commit = self.transaction.commit_logged(|sequence, ranges, keys| {
             logged = true;
@@ -134,6 +135,9 @@ impl Transaction for DiskTransaction<'_> {
         let sequence: u64 = commit.await?;
         if logged && durability == Durability::Immediate {
             log.flush_to(sequence).await?;
+        }
+        if logged {
+            store.write_early().await;
         }
         Ok(sequence)
     }

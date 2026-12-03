@@ -94,7 +94,7 @@ async fn usage() -> Result<(), Error> {
 A `DiskStore` keeps its entries in a file, and works the same way.
 
 ```rust
-use kvio::disk::{DiskStore, DiskTransaction};
+use kvio::disk::{DiskOptions, DiskStore, DiskTransaction};
 use kvio::transact::{Durability, Transaction};
 use kvio::{Error, Get, Set, Store};
 
@@ -117,6 +117,15 @@ async fn usage() -> Result<(), Error> {
     // Opening the file again replays its log.
     let store: DiskStore = DiskStore::open("fruit.kvio").await?;
     assert_eq!(store.get(b"plum").await?, Some(b"purple".to_vec()));
+    store.close().await?;
+
+    // The options set the bytes of pages that stay in memory. The others are read when needed.
+    let options: DiskOptions = DiskOptions {
+        cache_bytes: 16 * 1024 * 1024,
+        ..DiskOptions::default()
+    };
+    let store: DiskStore = DiskStore::open_with("fruit.kvio", options).await?;
+    assert_eq!(store.get(b"apple").await?, Some(b"red".to_vec()));
 
     Ok(())
 }

@@ -7,6 +7,7 @@ use std::task::Poll;
 ///
 /// # Note
 /// - One task writes a checkpoint at a time. The others wait for their turn.
+/// - An early write of pages takes a turn too, so it never runs with a checkpoint.
 #[derive(Debug)]
 pub(crate) struct Checkpoints {
     state: Mutex<CheckpointsState>,
@@ -86,6 +87,20 @@ impl Checkpoints {
             state.writing = true;
             Poll::Ready(CheckpointTurn { checkpoints: self })
         })
+    }
+}
+
+impl Checkpoints {
+    //! Early Writes
+
+    /// Takes the turn to write the next checkpoint, unless a task has it.
+    pub(crate) fn try_turn(&self) -> Option<CheckpointTurn<'_>> {
+        let mut state: MutexGuard<CheckpointsState> = self.state();
+        if state.writing {
+            return None;
+        }
+        state.writing = true;
+        Some(CheckpointTurn { checkpoints: self })
     }
 }
 

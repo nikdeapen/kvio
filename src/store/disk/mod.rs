@@ -1,7 +1,9 @@
+pub use disk_options::*;
 pub use disk_snapshot::*;
 pub use disk_store::*;
 pub use disk_transaction::*;
 
+mod disk_options;
 mod disk_snapshot;
 mod disk_store;
 mod disk_transaction;
@@ -12,6 +14,8 @@ use log::*;
 use tree::*;
 use waiters::*;
 
+#[cfg(test)]
+mod cache_tests;
 mod checkpoint;
 #[cfg(test)]
 mod crash_tests;

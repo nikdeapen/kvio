@@ -1,3 +1,4 @@
+pub(crate) use held_uses::*;
 pub(crate) use index::*;
 pub(crate) use index_entry::*;
 pub(crate) use index_store::*;
@@ -9,6 +10,7 @@ pub(crate) use scan_position::*;
 pub(crate) use value_read::*;
 pub(crate) use writes::*;
 
+mod held_uses;
 mod index;
 mod index_entry;
 mod index_store;
