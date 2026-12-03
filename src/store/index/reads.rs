@@ -78,7 +78,7 @@ impl Reads {
     /// - A part of the index that a read is in, if it's yet to be loaded.
     fn is_match<I: Index>(&self, index: &I) -> Result<bool, I::Missing> {
         for (key, version) in &self.keys {
-            let entry: Option<IndexEntry> = index.get(key)?;
+            let entry: Option<IndexEntry<I::Stored>> = index.get(key)?;
             if entry.map(|entry| entry.version) != *version {
                 return Ok(false);
             }
@@ -104,7 +104,7 @@ impl RangeRead {
         let end: Bound<&[u8]> = self.end.as_ref().map(Vec::as_slice);
         let mut seen = self.entries.iter();
         for found in index.range(start, end, Direction::Forward) {
-            let (key, entry): (&[u8], IndexEntry) = found?;
+            let (key, entry): (&[u8], IndexEntry<I::Stored>) = found?;
             let is_seen =
                 |(seen, version): &(Vec<u8>, u64)| seen == key && *version == entry.version;
             if !seen.next().is_some_and(is_seen) {

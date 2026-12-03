@@ -51,7 +51,7 @@ impl<I: Index> IndexStore<I> {
     }
 }
 
-impl<I: Index<Missing = Infallible>> IndexStore<I> {
+impl<I: Index<Missing = Infallible, Stored = Infallible>> IndexStore<I> {
     //! Copies
 
     /// Gets the sequence number of the last commit, with a copy of every key and its value.
@@ -59,7 +59,7 @@ impl<I: Index<Missing = Infallible>> IndexStore<I> {
         let index: RwLockReadGuard<I> = self.read();
         let entries = index.range(Bound::Unbounded, Bound::Unbounded, Direction::Forward);
         let entries: BTreeMap<Vec<u8>, Vec<u8>> = entries
-            .map(|Ok((key, entry))| (key.to_vec(), entry.value.to_vec()))
+            .map(|Ok((key, entry))| (key.to_vec(), entry.value.bytes().to_vec()))
             .collect();
         (index.version(), entries)
     }

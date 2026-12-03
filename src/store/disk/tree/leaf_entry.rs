@@ -1,5 +1,5 @@
-use crate::IndexEntry;
 use crate::disk::{BlockId, Encoding, Page, ValueRun};
+use crate::{IndexEntry, IndexValue};
 
 /// The values of a key in a [LeafPage](crate::disk::LeafPage), from its newest commit back.
 ///
@@ -7,6 +7,7 @@ use crate::disk::{BlockId, Encoding, Page, ValueRun};
 /// - The newest value is the key's value. The older ones are kept for snapshots.
 /// - A delete is kept as a version without a value, while a snapshot can see the value before it.
 /// - A large value has a run of blocks of its own in the file, once a checkpoint writes it.
+/// - Then its bytes leave memory. A read reads them from the run.
 /// - A version that is dropped retires the blocks of its run.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) struct LeafEntry {
@@ -18,10 +19,17 @@ pub(crate) struct LeafEntry {
 #[derive(Clone, Eq, PartialEq, Debug)]
 struct Version {
     version: u64,
-    value: Option<Vec<u8>>,
+    value: Option<Value>,
+}
 
-    /// The run of blocks of a large value, once a checkpoint wrote it.
-    run: Option<ValueRun>,
+/// The value of a [Version].
+#[derive(Clone, Eq, PartialEq, Debug)]
+enum Value {
+    /// The bytes. A large value has them until a checkpoint writes it.
+    Bytes(Vec<u8>),
+
+    /// The run that a checkpoint wrote a large value to.
+    Stored(ValueRun),
 }
 
 /// Gives a new run for the large value of a key and version that no checkpoint wrote yet.
@@ -66,8 +74,7 @@ impl LeafEntry {
     pub(crate) fn new(key: Vec<u8>, version: u64, value: Vec<u8>) -> Self {
         let value: Version = Version {
             version,
-            value: Some(value),
-            run: None,
+            value: Some(Value::Bytes(value)),
         };
         Self {
             key,
@@ -80,12 +87,15 @@ impl LeafEntry {
     //! Properties
 
     /// Gets the value of the key as of the `version`, unless it had none then.
-    pub(crate) fn at(&self, version: u64) -> Option<IndexEntry<'_>> {
+    pub(crate) fn at(&self, version: u64) -> Option<IndexEntry<'_, ValueRun>> {
         let found: &Version = self
             .versions
             .iter()
             .find(|found| found.version <= version)?;
-        let value: &[u8] = found.value.as_deref()?;
+        let value: IndexValue<ValueRun> = match found.value.as_ref()? {
+            Value::Bytes(bytes) => IndexValue::Bytes(bytes),
+            Value::Stored(run) => IndexValue::Stored(*run),
+        };
         Some(IndexEntry {
             version: found.version,
             value,
@@ -111,7 +121,22 @@ impl LeafEntry {
     /// Gets the runs of the large values that a checkpoint wrote.
     #[cfg(test)]
     pub(crate) fn runs(&self) -> impl Iterator<Item = ValueRun> {
-        self.versions.iter().filter_map(|version| version.run)
+        self.versions.iter().filter_map(Version::run)
+    }
+
+    /// Gets the number of bytes of the values in memory.
+    #[cfg(test)]
+    pub(crate) fn bytes_len(&self) -> usize {
+        let values = self
+            .versions
+            .iter()
+            .filter_map(|version| version.value.as_ref());
+        values
+            .map(|value| match value {
+                Value::Bytes(bytes) => bytes.len(),
+                Value::Stored(_) => 0,
+            })
+            .sum()
     }
 }
 
@@ -120,17 +145,31 @@ impl Version {
 
     /// Gets the length of the encoded version.
     fn encoded_len(&self) -> usize {
-        let value: usize = match self.value.as_ref().map(Vec::len) {
+        let value: usize = match &self.value {
             None => 0,
-            Some(len) if len > LeafEntry::MAX_INLINE => ValueRun::ENCODED_LEN,
-            Some(len) => LeafEntry::VALUE_OVERHEAD + len,
+            Some(Value::Bytes(bytes)) if bytes.len() > LeafEntry::MAX_INLINE => {
+                ValueRun::ENCODED_LEN
+            }
+            Some(Value::Bytes(bytes)) => LeafEntry::VALUE_OVERHEAD + bytes.len(),
+            Some(Value::Stored(_)) => ValueRun::ENCODED_LEN,
         };
         LeafEntry::VERSION_OVERHEAD + value
     }
 
+    /// Gets the run that a checkpoint wrote the value to, if it has one.
+    fn run(&self) -> Option<ValueRun> {
+        match self.value {
+            Some(Value::Stored(run)) => Some(run),
+            _ => None,
+        }
+    }
+
     /// Gets the blocks of the run of the value, if it has one.
     fn run_blocks(&self) -> Vec<BlockId> {
-        self.run.as_ref().map(ValueRun::blocks).unwrap_or_default()
+        self.run()
+            .as_ref()
+            .map(ValueRun::blocks)
+            .unwrap_or_default()
     }
 }
 
@@ -159,15 +198,8 @@ impl LeafEntry {
         if newest.is_some_and(|newest| newest.version == version) {
             retired.extend(self.versions.remove(0).run_blocks());
         }
-        let run: Option<ValueRun> = None;
-        self.versions.insert(
-            0,
-            Version {
-                version,
-                value,
-                run,
-            },
-        );
+        let value: Option<Value> = value.map(Value::Bytes);
+        self.versions.insert(0, Version { version, value });
         self.prune(horizon, retired);
     }
 
@@ -193,7 +225,11 @@ impl LeafEntry {
     /// Gives the large value of the `version` the `run` that a checkpoint wrote it to.
     ///
     /// # Note
+    /// - Its bytes leave memory, since a read reads them from the run.
     /// - It gives whether the entry still has the version.
+    ///
+    /// # Panics
+    /// - If the value of the version isn't the one of the run.
     pub(crate) fn save_run(&mut self, version: u64, run: ValueRun) -> bool {
         let found: Option<&mut Version> = self
             .versions
@@ -202,19 +238,10 @@ impl LeafEntry {
         let Some(found) = found else {
             return false;
         };
-        debug_assert!(found.run.is_none());
+        debug_assert!(matches!(&found.value, Some(Value::Bytes(bytes)) if run.is_of(bytes)));
 
-        found.run = Some(run);
+        found.value = Some(Value::Stored(run));
         true
-    }
-
-    /// Gets each large value whose bytes are yet to be read, with its run.
-    ///
-    /// # Note
-    /// - An entry that is decoded has the runs of its large values, but not their bytes.
-    pub(crate) fn unread_values(&mut self) -> impl Iterator<Item = (ValueRun, &mut Vec<u8>)> {
-        let versions = self.versions.iter_mut();
-        versions.filter_map(|version| Some((version.run?, version.value.as_mut()?)))
     }
 }
 
@@ -259,16 +286,17 @@ impl Version {
     fn encode(&self, key: &[u8], buffer: &mut Vec<u8>, new_run: &mut NewRun<'_>) {
         Encoding::put_number(buffer, self.version);
         match &self.value {
-            Some(value) if value.len() > LeafEntry::MAX_INLINE => {
-                let run: ValueRun = self
-                    .run
-                    .unwrap_or_else(|| new_run(key, self.version, value));
+            Some(Value::Bytes(bytes)) if bytes.len() > LeafEntry::MAX_INLINE => {
+                buffer.push(Self::LARGE);
+                new_run(key, self.version, bytes).encode(buffer);
+            }
+            Some(Value::Bytes(bytes)) => {
+                buffer.push(Self::VALUE);
+                Encoding::put_bytes(buffer, bytes);
+            }
+            Some(Value::Stored(run)) => {
                 buffer.push(Self::LARGE);
                 run.encode(buffer);
-            }
-            Some(value) => {
-                buffer.push(Self::VALUE);
-                Encoding::put_bytes(buffer, value);
             }
             None => buffer.push(Self::DELETE),
         }
@@ -278,20 +306,16 @@ impl Version {
     ///
     /// # Note
     /// - It gives `None` if the bytes don't start with a whole version.
-    /// - A large value has its run, but its bytes are yet to be read.
+    /// - A large value has its run. Its bytes stay in the file.
     fn decode(bytes: &mut &[u8]) -> Option<Self> {
         let version: u64 = Encoding::take_number(bytes)?;
-        let (value, run): (Option<Vec<u8>>, Option<ValueRun>) = match Encoding::take_tag(bytes)? {
-            Self::VALUE => (Some(Encoding::take_bytes(bytes)?), None),
-            Self::DELETE => (None, None),
-            Self::LARGE => (Some(Vec::default()), Some(Self::take_run(bytes)?)),
+        let value: Option<Value> = match Encoding::take_tag(bytes)? {
+            Self::VALUE => Some(Value::Bytes(Encoding::take_bytes(bytes)?)),
+            Self::DELETE => None,
+            Self::LARGE => Some(Value::Stored(Self::take_run(bytes)?)),
             _ => return None,
         };
-        Some(Self {
-            version,
-            value,
-            run,
-        })
+        Some(Self { version, value })
     }
 
     /// Takes the run of a large value from the front of the `bytes`.
@@ -325,11 +349,19 @@ mod tests {
         entry
     }
 
+    /// Gets the bytes of the `value`, which is in memory.
+    fn bytes(value: &Value) -> &[u8] {
+        match value {
+            Value::Bytes(bytes) => bytes,
+            Value::Stored(run) => panic!("a stored value: {run:?}"),
+        }
+    }
+
     /// Gets the versions of the `entry` with their values, newest first.
     fn versions(entry: &LeafEntry) -> Vec<(u64, Option<&[u8]>)> {
         let versions = entry.versions.iter();
         versions
-            .map(|version| (version.version, version.value.as_deref()))
+            .map(|version| (version.version, version.value.as_ref().map(bytes)))
             .collect()
     }
 
@@ -347,7 +379,10 @@ mod tests {
             (9, Some((6, b"6"))),
         ];
         for (version, expected) in test_cases {
-            let found: Option<Found> = entry.at(*version).map(|at| (at.version, at.value));
+            let found: Option<Found> = entry.at(*version).map(|at| match at.value {
+                IndexValue::Bytes(bytes) => (at.version, bytes),
+                IndexValue::Stored(run) => panic!("a stored value: {run:?}"),
+            });
             assert_eq!(found, *expected, "version: {version}");
         }
     }
@@ -434,13 +469,14 @@ mod tests {
         });
         assert_eq!(runs, [(b"k".to_vec(), 1)]);
         assert_eq!(buffer.len(), entry.encoded_len());
-        let mut decoded: LeafEntry = LeafEntry::decode(&mut &buffer[..]).unwrap();
-        for (found, value) in decoded.unread_values() {
-            assert_eq!(found, run);
-            *value = large.clone();
-        }
+        let decoded: LeafEntry = LeafEntry::decode(&mut &buffer[..]).unwrap();
+        assert_eq!(entry.bytes_len(), large.len() + 1);
         assert!(entry.save_run(1, run));
+        assert_eq!(entry.bytes_len(), 1);
         assert_eq!(decoded, entry);
+        let found: Option<IndexValue<ValueRun>> = entry.at(1).map(|at| at.value);
+        assert_eq!(found, Some(IndexValue::Stored(run)));
+        assert_eq!(entry.encoded_len(), buffer.len());
         let mut again: Vec<u8> = Vec::default();
         entry.encode(&mut again, &mut no_run);
         assert_eq!(again, buffer);

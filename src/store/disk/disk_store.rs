@@ -14,6 +14,7 @@ use std::sync::RwLockReadGuard;
 /// # Note
 /// - The file holds the pages of a tree of the entries, and a log of the commits after the tree.
 /// - A value over a quarter of a block has blocks of its own, which later checkpoints reuse.
+/// - Once a checkpoint writes such a value, it's read from the file each time it's read.
 /// - A commit appends its writes to the log.
 /// - A checkpoint writes the changed pages and a map of the free blocks while commits go on.
 /// - Then the log before the checkpoint is freed.
@@ -22,7 +23,7 @@ use std::sync::RwLockReadGuard;
 /// - The file grows when too few blocks are free, and shrinks when a close or open frees its end.
 /// - Opening the store reads the root page. A page is read once a read or commit needs it.
 /// - A page that was read stays in memory, so the pages that are read must fit there.
-/// - A page that isn't whole fails the read or commit that needs it.
+/// - A page that isn't whole fails the read or commit that needs it. So does a value.
 /// - A file is open in one store at a time.
 /// - A failed write to the log fails the store for good. A failed store still reads.
 /// - The reads of a failed store can see the commits whose log writes failed.
@@ -144,6 +145,16 @@ impl DiskStore {
         let map = map.iter().map(|block| block.index()..block.index() + 1);
         let log = segments.iter().map(|segment| LogSegment::run(*segment));
         map.chain(log).collect()
+    }
+}
+
+impl DiskStore {
+    //! Properties
+
+    /// Locks the tree for reading.
+    #[cfg(test)]
+    pub(super) fn tree(&self) -> RwLockReadGuard<'_, Tree> {
+        self.store.read()
     }
 }
 
@@ -380,7 +391,9 @@ mod tests {
     use crate::disk::{BlockBuf, BlockChain, FaultFile, Page, TempPath, ValueRun};
     use crate::store::suite::block_on;
     use crate::transact::{Durability, Transaction};
-    use crate::{Delete, DeleteRange, Direction, Get, KeyValue, Scan, Set, SetStamped};
+    use crate::{
+        Delete, DeleteRange, Direction, Exists, Get, KeyValue, Scan, ScanKeys, Set, SetStamped,
+    };
     use std::io::ErrorKind;
     use std::ops::Bound;
     use std::thread;
@@ -883,17 +896,28 @@ mod tests {
     }
 
     #[test]
-    fn open_a_broken_value() {
+    fn a_broken_value_fails_only_its_reads() {
         let file: FaultFile = FaultFile::new();
         let store: DiskStore =
             block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
         assert_eq!(block_on(store.set(b"a", &[7; 10_000])), Ok(()));
+        assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
         assert_eq!(block_on(store.close()), Ok(()));
         let run: ValueRun = first_run(&file);
         assert_eq!(run.blocks().len(), 3);
         tear(&file, run.blocks()[1], 100);
-        let broken = block_on(DiskStore::open_in(StoreFile::Fault(file)));
-        assert_eq!(kind(broken.unwrap_err()), Some(ErrorKind::InvalidData));
+        let store: DiskStore = block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap();
+        let all: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+        let broken: [Result<(), Error>; 2] = [
+            block_on(store.get(b"a")).map(drop),
+            block_on(store.scan(all.0, all.1, Direction::Forward, 10)).map(drop),
+        ];
+        let broken: [Result<(), Option<ErrorKind>>; 2] = broken.map(|read| read.map_err(kind));
+        assert_eq!(broken, [Err(Some(ErrorKind::InvalidData)); 2]);
+        assert_eq!(block_on(store.exists(b"a")), Ok(true));
+        assert_eq!(block_on(store.get(b"b")), Ok(Some(b"2".to_vec())));
+        let keys = block_on(store.scan_keys(all.0, all.1, Direction::Forward, 10));
+        assert_eq!(keys, Ok(vec![b"a".to_vec(), b"b".to_vec()]));
     }
 
     #[test]

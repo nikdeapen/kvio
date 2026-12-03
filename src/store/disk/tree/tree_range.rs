@@ -1,4 +1,4 @@
-use crate::disk::{InnerPage, LeafEntry, LeafPage, MissingPage, Page, PageId, PageTable};
+use crate::disk::{InnerPage, LeafEntry, LeafPage, MissingPage, Page, PageId, PageTable, ValueRun};
 use crate::{Direction, IndexEntry};
 use std::ops::Bound;
 
@@ -201,7 +201,7 @@ impl<'a> TreeRange<'a> {
 }
 
 impl<'a> Iterator for TreeRange<'a> {
-    type Item = Result<(&'a [u8], IndexEntry<'a>), MissingPage>;
+    type Item = Result<(&'a [u8], IndexEntry<'a, ValueRun>), MissingPage>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(missing) = self.missing.take() {

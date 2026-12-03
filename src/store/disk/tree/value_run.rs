@@ -1,5 +1,5 @@
-use crate::Error;
 use crate::disk::{BlockBuf, BlockChain, BlockFile, BlockId, Encoding};
+use crate::{Buffers, Error};
 
 /// Where a large value of a [Tree](crate::disk::Tree) is in a file: a run of blocks of its own.
 ///
@@ -50,6 +50,11 @@ impl ValueRun {
     pub(crate) fn blocks(&self) -> Vec<BlockId> {
         self.first.run(Self::blocks_for(self.len))
     }
+
+    /// Checks whether the run is the one of the `value`.
+    pub(crate) fn is_of(&self, value: &[u8]) -> bool {
+        *self == Self::new(self.first, value)
+    }
 }
 
 impl ValueRun {
@@ -94,7 +99,7 @@ impl ValueRun {
     /// # Panics
     /// - If the `value` isn't the one of the run.
     pub(crate) async fn write(&self, file: &impl BlockFile, value: &[u8]) -> Result<(), Error> {
-        debug_assert_eq!(*self, Self::new(self.first, value));
+        debug_assert!(self.is_of(value));
 
         let mut buffer: BlockBuf = BlockBuf::new(Self::blocks_for(self.len) as usize);
         buffer.as_bytes_mut()[..value.len()].copy_from_slice(value);
@@ -102,21 +107,29 @@ impl ValueRun {
         Ok(())
     }
 
-    /// Reads the value from the blocks of the `file`.
+    /// Reads the value from the blocks of the `file` into the `value` buffer.
+    ///
+    /// # Note
+    /// - The buffer is left as it was if the read fails.
     ///
     /// # Errors
     /// - [BlockChain::CORRUPT] if the blocks go past the end of the file, or don't hold the value.
-    pub(crate) async fn read(&self, file: &impl BlockFile) -> Result<Vec<u8>, Error> {
+    pub(crate) async fn read(
+        &self,
+        file: &impl BlockFile,
+        value: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let count: u64 = Self::blocks_for(self.len);
         if self.first.index() + count > file.blocks().await? {
             return Err(BlockChain::CORRUPT);
         }
         let buffer: BlockBuf = file.read(self.first, BlockBuf::new(count as usize)).await?;
-        let value: &[u8] = &buffer.as_bytes()[..self.len as usize];
-        if crc32c::crc32c(value) != self.checksum {
+        let bytes: &[u8] = &buffer.as_bytes()[..self.len as usize];
+        if crc32c::crc32c(bytes) != self.checksum {
             return Err(BlockChain::CORRUPT);
         }
-        Ok(value.to_vec())
+        Buffers::set_bytes(value, Some(bytes));
+        Ok(())
     }
 }
 
@@ -169,7 +182,25 @@ mod tests {
         block_on(file.sync()).unwrap();
         let synced: MemoryFile = file.crash(|_| CrashWrite::Lost);
         assert_eq!(block_on(file.blocks()), Ok(5));
-        assert_eq!(block_on(run.read(&synced)), Ok(value));
+        let mut buffer: Vec<u8> = b"old".to_vec();
+        assert_eq!(block_on(run.read(&synced, &mut buffer)), Ok(()));
+        assert_eq!(buffer, value);
+    }
+
+    #[test]
+    fn is_of() {
+        let run: ValueRun = ValueRun::new(BlockId::new(2), &[1; 5000]);
+        let test_cases: &[(&[u8], bool)] =
+            &[(&[1; 5000], true), (&[1; 4999], false), (&[2; 5000], false)];
+        for (value, expected) in test_cases {
+            assert_eq!(
+                run.is_of(value),
+                *expected,
+                "len: {}, first: {}",
+                value.len(),
+                value[0]
+            );
+        }
     }
 
     #[test]
@@ -180,11 +211,10 @@ mod tests {
         let other: ValueRun = ValueRun::new(BlockId::new(0), &[2; 5000]);
         let past: ValueRun = ValueRun::new(BlockId::new(1), &[1; 5000]);
         for (name, run) in [("other value", other), ("past the end", past)] {
-            assert_eq!(
-                block_on(run.read(&file)),
-                Err(BlockChain::CORRUPT),
-                "case: {name}"
-            );
+            let mut buffer: Vec<u8> = b"old".to_vec();
+            let read: Result<(), Error> = block_on(run.read(&file, &mut buffer));
+            assert_eq!(read, Err(BlockChain::CORRUPT), "case: {name}");
+            assert_eq!(buffer, b"old", "case: {name}");
         }
     }
 }

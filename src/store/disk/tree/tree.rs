@@ -19,6 +19,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// - Once the last pin of a version is gone, the next commit drops the values only it could see.
 /// - A checkpoint writes the pages that changed since the last one. See [Tree::image].
 /// - A large value has a run of blocks of its own, which later checkpoints reuse.
+/// - Once a checkpoint writes a large value, a read reads it from the file. See [Index::pin].
 /// - A tree read from a file reads each page the first time a read or commit needs it.
 /// - A page that shrinks merges only with a sibling that was read. Else a later write merges it.
 #[derive(Debug)]
@@ -134,7 +135,7 @@ impl Tree {
         &self,
         key: &[u8],
         version: u64,
-    ) -> Result<Option<IndexEntry<'_>>, MissingPage> {
+    ) -> Result<Option<IndexEntry<'_, ValueRun>>, MissingPage> {
         let leaf: &LeafPage = self.leaf(key)?;
         Ok(leaf.get(key).and_then(|entry| entry.at(version)))
     }
@@ -161,12 +162,13 @@ impl Index for Tree {
     type File = StoreFile;
     type Missing = MissingPage;
     type Loaded = LoadedPage;
+    type Stored = ValueRun;
 
     fn version(&self) -> u64 {
         self.version
     }
 
-    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_>>, MissingPage> {
+    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_, ValueRun>>, MissingPage> {
         self.get_at(key, self.version)
     }
 
@@ -175,7 +177,7 @@ impl Index for Tree {
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
-    ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a>), MissingPage>> {
+    ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a, ValueRun>), MissingPage>> {
         self.range_at(start, end, direction, self.version)
     }
 
@@ -220,6 +222,31 @@ impl Index for Tree {
         self.pages.add_read(&missing, page, blocks);
     }
 
+    fn pin(&self) -> u64 {
+        *self.pins().entry(self.version).or_default() += 1;
+        self.version
+    }
+
+    fn unpin(&self, version: u64) {
+        let mut pins: MutexGuard<BTreeMap<u64, usize>> = self.pins();
+        debug_assert!(pins.contains_key(&version));
+
+        if let Some(count) = pins.get_mut(&version) {
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&version);
+            }
+        }
+    }
+
+    async fn read_value(
+        file: &StoreFile,
+        run: ValueRun,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        run.read(file, buffer).await
+    }
+
     fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
         debug_assert_eq!(sequence, self.version + 1);
         debug_assert!(
@@ -245,31 +272,6 @@ impl Index for Tree {
 
 impl Tree {
     //! Pins
-
-    /// Pins the current version, so the tree keeps the values that a read as of it sees.
-    ///
-    /// # Note
-    /// - It gives the version. Unpin it once its reads are done.
-    pub(crate) fn pin(&self) -> u64 {
-        *self.pins().entry(self.version).or_default() += 1;
-        self.version
-    }
-
-    /// Unpins the `version`, after a pin of it.
-    ///
-    /// # Panics
-    /// - If the `version` isn't pinned.
-    pub(crate) fn unpin(&self, version: u64) {
-        let mut pins: MutexGuard<BTreeMap<u64, usize>> = self.pins();
-        debug_assert!(pins.contains_key(&version));
-
-        if let Some(count) = pins.get_mut(&version) {
-            *count -= 1;
-            if *count == 0 {
-                pins.remove(&version);
-            }
-        }
-    }
 
     /// Checks whether a version is pinned.
     #[cfg(test)]
@@ -622,6 +624,21 @@ impl Tree {
         self.pages.retire(blocks);
     }
 
+    /// Gets the number of bytes of the values in the leaves that were read.
+    #[cfg(test)]
+    pub(crate) fn bytes_len(&self) -> usize {
+        let mut ids: Vec<PageId> = vec![self.root];
+        let mut len: usize = 0;
+        while let Some(id) = ids.pop() {
+            match self.pages.page(id) {
+                Ok(Page::Inner(inner)) => ids.extend(inner.children()),
+                Ok(Page::Leaf(leaf)) => len += leaf.bytes_len(),
+                Err(_) => {}
+            }
+        }
+        len
+    }
+
     /// Gets the blocks that the tree holds: its pages', its runs', the retired ones and its map's.
     ///
     /// # Panics
@@ -693,9 +710,11 @@ impl Tree {
 
     /// Reads the `missing` page from the `file`, to add to the tree.
     ///
+    /// # Note
+    /// - Its large values stay in the file. A read reads them from there.
+    ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if the page or a large value of it isn't whole.
-    /// - [BlockChain::CORRUPT] if the page isn't at the level of the missing one.
+    /// - [BlockChain::CORRUPT] if the page isn't whole, or isn't at the level of the missing one.
     pub(crate) async fn load_page(
         file: &impl BlockFile,
         missing: MissingPage,
@@ -712,22 +731,17 @@ impl Tree {
         })
     }
 
-    /// Reads the page that starts at the `first` block of the `file`, with its large values.
+    /// Reads the page that starts at the `first` block of the `file`.
     ///
     /// # Note
     /// - It gives the page, the first block of each of its children, and its own blocks.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if the page or one of its large values isn't whole.
+    /// - [BlockChain::CORRUPT] if the page isn't whole.
     async fn read_page(file: &impl BlockFile, first: BlockId) -> Result<ReadPage, Error> {
         let (bytes, blocks): (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
-        let (mut page, children): (Page, Vec<BlockId>) =
+        let (page, children): (Page, Vec<BlockId>) =
             Page::decode(&bytes).ok_or(BlockChain::CORRUPT)?;
-        if let Page::Leaf(leaf) = &mut page {
-            for (run, value) in leaf.unread_values() {
-                *value = run.read(file).await?;
-            }
-        }
         Ok((page, children, blocks))
     }
 
@@ -746,15 +760,15 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Bounds;
     use crate::disk::{BlockAllocator, FreeMap, LeafEntry, MemoryFile, StoreHeader};
     use crate::store::suite::{Random, block_on};
+    use crate::{Bounds, Committed, IndexValue};
 
     /// The version and value of each key, as a tree should have them.
     type Model = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
 
     /// An entry as its key, version and value.
-    type Entry<'a> = (&'a [u8], u64, &'a [u8]);
+    type Entry<'a> = (&'a [u8], u64, Vec<u8>);
 
     /// Checks the pages under the page with the `id`, and gives their depth.
     ///
@@ -818,49 +832,65 @@ mod tests {
     ) -> Vec<Entry<'a>> {
         let entries = model.range::<[u8], _>((start, end));
         let entries =
-            entries.map(|(key, (version, value))| (key.as_slice(), *version, value.as_slice()));
+            entries.map(|(key, (version, value))| (key.as_slice(), *version, value.clone()));
         match direction {
             Direction::Forward => entries.collect(),
             Direction::Reverse => entries.rev().collect(),
         }
     }
 
+    /// Gets the bytes of the `value`, from the `file` if they're stored there.
+    fn bytes(value: IndexValue<ValueRun>, file: &MemoryFile) -> Vec<u8> {
+        match value {
+            IndexValue::Bytes(bytes) => bytes.to_vec(),
+            IndexValue::Stored(run) => {
+                let mut buffer: Vec<u8> = Vec::default();
+                block_on(run.read(file, &mut buffer)).unwrap();
+                buffer
+            }
+        }
+    }
+
     /// Gets the entries of the `tree` between the `start` and the `end`, in the `direction`.
+    ///
+    /// # Note
+    /// - The values that are stored are read from the `file`.
     fn tree_range<'a>(
         tree: &'a Tree,
-        start: Bound<&'a [u8]>,
-        end: Bound<&'a [u8]>,
+        file: &MemoryFile,
+        (start, end): (Bound<&'a [u8]>, Bound<&'a [u8]>),
         direction: Direction,
+        version: u64,
     ) -> Vec<Entry<'a>> {
-        tree.range(start, end, direction)
+        tree.range_at(start, end, direction, version)
             .map(Result::unwrap)
-            .map(|(key, entry)| (key, entry.version, entry.value))
+            .map(|(key, entry)| (key, entry.version, bytes(entry.value, file)))
             .collect()
     }
 
-    /// Checks the pages of the `tree`, and that it has the `model`'s entries as of the `version`.
+    /// Checks the `tree` as [check_in] does, for a tree with no values in a file.
     fn check(tree: &Tree, model: &Model, version: u64) {
+        check_in(tree, &MemoryFile::new(), model, version);
+    }
+
+    /// Checks the pages of the `tree`, and that it has the `model`'s entries as of the `version`.
+    ///
+    /// # Note
+    /// - The values that are stored are read from the `file`.
+    fn check_in(tree: &Tree, file: &MemoryFile, model: &Model, version: u64) {
         audit(tree, tree.root, None, None);
         for direction in [Direction::Forward, Direction::Reverse] {
-            let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
-            let expected: Vec<Entry> = model_range(model, start, end, direction);
-            let entries = tree.range_at(start, end, direction, version);
-            let entries: Vec<Entry> = entries
-                .map(Result::unwrap)
-                .map(|(key, at)| (key, at.version, at.value))
-                .collect();
+            let all: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+            let expected: Vec<Entry> = model_range(model, all.0, all.1, direction);
+            let entries: Vec<Entry> = tree_range(tree, file, all, direction, version);
             assert_eq!(entries, expected, "version: {version}, {direction:?}");
         }
         for (key, (written, value)) in model {
-            let expected: IndexEntry = IndexEntry {
-                version: *written,
-                value,
-            };
-            assert_eq!(
-                tree.get_at(key, version),
-                Ok(Some(expected)),
-                "version: {version}, key: {key:?}"
-            );
+            let found: Option<IndexEntry<ValueRun>> = tree.get_at(key, version).unwrap();
+            let found: Option<(u64, Vec<u8>)> =
+                found.map(|found| (found.version, bytes(found.value, file)));
+            let expected: Option<(u64, Vec<u8>)> = Some((*written, value.clone()));
+            assert_eq!(found, expected, "version: {version}, key: {key:?}");
         }
     }
 
@@ -1011,7 +1041,13 @@ mod tests {
             let end: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
             for direction in [Direction::Forward, Direction::Reverse] {
                 let expected: Vec<Entry> = model_range(model, start, end, direction);
-                let entries: Vec<Entry> = tree_range(tree, start, end, direction);
+                let entries: Vec<Entry> = tree_range(
+                    tree,
+                    &MemoryFile::new(),
+                    (start, end),
+                    direction,
+                    tree.version,
+                );
                 assert_eq!(entries, expected, "{start:?}..{end:?}, {direction:?}");
             }
         }
@@ -1098,7 +1134,9 @@ mod tests {
                 }
                 for direction in [Direction::Forward, Direction::Reverse] {
                     let expected: Vec<Entry> = model_range(&model, *start, *end, direction);
-                    let entries: Vec<Entry> = tree_range(&tree, *start, *end, direction);
+                    let bounds: (Bound<&[u8]>, Bound<&[u8]>) = (*start, *end);
+                    let entries: Vec<Entry> =
+                        tree_range(&tree, &MemoryFile::new(), bounds, direction, 1);
                     assert_eq!(entries, expected, "{start:?}..{end:?}, {direction:?}");
                 }
             }
@@ -1260,7 +1298,7 @@ mod tests {
         fn check(&self) {
             if let Some((saved, model)) = &self.saved {
                 let read: Tree = read_tree(&self.file, saved.root, saved.version);
-                check(&read, model, saved.version);
+                check_in(&read, &self.file, model, saved.version);
                 check_map(&self.file, &read, saved.map);
             }
         }
@@ -1320,7 +1358,7 @@ mod tests {
                 _ => {}
             }
             if version % 20 == 0 {
-                check(&tree, &model, version);
+                check_in(&tree, &file.file, &model, version);
                 file.check_blocks(&tree);
             }
         }
@@ -1437,7 +1475,7 @@ mod tests {
         };
         block_on(image.write(&file.file)).unwrap();
         let mut read: Tree = read_tree(&file.file, image.root(), 2);
-        check(&read, &model, 1);
+        check_in(&read, &file.file, &model, 1);
         assert_eq!(versions(&read), 2000);
         read.apply(3, Vec::default(), KeyWrites::default());
         assert_eq!(versions(&read), 500);
@@ -1527,10 +1565,11 @@ mod tests {
             reads += 1;
         }
         assert_eq!(reads, level);
-        let found: Option<IndexEntry> = tree.get(&key(1500)).unwrap();
-        assert_eq!(found.map(|found| found.value), Some([7; 100].as_slice()));
+        let found: Option<IndexEntry<ValueRun>> = tree.get(&key(1500)).unwrap();
+        let value: IndexValue<ValueRun> = IndexValue::Bytes(&[7; 100]);
+        assert_eq!(found.map(|found| found.value), Some(value));
         let entries = tree.range(Bound::Unbounded, Bound::Unbounded, Direction::Forward);
-        let entries: Vec<Result<(&[u8], IndexEntry), MissingPage>> = entries.collect();
+        let entries: Vec<Committed<ValueRun, MissingPage>> = entries.collect();
         assert!(matches!(entries.as_slice(), [Err(_)]));
         load_range(&mut tree, &file, Bound::Unbounded, Bound::Unbounded);
         check(&tree, &model, 1);

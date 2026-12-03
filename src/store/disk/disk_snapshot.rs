@@ -1,7 +1,7 @@
-use crate::disk::{MissingPage, StoreFile, Tree};
+use crate::disk::{MissingPage, StoreFile, Tree, ValueRun};
 use crate::{
-    Bounds, Buffers, CountRange, Direction, Error, Exists, Get, GetMany, IndexEntry, IndexStore,
-    KeyValue, ReadStop, Scan, ScanKeys, ScanPosition, Snapshot,
+    Bounds, Buffers, CountRange, Direction, Error, Exists, Get, GetMany, Index, IndexEntry,
+    IndexStore, IndexValue, KeyValue, ReadStop, Scan, ScanKeys, ScanPosition, Snapshot, ValueRead,
 };
 use std::ops::Bound;
 use std::sync::RwLockReadGuard;
@@ -51,35 +51,47 @@ impl Snapshot for DiskSnapshot<'_> {
 impl DiskSnapshot<'_> {
     //! Reads
 
-    /// Reads the `key` and gives what the `convert` function makes of its value.
-    async fn read<T>(
-        &self,
-        key: &[u8],
-        mut convert: impl FnMut(Option<&[u8]>) -> T,
-    ) -> Result<T, Error> {
-        let attempt = || self.try_read(key, &mut convert);
-        self.store.retry(self.file, attempt).await
+    /// Reads the value of the `key` into the `buffer`, and gives whether the key has one.
+    ///
+    /// # Note
+    /// - Without a buffer, it only checks whether the key has a value.
+    /// - A value in the file is read once the tree is unlocked. The snapshot's pin keeps it there.
+    async fn read(&self, key: &[u8], mut buffer: Option<&mut Vec<u8>>) -> Result<bool, Error> {
+        let attempt = || self.try_read(key, buffer.as_deref_mut());
+        match (self.store.retry(self.file, attempt).await?, buffer) {
+            (ValueRead::Stored(run), Some(buffer)) => {
+                Tree::read_value(self.file, run, buffer).await?;
+                Ok(true)
+            }
+            (ValueRead::Stored(_), None) => Ok(true),
+            (ValueRead::Done(exists), _) => Ok(exists),
+        }
     }
 
-    /// Reads the `key` and gives what the `convert` function makes of its value.
+    /// Reads the value of the `key` into the `buffer`, unless it's in the file.
     ///
     /// # Errors
     /// - [ReadStop::Missing] with the page the key is in, if it's yet to be read.
-    fn try_read<T>(
+    fn try_read(
         &self,
         key: &[u8],
-        convert: &mut impl FnMut(Option<&[u8]>) -> T,
-    ) -> Result<T, ReadStop<MissingPage>> {
+        buffer: Option<&mut Vec<u8>>,
+    ) -> Result<ValueRead<ValueRun>, ReadStop<MissingPage>> {
         let tree: RwLockReadGuard<Tree> = self.store.read();
-        let entry: Option<IndexEntry> =
+        let entry: Option<IndexEntry<ValueRun>> =
             tree.get_at(key, self.sequence).map_err(ReadStop::Missing)?;
-        Ok(convert(entry.map(|entry| entry.value)))
+        Ok(ValueRead::new(
+            entry.map(|entry| entry.value),
+            buffer,
+            |run| run,
+        ))
     }
 
     /// Scans the entries between the `start` and the `end`, in the `direction`, up to the `limit`.
     ///
     /// # Note
     /// - Each entry is given to the `visit` function, with its index.
+    /// - A value in the file is given as empty. The scan gives it with its index, to read it.
     /// - It gives the number of entries.
     /// - A scan that stops at a page to read goes on after the last key it passed.
     async fn scan_with(
@@ -89,14 +101,22 @@ impl DiskSnapshot<'_> {
         direction: Direction,
         limit: usize,
         mut visit: impl FnMut(usize, &[u8], &[u8]),
-    ) -> Result<usize, Error> {
+    ) -> Result<(usize, Vec<(usize, ValueRun)>), Error> {
+        let mut stored: Vec<(usize, ValueRun)> = Vec::default();
         if limit == 0 || Bounds::is_empty(start, end) {
-            return Ok(0);
+            return Ok((0, stored));
         }
         let mut position: ScanPosition = ScanPosition::default();
+        let mut visit = |index: usize, key: &[u8], value: IndexValue<ValueRun>| match value {
+            IndexValue::Bytes(bytes) => visit(index, key, bytes),
+            IndexValue::Stored(run) => {
+                visit(index, key, &[]);
+                stored.push((index, run));
+            }
+        };
         let attempt = || self.scan_on(start, end, direction, limit, &mut position, &mut visit);
         self.store.retry(self.file, attempt).await?;
-        Ok(position.count())
+        Ok((position.count(), stored))
     }
 
     /// Scans on from the `position`, as [DiskSnapshot::scan_with] does.
@@ -110,7 +130,7 @@ impl DiskSnapshot<'_> {
         direction: Direction,
         limit: usize,
         position: &mut ScanPosition,
-        visit: &mut impl FnMut(usize, &[u8], &[u8]),
+        visit: &mut impl FnMut(usize, &[u8], IndexValue<ValueRun>),
     ) -> Result<(), ReadStop<MissingPage>> {
         let tree: RwLockReadGuard<Tree> = self.store.read();
         let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = position.rest(start, end, direction);
@@ -134,8 +154,7 @@ impl DiskSnapshot<'_> {
 
 impl Get for DiskSnapshot<'_> {
     async fn get_into(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
-        self.read(key, |bytes| Buffers::set_bytes(value, bytes))
-            .await
+        self.read(key, Some(value)).await
     }
 }
 
@@ -145,10 +164,11 @@ impl GetMany for DiskSnapshot<'_> {
         keys: &[&[u8]],
         values: &mut Vec<Option<Vec<u8>>>,
     ) -> Result<(), Error> {
-        values.truncate(keys.len());
-        for (index, key) in keys.iter().enumerate() {
-            self.read(key, |value| Buffers::set_value(values, index, value))
-                .await?;
+        values.resize(keys.len(), None);
+        for (key, value) in keys.iter().zip(values.iter_mut()) {
+            let mut buffer: Vec<u8> = value.take().unwrap_or_default();
+            let exists: bool = self.read(key, Some(&mut buffer)).await?;
+            *value = exists.then_some(buffer);
         }
         Ok(())
     }
@@ -156,7 +176,7 @@ impl GetMany for DiskSnapshot<'_> {
 
 impl Exists for DiskSnapshot<'_> {
     async fn exists(&self, key: &[u8]) -> Result<bool, Error> {
-        self.read(key, |value| value.is_some()).await
+        self.read(key, None).await
     }
 }
 
@@ -169,12 +189,15 @@ impl Scan for DiskSnapshot<'_> {
         limit: usize,
         entries: &mut Vec<KeyValue>,
     ) -> Result<(), Error> {
-        let count: usize = self
+        let (count, stored): (usize, Vec<(usize, ValueRun)>) = self
             .scan_with(start, end, direction, limit, |index, key, value| {
                 Buffers::set_entry(entries, index, key, value)
             })
             .await?;
         entries.truncate(count);
+        for (index, run) in stored {
+            Tree::read_value(self.file, run, &mut entries[index].1).await?;
+        }
         Ok(())
     }
 }
@@ -188,7 +211,7 @@ impl ScanKeys for DiskSnapshot<'_> {
         limit: usize,
         keys: &mut Vec<Vec<u8>>,
     ) -> Result<(), Error> {
-        let count: usize = self
+        let (count, _): (usize, Vec<(usize, ValueRun)>) = self
             .scan_with(start, end, direction, limit, |index, key, _| {
                 Buffers::set_key(keys, index, key)
             })
@@ -200,7 +223,7 @@ impl ScanKeys for DiskSnapshot<'_> {
 
 impl CountRange for DiskSnapshot<'_> {
     async fn count_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, Error> {
-        let count: usize = self
+        let (count, _): (usize, Vec<(usize, ValueRun)>) = self
             .scan_with(start, end, Direction::Forward, usize::MAX, |_, _, _| {})
             .await?;
         Ok(count as u64)

@@ -22,4 +22,6 @@ mod file;
 mod load_tests;
 mod log;
 mod tree;
+#[cfg(test)]
+mod value_tests;
 mod waiters;

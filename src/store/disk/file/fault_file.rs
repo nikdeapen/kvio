@@ -1,13 +1,16 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId, CrashWrite, MemoryFile};
+use std::future;
 use std::io::ErrorKind;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 
 /// A block file in memory for tests, with faults that a test stages.
 ///
 /// # Note
 /// - Writes, truncates and syncs can be made to fail. Writes can be made to never finish.
+/// - Reads from one block can be made to wait, until the test lets them go on.
 /// - A crash can be staged before any write, truncate or sync.
 /// - The test gets the file as the staged crash left it, and the file itself goes on.
 /// - A clone is the same file, so a test keeps one to stage faults.
@@ -35,6 +38,9 @@ struct Faults {
 
     /// Whether writes never finish.
     stalling: bool,
+
+    /// The block that reads from it wait at.
+    stalled_read: Option<BlockId>,
 
     /// The number of the op that the staged crash comes before, and the seed of its fates.
     staged: Option<(u64, u64)>,
@@ -103,6 +109,11 @@ impl FaultFile {
     fn is_stalling(&self) -> bool {
         self.faults().stalling
     }
+
+    /// Checks if reads from the `first` block wait.
+    fn is_read_stalled(&self, first: BlockId) -> bool {
+        self.faults().stalled_read == Some(first)
+    }
 }
 
 impl FaultFile {
@@ -116,6 +127,14 @@ impl FaultFile {
     /// Sets whether writes never finish.
     pub(crate) fn stall_writes(&self, stalling: bool) {
         self.faults().stalling = stalling;
+    }
+
+    /// Sets the block that reads from it wait at. Without a block, the waiting reads go on.
+    ///
+    /// # Note
+    /// - A waiting read doesn't wake its task. The test polls it again.
+    pub(crate) fn stall_reads_at(&self, block: Option<BlockId>) {
+        self.faults().stalled_read = block;
     }
 }
 
@@ -179,6 +198,11 @@ impl BlockFile for FaultFile {
 
     async fn read(&self, first: BlockId, buffer: BlockBuf) -> Result<BlockBuf, Error> {
         self.faults().reads.push(first);
+        let stall = |_: &mut Context| match self.is_read_stalled(first) {
+            true => Poll::Pending,
+            false => Poll::Ready(()),
+        };
+        future::poll_fn(stall).await;
         self.shared.file.read(first, buffer).await
     }
 
@@ -206,7 +230,7 @@ mod tests {
     use super::*;
     use crate::store::suite::block_on;
     use std::pin::pin;
-    use std::task::{Context, Waker};
+    use std::task::Waker;
 
     /// Writes a block of the `byte` to the `block`.
     fn write(file: &FaultFile, block: u64, byte: u8) {
@@ -306,6 +330,24 @@ mod tests {
         write(&file, 0, 1);
         assert_eq!(file.ops(), 2);
         assert_eq!(first_bytes(&file, 1), [Some(1)]);
+    }
+
+    #[test]
+    fn reads_stall_at_a_block() {
+        let file: FaultFile = FaultFile::new();
+        write(&file, 0, 1);
+        write(&file, 1, 2);
+        file.stall_reads_at(Some(BlockId::new(1)));
+        let mut context: Context = Context::from_waker(Waker::noop());
+        let mut stalled = pin!(file.read(BlockId::new(1), BlockBuf::new(1)));
+        assert!(stalled.as_mut().poll(&mut context).is_pending());
+        assert_eq!(first_byte(&file, 0), Some(1));
+        assert!(stalled.as_mut().poll(&mut context).is_pending());
+        file.stall_reads_at(None);
+        let Poll::Ready(read) = stalled.as_mut().poll(&mut context) else {
+            panic!("the read still waits");
+        };
+        assert_eq!(read.map(|buffer| buffer.as_bytes()[0]), Ok(2));
     }
 
     #[test]

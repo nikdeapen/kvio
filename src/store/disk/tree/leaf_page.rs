@@ -42,6 +42,12 @@ impl LeafPage {
     pub(crate) fn runs(&self) -> impl Iterator<Item = ValueRun> {
         self.entries.iter().flat_map(LeafEntry::runs)
     }
+
+    /// Gets the number of bytes of the values in memory.
+    #[cfg(test)]
+    pub(crate) fn bytes_len(&self) -> usize {
+        self.entries.iter().map(LeafEntry::bytes_len).sum()
+    }
 }
 
 impl LeafPage {
@@ -98,14 +104,6 @@ impl LeafPage {
             return false;
         };
         self.entries[index].save_run(version, run)
-    }
-
-    /// Gets each large value whose bytes are yet to be read, with its run.
-    ///
-    /// # Note
-    /// - A page that is decoded has the runs of its large values, but not their bytes.
-    pub(crate) fn unread_values(&mut self) -> impl Iterator<Item = (ValueRun, &mut Vec<u8>)> {
-        self.entries.iter_mut().flat_map(LeafEntry::unread_values)
     }
 
     /// Removes the entry at the `index` if it has no versions left.
@@ -184,6 +182,7 @@ impl LeafPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IndexValue;
 
     /// Makes a page with an entry of each of the `keys`, whose value is the key.
     fn page(keys: &[&[u8]]) -> LeafPage {
@@ -207,11 +206,11 @@ mod tests {
         let mut page: LeafPage = page(&[b"c", b"a", b"b"]);
         assert_eq!(keys(&page), [b"a", b"b", b"c"]);
         assert!(page.write(b"b", 2, Some(b"2".to_vec()), 2, &mut Vec::default()));
-        let found: Option<(u64, &[u8])> = page
+        let found: Option<(u64, IndexValue<ValueRun>)> = page
             .get(b"b")
             .and_then(|entry| entry.at(2))
             .map(|at| (at.version, at.value));
-        assert_eq!(found, Some((2, b"2".as_slice())));
+        assert_eq!(found, Some((2, IndexValue::Bytes(b"2".as_slice()))));
         assert!(page.write(b"a", 3, None, 3, &mut Vec::default()));
         assert!(!page.write(b"d", 3, None, 3, &mut Vec::default()));
         assert_eq!(keys(&page), [b"b", b"c"]);

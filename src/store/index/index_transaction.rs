@@ -1,10 +1,11 @@
 use crate::store::index::{Reads, Writes};
 use crate::transact::{Isolation, Savepoint};
 use crate::{
-    Bounds, Buffers, CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany,
-    Index, IndexEntry, IndexStore, KeyRange, KeyValue, KeyWrites, ReadStop, Scan, ScanKeys,
-    ScanPosition, Set, SetStamped,
+    Bounds, Buffers, Committed, CountRange, Delete, DeleteRange, Direction, Error, Exists, Get,
+    GetMany, Index, IndexEntry, IndexStore, IndexValue, KeyRange, KeyValue, KeyWrites,
+    PinnedVersion, ReadStop, Scan, ScanKeys, ScanPosition, Set, SetStamped, ValueRead,
 };
+use std::convert::Infallible;
 use std::iter::Peekable;
 use std::mem;
 use std::ops::Bound;
@@ -15,6 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuar
 /// # Note
 /// - Each read checks that the earlier reads still match.
 /// - A read that stops at a part of the index to load loads it, then reads on.
+/// - A value in the index's file is read once the index is unlocked, under a pin.
 #[derive(Debug)]
 pub(crate) struct IndexTransaction<'a, I: Index> {
     store: &'a IndexStore<I>,
@@ -36,6 +38,21 @@ struct AccessSet {
     savepoints: Vec<(Savepoint, Writes)>,
 }
 
+/// A value to read from the index's file, with the pin that keeps it there.
+type PinnedValue<'a, I> = (<I as Index>::Stored, PinnedVersion<'a, I>);
+
+/// A scan of an [IndexTransaction], as far as it got.
+#[derive(Debug)]
+struct ScanState<'a, I: Index> {
+    position: ScanPosition,
+
+    /// The index of each value in the file with where it is, unless the scan gives no values.
+    stored: Option<Vec<(usize, I::Stored)>>,
+
+    /// The pins that keep the stored values in the file.
+    pins: Vec<PinnedVersion<'a, I>>,
+}
+
 /// What a merge of the committed entries and the written keys gave.
 #[derive(Debug)]
 struct Merged<M> {
@@ -51,9 +68,6 @@ struct Merged<M> {
     /// The part of the index that the merge stopped at, which is yet to be loaded.
     missing: Option<M>,
 }
-
-/// A committed entry with its key, unless the index is missing the part it's in.
-type Committed<'a, M> = Result<(&'a [u8], IndexEntry<'a>), M>;
 
 /// A written key with what was written to it.
 type Written<'a> = (&'a Vec<u8>, &'a Option<Vec<u8>>);
@@ -88,35 +102,95 @@ impl<I: Index> IndexTransaction<'_, I> {
 impl<I: Index> IndexTransaction<'_, I> {
     //! Reads
 
-    /// Reads the `key` and gives what the `convert` function makes of its value.
-    async fn read<T>(
-        &self,
-        key: &[u8],
-        mut convert: impl FnMut(Option<&[u8]>) -> T,
-    ) -> Result<T, Error> {
-        let attempt = || self.try_read(key, &mut convert);
-        self.store.retry(self.file, attempt).await
+    /// Reads the value of the `key` into the `buffer`, and gives whether the key has one.
+    ///
+    /// # Note
+    /// - Without a buffer, it only checks whether the key has a value.
+    async fn read(&self, key: &[u8], mut buffer: Option<&mut Vec<u8>>) -> Result<bool, Error> {
+        let attempt = || self.try_read(key, buffer.as_deref_mut());
+        let read: ValueRead<PinnedValue<I>> = self.store.retry(self.file, attempt).await?;
+        match (read, buffer) {
+            (ValueRead::Stored((stored, pinned)), Some(buffer)) => {
+                I::read_value(self.file, stored, buffer).await?;
+                drop(pinned);
+                Ok(true)
+            }
+            (ValueRead::Stored(_), None) => Ok(true),
+            (ValueRead::Done(exists), _) => Ok(exists),
+        }
     }
 
-    /// Reads the `key` and gives what the `convert` function makes of its value.
+    /// Reads the value of the `key` into the `buffer`, unless it's in the index's file.
+    ///
+    /// # Note
+    /// - A value in the file is given with a pin of the version that it was read at.
     ///
     /// # Errors
     /// - [ReadStop::Missing] with the part of the index the key is in, if it's yet to be loaded.
-    fn try_read<T>(
+    fn try_read(
         &self,
         key: &[u8],
-        convert: &mut impl FnMut(Option<&[u8]>) -> T,
-    ) -> Result<T, ReadStop<I::Missing>> {
+        buffer: Option<&mut Vec<u8>>,
+    ) -> Result<ValueRead<PinnedValue<'_, I>>, ReadStop<I::Missing>> {
         let mut access: MutexGuard<AccessSet> = self.access();
         if let Some(value) = access.writes.get(key) {
-            return Ok(convert(value.map(Vec::as_slice)));
+            let value: Option<IndexValue<Infallible>> =
+                value.map(|value| IndexValue::Bytes(value.as_slice()));
+            return Ok(ValueRead::new(value, buffer, |never| match never {}));
         }
         let index: RwLockReadGuard<I> = self.store.read();
         access.reads.validate(access.version, &*index)?;
         access.version = index.version();
-        let entry: Option<IndexEntry> = index.get(key).map_err(ReadStop::Missing)?;
+        let entry: Option<IndexEntry<I::Stored>> = index.get(key).map_err(ReadStop::Missing)?;
         access.reads.add_key(key, entry.map(|entry| entry.version));
-        Ok(convert(entry.map(|entry| entry.value)))
+        let value: Option<IndexValue<I::Stored>> = entry.map(|entry| entry.value);
+        let pin = |stored: I::Stored| (stored, PinnedVersion::new(self.store, &index));
+        Ok(ValueRead::new(value, buffer, pin))
+    }
+}
+
+impl<'a, I: Index> ScanState<'a, I> {
+    //! Construction
+
+    /// Creates the [ScanState] of a scan that is yet to start.
+    ///
+    /// # Note
+    /// - A scan that gives `values` reads the ones in the index's file once it's done.
+    fn new(values: bool) -> Self {
+        Self {
+            position: ScanPosition::default(),
+            stored: values.then(Vec::default),
+            pins: Vec::default(),
+        }
+    }
+}
+
+impl<'a, I: Index> ScanState<'a, I> {
+    //! Values
+
+    /// Adds the `stored` values that a part of the scan found, if the scan gives values.
+    ///
+    /// # Note
+    /// - It pins the version of the `index` of the `store`, to keep them in the file.
+    fn add(&mut self, store: &'a IndexStore<I>, index: &I, stored: Vec<(usize, I::Stored)>) {
+        if let Some(values) = &mut self.stored
+            && !stored.is_empty()
+        {
+            values.extend(stored);
+            self.pins.push(PinnedVersion::new(store, index));
+        }
+    }
+
+    /// Reads the values that the scan found in the `file` into the `entries` it gave.
+    ///
+    /// # Errors
+    /// - The error of a read.
+    async fn read_values(self, file: &I::File, entries: &mut [KeyValue]) -> Result<(), Error> {
+        for (index, stored) in self.stored.unwrap_or_default() {
+            I::read_value(file, stored, &mut entries[index].1).await?;
+        }
+        drop(self.pins);
+        Ok(())
     }
 }
 
@@ -141,18 +215,18 @@ impl<M> Merged<M> {
     ///
     /// # Note
     /// - A key that isn't written takes its value from the entry, unless the `writes` deleted it.
-    fn pass<'v>(
+    fn pass<'v, S: Copy>(
         &mut self,
         key: &[u8],
-        entry: Option<IndexEntry<'v>>,
+        entry: Option<IndexEntry<'v, S>>,
         write: Option<&'v Option<Vec<u8>>>,
         writes: &Writes,
-    ) -> Option<&'v [u8]> {
+    ) -> Option<IndexValue<'v, S>> {
         if let Some(entry) = entry {
             self.seen.push((key.to_vec(), entry.version));
         }
-        let value: Option<&[u8]> = match write {
-            Some(write) => write.as_deref(),
+        let value: Option<IndexValue<S>> = match write {
+            Some(write) => write.as_deref().map(IndexValue::Bytes),
             None if writes.is_range_deleted(key) => None,
             None => entry.map(|entry| entry.value),
         };
@@ -191,12 +265,12 @@ impl<I: Index> IndexTransaction<'_, I> {
     /// - Each merged entry is given to the `visit` function, with its index.
     /// - It stops at a part of the index that is yet to be loaded.
     fn merge<'k>(
-        committed: impl Iterator<Item = Committed<'k, I::Missing>>,
+        committed: impl Iterator<Item = Committed<'k, I::Stored, I::Missing>>,
         written: impl Iterator<Item = Written<'k>>,
         writes: &Writes,
         direction: Direction,
         limit: usize,
-        mut visit: impl FnMut(usize, &[u8], &[u8]),
+        mut visit: impl FnMut(usize, &[u8], IndexValue<I::Stored>),
     ) -> Merged<I::Missing> {
         let mut committed = committed.peekable();
         let mut written = written.peekable();
@@ -213,7 +287,8 @@ impl<I: Index> IndexTransaction<'_, I> {
             };
             let entry = committed.next_if(|found| matches!(found, Ok((found, _)) if *found == key));
             let write = written.next_if(|(written, _)| written.as_slice() == key);
-            let entry: Option<IndexEntry> = entry.and_then(Result::ok).map(|(_, entry)| entry);
+            let entry: Option<IndexEntry<I::Stored>> =
+                entry.and_then(Result::ok).map(|(_, entry)| entry);
             let index: usize = merged.count;
             if let Some(value) = merged.pass(key, entry, write.map(|(_, write)| write), writes) {
                 visit(index, key, value);
@@ -232,7 +307,7 @@ impl<I: Index> IndexTransaction<'_, I> {
     /// # Errors
     /// - The part of the index that the committed entries stopped at, which is yet to be loaded.
     fn next_key<'k>(
-        committed: &mut Peekable<impl Iterator<Item = Committed<'k, I::Missing>>>,
+        committed: &mut Peekable<impl Iterator<Item = Committed<'k, I::Stored, I::Missing>>>,
         written: Option<&Written<'k>>,
         direction: Direction,
     ) -> Result<Option<&'k [u8]>, I::Missing> {
@@ -255,7 +330,8 @@ impl<I: Index> IndexTransaction<'_, I> {
     ///
     /// # Note
     /// - Each entry is given to the `visit` function, with its index.
-    /// - It gives the number of entries.
+    /// - A value in the index's file is given as empty.
+    /// - A scan that gives `values` keeps each one in the file, to read it once the scan is done.
     /// - A scan that stops at a part of the index to load goes on after the last key it passed.
     async fn scan_with(
         &self,
@@ -263,31 +339,32 @@ impl<I: Index> IndexTransaction<'_, I> {
         end: Bound<&[u8]>,
         direction: Direction,
         limit: usize,
+        values: bool,
         mut visit: impl FnMut(usize, &[u8], &[u8]),
-    ) -> Result<usize, Error> {
+    ) -> Result<ScanState<'_, I>, Error> {
+        let mut scan: ScanState<I> = ScanState::new(values);
         if limit == 0 || Bounds::is_empty(start, end) {
-            return Ok(0);
+            return Ok(scan);
         }
-        let mut position: ScanPosition = ScanPosition::default();
-        let attempt = || self.scan_on(start, end, direction, limit, &mut position, &mut visit);
+        let attempt = || self.scan_on(start, end, direction, limit, &mut scan, &mut visit);
         self.store.retry(self.file, attempt).await?;
-        Ok(position.count())
+        Ok(scan)
     }
 
-    /// Scans on from the `position`, as [IndexTransaction::scan_with] does.
+    /// Scans on from where the `scan` got, as [IndexTransaction::scan_with] does.
     ///
     /// # Note
-    /// - The part of the range it covered is added to the reads, and the position moves past it.
+    /// - The part of the range it covered is added to the reads, and the scan moves past it.
     ///
     /// # Errors
     /// - [ReadStop::Missing] with the part of the index the scan stopped at.
-    fn scan_on(
-        &self,
+    fn scan_on<'a>(
+        &'a self,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
         direction: Direction,
         limit: usize,
-        position: &mut ScanPosition,
+        scan: &mut ScanState<'a, I>,
         visit: &mut impl FnMut(usize, &[u8], &[u8]),
     ) -> Result<(), ReadStop<I::Missing>> {
         let mut guard: MutexGuard<AccessSet> = self.access();
@@ -295,23 +372,60 @@ impl<I: Index> IndexTransaction<'_, I> {
         let index: RwLockReadGuard<I> = self.store.read();
         access.reads.validate(access.version, &*index)?;
         access.version = index.version();
-        let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = position.rest(start, end, direction);
+        let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = scan.position.rest(start, end, direction);
         let committed = index.range(start, end, direction);
-        let written = access.writes.range(start, end);
-        let (writes, offset): (&Writes, usize) = (&access.writes, position.count());
-        let visit = |index: usize, key: &[u8], value: &[u8]| visit(offset + index, key, value);
-        let rest: usize = limit - offset;
-        let mut merged: Merged<I::Missing> = match direction {
-            Direction::Forward => Self::merge(committed, written, writes, direction, rest, visit),
-            Direction::Reverse => {
-                Self::merge(committed, written.rev(), writes, direction, rest, visit)
-            }
-        };
+        let offset: usize = scan.position.count();
+        let mut stored: Vec<(usize, I::Stored)> = Vec::default();
+        let visit = Self::visit_from(offset, visit, &mut stored);
+        let (writes, rest): (&Writes, usize) = (&access.writes, limit - offset);
+        let mut merged: Merged<I::Missing> =
+            Self::merge_range(committed, writes, (start, end), direction, rest, visit);
         Self::add_read(&mut access.reads, &mut merged, start, end, direction);
-        position.advance(merged.count, merged.last.as_deref());
+        scan.add(self.store, &index, stored);
+        scan.position.advance(merged.count, merged.last.as_deref());
         merged
             .missing
             .map_or(Ok(()), |missing| Err(ReadStop::Missing(missing)))
+    }
+
+    /// Makes the function that the merge of a part of a scan from the `offset` on visits with.
+    ///
+    /// # Note
+    /// - It gives each entry to the `visit` function, with its index in the scan.
+    /// - A value in the index's file is given as empty. It goes to the `stored` values instead.
+    fn visit_from<'v>(
+        offset: usize,
+        visit: &'v mut impl FnMut(usize, &[u8], &[u8]),
+        stored: &'v mut Vec<(usize, I::Stored)>,
+    ) -> impl FnMut(usize, &[u8], IndexValue<I::Stored>) + 'v {
+        move |index, key, value| match value {
+            IndexValue::Bytes(bytes) => visit(offset + index, key, bytes),
+            IndexValue::Stored(value) => {
+                visit(offset + index, key, &[]);
+                stored.push((offset + index, value));
+            }
+        }
+    }
+
+    /// Merges the `committed` entries with the written keys of the `writes` in the `range`.
+    ///
+    /// # Note
+    /// - It merges in the `direction`, up to the `limit`, as [IndexTransaction::merge] does.
+    fn merge_range<'k>(
+        committed: impl Iterator<Item = Committed<'k, I::Stored, I::Missing>>,
+        writes: &'k Writes,
+        (start, end): (Bound<&[u8]>, Bound<&[u8]>),
+        direction: Direction,
+        limit: usize,
+        visit: impl FnMut(usize, &[u8], IndexValue<I::Stored>),
+    ) -> Merged<I::Missing> {
+        let written = writes.range(start, end);
+        match direction {
+            Direction::Forward => Self::merge(committed, written, writes, direction, limit, visit),
+            Direction::Reverse => {
+                Self::merge(committed, written.rev(), writes, direction, limit, visit)
+            }
+        }
     }
 
     /// Adds the part of the range between the `start` and the `end` that the `merged` covered.
@@ -391,8 +505,7 @@ impl<I: Index> IndexTransaction<'_, I> {
 
 impl<I: Index> Get for IndexTransaction<'_, I> {
     async fn get_into(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
-        self.read(key, |bytes| Buffers::set_bytes(value, bytes))
-            .await
+        self.read(key, Some(value)).await
     }
 }
 
@@ -402,10 +515,11 @@ impl<I: Index> GetMany for IndexTransaction<'_, I> {
         keys: &[&[u8]],
         values: &mut Vec<Option<Vec<u8>>>,
     ) -> Result<(), Error> {
-        values.truncate(keys.len());
-        for (index, key) in keys.iter().enumerate() {
-            self.read(key, |value| Buffers::set_value(values, index, value))
-                .await?;
+        values.resize(keys.len(), None);
+        for (key, value) in keys.iter().zip(values.iter_mut()) {
+            let mut buffer: Vec<u8> = value.take().unwrap_or_default();
+            let exists: bool = self.read(key, Some(&mut buffer)).await?;
+            *value = exists.then_some(buffer);
         }
         Ok(())
     }
@@ -413,7 +527,7 @@ impl<I: Index> GetMany for IndexTransaction<'_, I> {
 
 impl<I: Index> Exists for IndexTransaction<'_, I> {
     async fn exists(&self, key: &[u8]) -> Result<bool, Error> {
-        self.read(key, |value| value.is_some()).await
+        self.read(key, None).await
     }
 }
 
@@ -456,13 +570,13 @@ impl<I: Index> Scan for IndexTransaction<'_, I> {
         limit: usize,
         entries: &mut Vec<KeyValue>,
     ) -> Result<(), Error> {
-        let count: usize = self
-            .scan_with(start, end, direction, limit, |index, key, value| {
+        let scan: ScanState<I> = self
+            .scan_with(start, end, direction, limit, true, |index, key, value| {
                 Buffers::set_entry(entries, index, key, value)
             })
             .await?;
-        entries.truncate(count);
-        Ok(())
+        entries.truncate(scan.position.count());
+        scan.read_values(self.file, entries).await
     }
 }
 
@@ -475,22 +589,29 @@ impl<I: Index> ScanKeys for IndexTransaction<'_, I> {
         limit: usize,
         keys: &mut Vec<Vec<u8>>,
     ) -> Result<(), Error> {
-        let count: usize = self
-            .scan_with(start, end, direction, limit, |index, key, _| {
+        let scan: ScanState<I> = self
+            .scan_with(start, end, direction, limit, false, |index, key, _| {
                 Buffers::set_key(keys, index, key)
             })
             .await?;
-        keys.truncate(count);
+        keys.truncate(scan.position.count());
         Ok(())
     }
 }
 
 impl<I: Index> CountRange for IndexTransaction<'_, I> {
     async fn count_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, Error> {
-        let count: usize = self
-            .scan_with(start, end, Direction::Forward, usize::MAX, |_, _, _| {})
+        let scan: ScanState<I> = self
+            .scan_with(
+                start,
+                end,
+                Direction::Forward,
+                usize::MAX,
+                false,
+                |_, _, _| {},
+            )
             .await?;
-        Ok(count as u64)
+        Ok(scan.position.count() as u64)
     }
 }
 

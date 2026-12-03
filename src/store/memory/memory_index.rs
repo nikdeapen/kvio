@@ -1,4 +1,4 @@
-use crate::{Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
+use crate::{Direction, Error, Index, IndexEntry, IndexValue, KeyRange, KeyWrites};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::iter;
@@ -7,7 +7,7 @@ use std::ops::Bound;
 /// The committed entries of a [MemoryStore](crate::memory::MemoryStore), in a map.
 ///
 /// # Note
-/// - It has no file, so no part of it is ever missing.
+/// - It has no file, so no part of it is ever missing, and a pin keeps nothing.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryIndex {
     version: u64,
@@ -25,10 +25,10 @@ impl Entry {
     //! Properties
 
     /// Gets the entry as an [IndexEntry].
-    fn to_index_entry(&self) -> IndexEntry<'_> {
+    fn to_index_entry(&self) -> IndexEntry<'_, Infallible> {
         IndexEntry {
             version: self.version,
-            value: &self.value,
+            value: IndexValue::Bytes(&self.value),
         }
     }
 }
@@ -37,12 +37,13 @@ impl Index for MemoryIndex {
     type File = ();
     type Missing = Infallible;
     type Loaded = Infallible;
+    type Stored = Infallible;
 
     fn version(&self) -> u64 {
         self.version
     }
 
-    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_>>, Infallible> {
+    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_, Infallible>>, Infallible> {
         Ok(self.entries.get(key).map(Entry::to_index_entry))
     }
 
@@ -51,7 +52,7 @@ impl Index for MemoryIndex {
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
-    ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a>), Infallible>> {
+    ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a, Infallible>), Infallible>> {
         let mut entries = self.entries.range::<[u8], _>((start, end));
         let next = move || match direction {
             Direction::Forward => entries.next(),
@@ -74,6 +75,20 @@ impl Index for MemoryIndex {
 
     fn add_loaded(&mut self, loaded: Infallible) {
         match loaded {}
+    }
+
+    fn pin(&self) -> u64 {
+        self.version
+    }
+
+    fn unpin(&self, _version: u64) {}
+
+    async fn read_value(
+        _file: &(),
+        stored: Infallible,
+        _buffer: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        match stored {}
     }
 
     fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
