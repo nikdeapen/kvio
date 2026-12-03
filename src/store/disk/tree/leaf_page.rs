@@ -1,7 +1,7 @@
 use crate::disk::{InnerPage, LeafEntry, Page};
 
 /// A page of a [Tree](crate::disk::Tree) that holds entries, in key order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
 pub(crate) struct LeafPage {
     entries: Vec<LeafEntry>,
 }
@@ -126,6 +126,32 @@ impl LeafPage {
     }
 }
 
+impl LeafPage {
+    //! Encoding
+
+    /// Appends the encoded entries to the `buffer`.
+    ///
+    /// # Note
+    /// - The page's header comes before them. See [Page::encode].
+    pub(crate) fn encode(&self, buffer: &mut Vec<u8>) {
+        for entry in &self.entries {
+            entry.encode(buffer);
+        }
+    }
+
+    /// Takes the `count` encoded entries of a page from the front of the `bytes`.
+    ///
+    /// # Note
+    /// - It gives `None` if the bytes don't start with whole entries whose keys rise.
+    pub(crate) fn decode(bytes: &mut &[u8], count: u64) -> Option<Self> {
+        let entries: Vec<LeafEntry> = (0..count)
+            .map(|_| LeafEntry::decode(bytes))
+            .collect::<Option<Vec<LeafEntry>>>()?;
+        let is_sorted: bool = entries.is_sorted_by(|left, right| left.key < right.key);
+        is_sorted.then_some(Self { entries })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,9 +206,13 @@ mod tests {
     #[test]
     fn encoded_len() {
         let page: LeafPage = page(&[b"a", b"bcd"]);
-        let entries: usize = 2 * (LeafEntry::OVERHEAD + LeafEntry::VERSION_OVERHEAD) + 2 * (1 + 3);
-        assert_eq!(page.encoded_len(), Page::HEADER_LEN + entries);
-        assert_eq!(page.entry_lens(), [22, 26]);
+        let entry: usize =
+            LeafEntry::OVERHEAD + LeafEntry::VERSION_OVERHEAD + LeafEntry::VALUE_OVERHEAD;
+        assert_eq!(
+            page.encoded_len(),
+            Page::HEADER_LEN + 2 * entry + 2 * (1 + 3)
+        );
+        assert_eq!(page.entry_lens(), [entry + 2, entry + 6]);
     }
 
     #[test]

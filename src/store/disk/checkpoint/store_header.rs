@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding, LogPosition};
 
-/// The header of a store's file, which names the store's image and its log.
+/// The header of a store's file, which names the root page of the store's tree and its log.
 ///
 /// # Note
 /// - A file has two places for its header, in its first two blocks. A header's number picks one.
@@ -13,16 +13,16 @@ pub(crate) struct StoreHeader {
     /// The number of the header. Each new header has the next one.
     pub(crate) number: u64,
 
-    /// The sequence number of the last commit in the image.
+    /// The sequence number of the last commit in the tree.
     pub(crate) sequence: u64,
 
-    /// The first block of the image.
-    pub(crate) image: BlockId,
+    /// The first block of the tree's root page.
+    pub(crate) root: BlockId,
 
     /// The position in the log where a replay starts.
     ///
     /// # Note
-    /// - The replay skips the records that the image has.
+    /// - The replay skips the records that the tree has.
     pub(crate) log: LogPosition,
 
     /// The salt of the log.
@@ -42,7 +42,7 @@ impl StoreHeader {
     const MARK: [u8; 4] = *b"kvio";
 
     /// The version of the file's format.
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     /// The length of a header without its checksum.
     const LEN: usize = 8 + 7 * 8;
@@ -100,7 +100,7 @@ impl StoreHeader {
         let numbers: [u64; 7] = [
             self.number,
             self.sequence,
-            self.image.index(),
+            self.root.index(),
             self.log.segment.index(),
             self.log.block,
             self.log.sequence,
@@ -136,7 +136,7 @@ impl StoreHeader {
         Some(Self {
             number: number()?,
             sequence: number()?,
-            image: Self::block(number()?)?,
+            root: Self::block(number()?)?,
             log: LogPosition {
                 segment: Self::block(number()?)?,
                 block: number()?,
@@ -163,7 +163,7 @@ mod tests {
         StoreHeader {
             number,
             sequence: 10 * number,
-            image: BlockId::new(2 + number),
+            root: BlockId::new(2 + number),
             log: LogPosition {
                 segment: BlockId::new(3 + number),
                 block: 4 * number,
@@ -202,7 +202,7 @@ mod tests {
     fn encode() {
         let bytes: Vec<u8> = header(1).encode();
         assert_eq!(bytes.len(), 68);
-        assert_eq!(&bytes[..8], b"kvio\x02\0\0\0");
+        assert_eq!(&bytes[..8], b"kvio\x03\0\0\0");
         assert_eq!(bytes[8..16], 1u64.to_le_bytes());
         assert_eq!(bytes[48..56], 9u64.to_le_bytes());
         assert_eq!(bytes[64..], crc32c::crc32c(&bytes[..64]).to_le_bytes());

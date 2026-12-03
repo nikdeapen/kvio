@@ -33,7 +33,7 @@ impl<I: Index> IndexStore<I> {
     }
 
     /// Locks the index for writing.
-    pub(super) fn write(&self) -> RwLockWriteGuard<'_, I> {
+    pub(crate) fn write(&self) -> RwLockWriteGuard<'_, I> {
         self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 }

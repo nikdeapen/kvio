@@ -1,11 +1,11 @@
-use crate::disk::{Page, PageId};
+use crate::disk::{BlockId, Encoding, Page, PageId};
 
 /// A page of a [Tree](crate::disk::Tree) that leads each key to one of its child pages.
 ///
 /// # Note
 /// - It has one more child than keys. A key is between the two children around it.
 /// - Each key is above every key of the child before it, and at most each key of the child after.
-#[derive(Clone, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) struct InnerPage {
     keys: Vec<Vec<u8>>,
     children: Vec<PageId>,
@@ -18,7 +18,7 @@ impl InnerPage {
     pub(crate) const CHILD_LEN: usize = 8;
 
     /// The bytes of an encoded key besides the key: its length.
-    pub(crate) const KEY_OVERHEAD: usize = 4;
+    pub(crate) const KEY_OVERHEAD: usize = 8;
 }
 
 impl InnerPage {
@@ -106,6 +106,14 @@ impl InnerPage {
         self.children.splice(index + 1..index + 1, children);
     }
 
+    /// Adds the `child` after the last one.
+    ///
+    /// # Note
+    /// - It is for a page that is read without its children. See [InnerPage::decode].
+    pub(crate) fn add_child(&mut self, child: PageId) {
+        self.children.push(child);
+    }
+
     /// Removes the child after the one at the `index`, and gives it with the key before it.
     ///
     /// # Panics
@@ -145,6 +153,54 @@ impl InnerPage {
         self.keys.push(key);
         self.keys.extend(right.keys);
         self.children.extend(right.children);
+    }
+}
+
+impl InnerPage {
+    //! Encoding
+
+    /// Appends the encoded page to the `buffer`, with the first block of each of the `children`.
+    ///
+    /// # Note
+    /// - It's the first child, then each key with the child after it.
+    /// - The page's header comes before them. See [Page::encode].
+    ///
+    /// # Panics
+    /// - If there isn't a block for each child.
+    pub(crate) fn encode(&self, children: &[BlockId], buffer: &mut Vec<u8>) {
+        debug_assert_eq!(children.len(), self.children.len());
+
+        Encoding::put_number(buffer, children[0].index());
+        for (key, child) in self.keys.iter().zip(&children[1..]) {
+            Encoding::put_bytes(buffer, key);
+            Encoding::put_number(buffer, child.index());
+        }
+    }
+
+    /// Takes the page with `count` keys from the front of the `bytes`.
+    ///
+    /// # Note
+    /// - It gives the page without its children, and the first block of each child.
+    /// - It gives `None` if the bytes don't start with a whole page whose keys rise.
+    pub(crate) fn decode(bytes: &mut &[u8], count: u64) -> Option<(Self, Vec<BlockId>)> {
+        let mut children: Vec<BlockId> = vec![Self::take_block(bytes)?];
+        let mut keys: Vec<Vec<u8>> = Vec::default();
+        for _ in 0..count {
+            keys.push(Encoding::take_bytes(bytes)?);
+            children.push(Self::take_block(bytes)?);
+        }
+        let page: Self = Self {
+            keys,
+            children: Vec::default(),
+        };
+        let is_sorted: bool = page.keys.is_sorted_by(|left, right| left < right);
+        is_sorted.then_some((page, children))
+    }
+
+    /// Takes a block from the front of the `bytes`, unless a file can't have it.
+    fn take_block(bytes: &mut &[u8]) -> Option<BlockId> {
+        let index: u64 = Encoding::take_number(bytes)?;
+        (index <= BlockId::MAX_INDEX).then(|| BlockId::new(index))
     }
 }
 
@@ -229,7 +285,35 @@ mod tests {
         let page: InnerPage = page(&[b"b", b"def"]);
         let keys: usize = 2 * InnerPage::KEY_OVERHEAD + 4;
         assert_eq!(page.encoded_len(), Page::HEADER_LEN + 3 * 8 + keys);
-        assert_eq!(page.child_lens(), [8, 13, 15]);
+        assert_eq!(page.child_lens(), [8, 17, 19]);
+    }
+
+    #[test]
+    fn encode_then_decode() {
+        let page: InnerPage = page(&[b"b", b"def"]);
+        let blocks: [BlockId; 3] = [BlockId::new(4), BlockId::new(9), BlockId::new(2)];
+        let mut buffer: Vec<u8> = Vec::default();
+        page.encode(&blocks, &mut buffer);
+        assert_eq!(buffer.len() + Page::HEADER_LEN, page.encoded_len());
+        let mut rest: &[u8] = &buffer;
+        let (decoded, children): (InnerPage, Vec<BlockId>) =
+            InnerPage::decode(&mut rest, 2).unwrap();
+        assert_eq!((keys(&decoded), children), (keys(&page), blocks.to_vec()));
+        assert!(decoded.children().is_empty() && rest.is_empty());
+        for len in 0..buffer.len() {
+            assert!(
+                InnerPage::decode(&mut &buffer[..len], 2).is_none(),
+                "len: {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_keys_out_of_order() {
+        let mut buffer: Vec<u8> = Vec::default();
+        page(&[b"b", b"def"]).encode(&[BlockId::new(1); 3], &mut buffer);
+        buffer[16] = b'x';
+        assert!(InnerPage::decode(&mut &buffer[..], 2).is_none());
     }
 
     #[test]

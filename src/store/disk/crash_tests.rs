@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockBuf, BlockFile, BlockId, DiskStore, DiskTransaction, FaultFile, LogRecord, LogSegment,
-    MemoryFile, StoreFile, StoreHeader,
+    BlockBuf, BlockChain, BlockFile, BlockId, DiskStore, DiskTransaction, FaultFile, LogRecord,
+    LogSegment, MemoryFile, Page, StoreFile, StoreHeader,
 };
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
@@ -40,6 +40,12 @@ const ACROSS_SEGMENTS: [(usize, Durability); 6] = [
 
 /// The number of the commit of [ACROSS_SEGMENTS] that a checkpoint comes after.
 const ACROSS_CHECKPOINT: u64 = 2;
+
+/// The number of keys that the first commit of a run of [run_tree] sets.
+const TREE_KEYS: u64 = 300;
+
+/// The number of commits of a run of [run_tree].
+const TREE_COMMITS: u64 = 6;
 
 /// Gets every entry of the `store`.
 fn entries(store: &DiskStore) -> Vec<KeyValue> {
@@ -98,8 +104,8 @@ fn commit(store: &DiskStore, number: u64) -> bool {
 /// # Note
 /// - It gives the store, and whether its commits are durable.
 /// - Each checkpoint comes after a deferred commit, so its log starts before the commit's record.
-/// - One reopen drops the store, so the open replays the log and writes an image.
-/// - Another reopen closes the store, so the open only reads the image.
+/// - One reopen drops the store, so the open replays the log and writes a checkpoint.
+/// - Another reopen closes the store, so the open only reads the tree.
 fn after_commit(store: DiskStore, file: &FaultFile, number: u64) -> (DiskStore, bool) {
     if number % 6 == 5 {
         assert_eq!(block_on(store.checkpoint()), Ok(()));
@@ -151,6 +157,48 @@ fn run_across_segments(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Opt
             assert_eq!(block_on(store.checkpoint()), Ok(()));
         }
         (store, durability == Durability::Immediate)
+    })
+}
+
+/// Writes the keys of the commit with the `number` of a run of [run_tree] in the `transaction`.
+///
+/// # Note
+/// - The first commit sets every key. Each other one sets or deletes a few keys across them.
+fn write_tree(transaction: &DiskTransaction<'_>, number: u64) {
+    let keys: Vec<u64> = match number {
+        0 => (0..TREE_KEYS).collect(),
+        _ => (0..4)
+            .map(|at| (at * 71 + number * 13) % TREE_KEYS)
+            .collect(),
+    };
+    for key in keys {
+        let key: [u8; 8] = key.to_be_bytes();
+        let written: Result<(), Error> = match number % 3 {
+            2 => block_on(transaction.delete(&key)),
+            _ => block_on(transaction.set(&key, &[number as u8; 100])),
+        };
+        assert_eq!(written, Ok(()));
+    }
+}
+
+/// Runs the commits of a store in the `file`, whose tree has more than one level.
+///
+/// # Note
+/// - A checkpoint comes after each even commit. The store is closed and opened after the third.
+/// - It gives what [run] gives.
+fn run_tree(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
+    run_commits(file, crash, TREE_COMMITS, |store, number| {
+        let transaction: DiskTransaction<'_> = store.begin();
+        write_tree(&transaction, number);
+        assert!(block_on(transaction.commit()).is_ok());
+        if number % 2 == 0 {
+            assert_eq!(block_on(store.checkpoint()), Ok(()));
+        }
+        if number == 3 {
+            assert_eq!(block_on(store.close()), Ok(()));
+            return (open(file).unwrap(), true);
+        }
+        (store, true)
     })
 }
 
@@ -221,7 +269,7 @@ fn check_goes_on(store: DiskStore, file: &FaultFile, case: &str) {
 /// Checks that a crash at each op of the open of the `crashed` file keeps the store it opens.
 ///
 /// # Note
-/// - An open after a crash writes an image, so a crash can come in the middle of it.
+/// - An open after a crash writes a checkpoint, so a crash can come in the middle of it.
 fn check_crashed_opens(crashed: MemoryFile, case: &str) {
     let file: FaultFile = FaultFile::over(crashed);
     let copy: FaultFile = FaultFile::over(file.crash(0));
@@ -279,6 +327,39 @@ fn crash_while_opening_after_a_crash() {
             run(&file, crash);
             let crashed: MemoryFile = file.take_crashed().unwrap();
             check_crashed_opens(crashed, &format!("crash: {crash}, seed: {seed}"));
+        }
+    }
+}
+
+/// Checks that the root page of the store in the `file` is an inner page.
+fn assert_root_is_inner(file: &FaultFile) {
+    let header: StoreHeader = block_on(StoreHeader::read(file)).unwrap();
+    let (bytes, _): (Vec<u8>, Vec<BlockId>) =
+        block_on(BlockChain::read(file, header.root)).unwrap();
+    let root: Option<Page> = Page::decode(&bytes).map(|(page, _)| page);
+    assert!(root.is_some_and(|root| !root.is_leaf()));
+}
+
+#[test]
+fn crash_in_a_tree_of_more_than_one_level() {
+    let ops: u64 = {
+        let file: FaultFile = FaultFile::new();
+        run_tree(&file, u64::MAX);
+        assert_root_is_inner(&file);
+        file.ops()
+    };
+    for crash in 0..ops {
+        for seed in SEEDS {
+            let file: FaultFile = FaultFile::new();
+            file.crash_before(crash, seed);
+            let (states, durable): (Vec<Vec<KeyValue>>, Option<u64>) = run_tree(&file, crash);
+            let crashed: MemoryFile = file.take_crashed().unwrap();
+            check(
+                crashed,
+                &states,
+                durable,
+                &format!("crash: {crash}, seed: {seed}"),
+            );
         }
     }
 }

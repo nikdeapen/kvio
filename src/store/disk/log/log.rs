@@ -15,7 +15,7 @@ use std::task::Poll;
 /// - A flush only writes blocks past the synced ones. So a torn write can't harm a durable record.
 /// - A flush that starts a segment writes its header, and reserves the next segment.
 /// - The log holds the allocator of its file's blocks, since its flushes reserve segments.
-/// - A checkpoint trims the segments before its image's position off the log.
+/// - A checkpoint trims the segments before its position off the log.
 /// - One task flushes at a time. The tasks that wait meanwhile share the next flush.
 /// - A failed flush fails the log for good.
 #[derive(Debug)]

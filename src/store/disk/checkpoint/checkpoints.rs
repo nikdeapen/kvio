@@ -1,9 +1,9 @@
-use crate::disk::{Checkpoint, StoreHeader, Waiters};
+use crate::disk::{StoreHeader, Waiters};
 use std::future::poll_fn;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
-/// The latest checkpoint of a store, and the turns to write the next one.
+/// The header of a store's latest checkpoint, and the turns to write the next one.
 ///
 /// # Note
 /// - One task writes a checkpoint at a time. The others wait for their turn.
@@ -12,11 +12,11 @@ pub(crate) struct Checkpoints {
     state: Mutex<CheckpointsState>,
 }
 
-/// The latest checkpoint of [Checkpoints], and its turns.
+/// The latest header of [Checkpoints], and its turns.
 #[derive(Debug)]
 struct CheckpointsState {
-    /// The latest checkpoint.
-    latest: Checkpoint,
+    /// The header of the latest checkpoint.
+    latest: StoreHeader,
 
     /// Whether a task has the turn.
     writing: bool,
@@ -37,8 +37,8 @@ pub(crate) struct CheckpointTurn<'a> {
 impl Checkpoints {
     //! Construction
 
-    /// Creates the [Checkpoints] whose latest one is the `latest`.
-    pub(crate) fn new(latest: Checkpoint) -> Self {
+    /// Creates the [Checkpoints] whose latest one has the `latest` header.
+    pub(crate) fn new(latest: StoreHeader) -> Self {
         let state: CheckpointsState = CheckpointsState {
             latest,
             writing: false,
@@ -53,8 +53,8 @@ impl Checkpoints {
 impl Checkpoints {
     //! Conversion
 
-    /// Converts the checkpoints into the latest one.
-    pub(crate) fn into_latest(self) -> Checkpoint {
+    /// Converts the checkpoints into the header of the latest one.
+    pub(crate) fn into_latest(self) -> StoreHeader {
         let state: CheckpointsState = self
             .state
             .into_inner()
@@ -94,12 +94,12 @@ impl CheckpointTurn<'_> {
 
     /// Gets the header of the latest checkpoint.
     pub(crate) fn header(&self) -> StoreHeader {
-        self.checkpoints.state().latest.header
+        self.checkpoints.state().latest
     }
 
-    /// Replaces the latest checkpoint with the `checkpoint`, and gives the one it replaced.
-    pub(crate) fn replace(&self, checkpoint: Checkpoint) -> Checkpoint {
-        std::mem::replace(&mut self.checkpoints.state().latest, checkpoint)
+    /// Makes the checkpoint with the `header` the latest one.
+    pub(crate) fn replace(&self, header: StoreHeader) {
+        self.checkpoints.state().latest = header;
     }
 }
 
@@ -120,28 +120,24 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Waker};
 
-    /// Makes the checkpoint whose header has the `number`.
-    fn checkpoint(number: u64) -> Checkpoint {
-        let header: StoreHeader = StoreHeader {
+    /// Makes the header with the `number`.
+    fn header(number: u64) -> StoreHeader {
+        StoreHeader {
             number,
             sequence: number,
-            image: BlockId::new(2),
+            root: BlockId::new(2),
             log: LogPosition {
                 segment: BlockId::new(3),
                 block: 0,
                 sequence: number,
             },
             salt: 0x5A17,
-        };
-        Checkpoint {
-            header,
-            image: vec![BlockId::new(2)],
         }
     }
 
     #[test]
     fn turn_waits_for_the_one_before() {
-        let checkpoints: Checkpoints = Checkpoints::new(checkpoint(0));
+        let checkpoints: Checkpoints = Checkpoints::new(header(0));
         let first: CheckpointTurn<'_> = block_on(checkpoints.turn());
         let mut second: Pin<&mut _> = pin!(checkpoints.turn());
         let flag: Arc<WakeFlag> = Arc::new(WakeFlag::default());
@@ -156,12 +152,12 @@ mod tests {
 
     #[test]
     fn replace_the_latest() {
-        let checkpoints: Checkpoints = Checkpoints::new(checkpoint(0));
+        let checkpoints: Checkpoints = Checkpoints::new(header(0));
         let turn: CheckpointTurn<'_> = block_on(checkpoints.turn());
-        assert_eq!(turn.header(), checkpoint(0).header);
-        assert_eq!(turn.replace(checkpoint(1)).header, checkpoint(0).header);
-        assert_eq!(turn.header(), checkpoint(1).header);
+        assert_eq!(turn.header(), header(0));
+        turn.replace(header(1));
+        assert_eq!(turn.header(), header(1));
         drop(turn);
-        assert_eq!(checkpoints.into_latest().header, checkpoint(1).header);
+        assert_eq!(checkpoints.into_latest(), header(1));
     }
 }

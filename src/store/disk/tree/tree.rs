@@ -1,5 +1,8 @@
-use crate::disk::{InnerPage, LeafPage, Page, PageId, PageTable, TreeRange};
-use crate::{Direction, Index, IndexEntry, KeyRange, KeyWrites};
+use crate::disk::{
+    BlockChain, BlockFile, BlockId, InnerPage, LeafPage, Page, PageId, PageImage, PageTable,
+    TreeImage, TreeRange,
+};
+use crate::{Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -13,6 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// - A page that shrinks to a quarter of a block merges with a sibling, if the two fit in one.
 /// - It keeps the old values that a read as of a pinned version can see.
 /// - Once the last pin of a version is gone, the next commit drops the values only it could see.
+/// - A checkpoint writes the pages that changed since the last one. See [Tree::image].
 #[derive(Debug)]
 pub(crate) struct Tree {
     version: u64,
@@ -33,6 +37,29 @@ struct Step {
     index: usize,
 }
 
+/// A page read from a file, with the first block of each of its children, and its own blocks.
+type ReadPage = (Page, Vec<BlockId>, Vec<BlockId>);
+
+/// A page of a [Tree] in a file that is yet to be read.
+#[derive(Copy, Clone, Debug)]
+struct Unread {
+    /// The page's first block.
+    block: BlockId,
+
+    /// The page above it, unless it's the root.
+    parent: Option<PageId>,
+
+    /// The number of pages above it.
+    depth: usize,
+}
+
+impl Tree {
+    //! Constants
+
+    /// The most pages above a page of a tree in a file. A file can't hold a tree that deep.
+    const MAX_DEPTH: usize = 64;
+}
+
 impl Tree {
     //! Construction
 
@@ -41,19 +68,26 @@ impl Tree {
     /// # Note
     /// - Each value has the `version`.
     pub(crate) fn new(version: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
-        let mut pages: PageTable = PageTable::default();
-        let root: PageId = pages.add(Page::Leaf(LeafPage::default()));
-        let mut tree: Self = Self {
-            version,
-            root,
-            pages,
-            pins: Mutex::default(),
-            stale: VecDeque::default(),
-        };
+        let mut tree: Self = Self::without_pages(version);
+        tree.root = tree.pages.add(Page::Leaf(LeafPage::default()));
         for (key, value) in values {
             tree.write(&key, Some(value), version);
         }
         tree
+    }
+
+    /// Creates the [Tree] with no pages, as of the commit with the `version`.
+    ///
+    /// # Note
+    /// - Its root is yet to be added.
+    fn without_pages(version: u64) -> Self {
+        Self {
+            version,
+            root: PageId::new(0),
+            pages: PageTable::default(),
+            pins: Mutex::default(),
+            stale: VecDeque::default(),
+        }
     }
 }
 
@@ -226,6 +260,7 @@ impl Tree {
         if leaf.get(key).is_some_and(|entry| entry.len() > 1) {
             self.stale.push_back((version, key.to_vec()));
         }
+        self.touch(&steps, id);
         self.balance(steps, id);
     }
 
@@ -262,8 +297,20 @@ impl Tree {
             Page::Inner(_) => false,
         };
         if is_pruned {
+            self.touch(&steps, id);
             self.balance(steps, id);
         }
+    }
+
+    /// Marks the page with the `id` at the end of the `steps` as changed, with each page above it.
+    ///
+    /// # Note
+    /// - A page above names the blocks of the one below, so a checkpoint writes it as well.
+    fn touch(&mut self, steps: &[Step], id: PageId) {
+        for step in steps {
+            self.pages.touch(step.page);
+        }
+        self.pages.touch(id);
     }
 }
 
@@ -326,6 +373,7 @@ impl Tree {
         let left: PageId = parent.children()[index];
         let right: Page = self.pages.remove(right);
         self.pages.page_mut(left).merge(key, right);
+        self.pages.touch(left);
         self.balance(steps, step.page);
     }
 
@@ -357,12 +405,199 @@ impl Tree {
     }
 }
 
+impl Tree {
+    //! Images
+
+    /// Encodes each page that changed since it was saved into new blocks of the `alloc`.
+    ///
+    /// # Note
+    /// - The `alloc` gets a number of blocks, and gives that many free blocks.
+    /// - Save the image once its checkpoint is on disk. If the checkpoint fails, retire its blocks.
+    pub(crate) fn image(&self, mut alloc: impl FnMut(u64) -> Vec<BlockId>) -> TreeImage {
+        let mut pages: Vec<PageImage> = Vec::default();
+        let root: BlockId = self.encode(self.root, &mut alloc, &mut pages);
+        TreeImage::new(
+            self.version,
+            root,
+            pages,
+            self.pages.clock(),
+            self.pages.retired(),
+        )
+    }
+
+    /// Encodes the page with the `id` into the `pages`, after its children, if it changed.
+    ///
+    /// # Note
+    /// - It gives the page's first block, which is new if it changed.
+    /// - A page that didn't change has no changed pages below it. See [Tree::touch].
+    fn encode(
+        &self,
+        id: PageId,
+        alloc: &mut impl FnMut(u64) -> Vec<BlockId>,
+        pages: &mut Vec<PageImage>,
+    ) -> BlockId {
+        if !self.pages.is_changed(id) {
+            return self.pages.blocks(id)[0];
+        }
+        let page: &Page = self.pages.page(id);
+        let children: Vec<BlockId> = match page {
+            Page::Inner(inner) => inner
+                .children()
+                .iter()
+                .map(|child| self.encode(*child, alloc, pages))
+                .collect(),
+            Page::Leaf(_) => Vec::default(),
+        };
+        let bytes: Vec<u8> = page.encode(&children);
+        let blocks: Vec<BlockId> = alloc(BlockChain::blocks_for(bytes.len()) as u64);
+        let first: BlockId = blocks[0];
+        pages.push(PageImage { id, blocks, bytes });
+        first
+    }
+
+    /// Gives each page of the `image` its new blocks, once the image's checkpoint is on disk.
+    ///
+    /// # Note
+    /// - It gives the blocks that no checkpoint on disk names now, which are free.
+    ///
+    /// # Panics
+    /// - If another image was saved since this one was made.
+    pub(crate) fn save(&mut self, image: TreeImage) -> Vec<BlockId> {
+        let time: u64 = image.clock();
+        let mut free: Vec<BlockId> = self.pages.take_retired(image.retired());
+        for page in image.into_pages() {
+            free.extend(self.pages.save(page.id, time, page.blocks));
+        }
+        free
+    }
+
+    /// Retires the new `blocks` of an image whose checkpoint failed.
+    ///
+    /// # Note
+    /// - The checkpoint may be on disk even so. The blocks are free once the next one is.
+    pub(crate) fn retire(&mut self, blocks: Vec<BlockId>) {
+        self.pages.retire(blocks);
+    }
+
+    /// Gets the blocks that the tree holds: its pages' blocks, and the retired ones.
+    pub(crate) fn held_blocks(&self) -> Vec<BlockId> {
+        self.pages.held_blocks()
+    }
+}
+
+impl Tree {
+    //! Read
+
+    /// Reads the tree of the `file` from the first block of its `root` page, as of the `version`.
+    ///
+    /// # Note
+    /// - Its pages are saved, in the blocks they're read from.
+    /// - Its old values are dropped at the next commit, since no read can see them.
+    ///
+    /// # Errors
+    /// - [BlockChain::CORRUPT] if a page isn't whole, or the pages aren't a tree.
+    pub(crate) async fn read(
+        file: &impl BlockFile,
+        root: BlockId,
+        version: u64,
+    ) -> Result<Self, Error> {
+        let mut tree: Self = Self::without_pages(version);
+        let mut unread: Vec<Unread> = vec![Unread::root(root)];
+        let mut leaf_depth: Option<usize> = None;
+        while let Some(next) = unread.pop() {
+            let (page, children, blocks): ReadPage = Self::read_page(file, next.block).await?;
+            Self::check_depth(&page, next.depth, &mut leaf_depth)?;
+            let id: PageId = tree.add_read(page, blocks, next.parent);
+            unread.extend(next.children(id, children));
+        }
+        Ok(tree)
+    }
+
+    /// Reads the page that starts at the `first` block of the `file`.
+    ///
+    /// # Note
+    /// - It gives the page, the first block of each of its children, and its own blocks.
+    ///
+    /// # Errors
+    /// - [BlockChain::CORRUPT] if the page isn't whole.
+    async fn read_page(file: &impl BlockFile, first: BlockId) -> Result<ReadPage, Error> {
+        let (bytes, blocks): (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
+        let (page, children): (Page, Vec<BlockId>) =
+            Page::decode(&bytes).ok_or(BlockChain::CORRUPT)?;
+        Ok((page, children, blocks))
+    }
+
+    /// Checks the `depth` of the `page`, when the leaves read before it are at the `leaf_depth`.
+    ///
+    /// # Errors
+    /// - [BlockChain::CORRUPT] if it's a leaf at another depth, or an inner page that is too deep.
+    fn check_depth(page: &Page, depth: usize, leaf_depth: &mut Option<usize>) -> Result<(), Error> {
+        let is_bad: bool = match page {
+            Page::Leaf(_) => *leaf_depth.get_or_insert(depth) != depth,
+            Page::Inner(_) => depth >= Self::MAX_DEPTH,
+        };
+        if is_bad {
+            return Err(BlockChain::CORRUPT);
+        }
+        Ok(())
+    }
+
+    /// Adds the `page` that was read from the `blocks`, as the next child of its `parent`.
+    ///
+    /// # Note
+    /// - A page without a parent is the root.
+    /// - Its keys with old values are queued, to drop those values.
+    fn add_read(&mut self, page: Page, blocks: Vec<BlockId>, parent: Option<PageId>) -> PageId {
+        if let Page::Leaf(leaf) = &page {
+            let version: u64 = self.version;
+            let stale = leaf.entries().iter().filter(|entry| entry.len() > 1);
+            self.stale
+                .extend(stale.map(|entry| (version, entry.key.clone())));
+        }
+        let id: PageId = self.pages.add_saved(page, blocks);
+        match parent.map(|parent| self.pages.page_mut(parent)) {
+            Some(Page::Inner(inner)) => inner.add_child(id),
+            Some(Page::Leaf(_)) => {}
+            None => self.root = id,
+        }
+        id
+    }
+}
+
+impl Unread {
+    //! Construction
+
+    /// Creates the [Unread] root page that starts at the `block`.
+    fn root(block: BlockId) -> Self {
+        Self {
+            block,
+            parent: None,
+            depth: 0,
+        }
+    }
+
+    /// Creates the [Unread] children of this page, once it's read as the page with the `id`.
+    ///
+    /// # Note
+    /// - Each child starts at one of the `blocks`.
+    /// - They come last to first, so a stack pops them in order.
+    fn children(&self, id: PageId, blocks: Vec<BlockId>) -> impl Iterator<Item = Self> {
+        let depth: usize = self.depth + 1;
+        let child = move |block: BlockId| Self {
+            block,
+            parent: Some(id),
+            depth,
+        };
+        blocks.into_iter().rev().map(child)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Bounds;
-    use crate::disk::LeafEntry;
-    use crate::store::suite::Random;
+    use crate::disk::{BlockAllocator, LeafEntry, MemoryFile};
+    use crate::store::suite::{Random, block_on};
 
     /// The version and value of each key, as a tree should have them.
     type Model = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
@@ -390,7 +625,12 @@ mod tests {
                 assert!(keys.iter().all(|key| is_in(key)), "page: {id:?}");
                 1
             }
-            Page::Inner(inner) => audit_inner(tree, inner, low, high) + 1,
+            Page::Inner(inner) => {
+                let is_saved = |child: &PageId| !tree.pages.is_changed(*child);
+                let is_closed: bool = inner.children().iter().all(is_saved);
+                assert!(tree.pages.is_changed(id) || is_closed, "page: {id:?}");
+                audit_inner(tree, inner, low, high) + 1
+            }
         }
     }
 
@@ -671,7 +911,8 @@ mod tests {
 
     #[test]
     fn ranges_from_each_bound() {
-        let (tree, model): (Tree, Model) = tree_of((0..3000).map(|number| number * 2));
+        let (tree, model): (Tree, Model) = tree_of((0..2000).map(|number| number * 2));
+        assert_eq!(audit(&tree, tree.root, None, None), 2);
         let Page::Inner(root) = tree.pages.page(tree.root) else {
             panic!("the root is a leaf");
         };
@@ -684,8 +925,8 @@ mod tests {
             key(1),
             key(100),
             key(101),
-            key(5998),
-            key(5999),
+            key(3998),
+            key(3999),
             key(9000),
         ]);
         let bounds: Vec<Bound<&[u8]>> = keys
@@ -787,5 +1028,208 @@ mod tests {
         tree.apply(2, ranges, keys);
         assert_eq!(versions(&tree), 500);
         assert_eq!(tree.stale.len(), 0);
+    }
+
+    /// A file in memory for the checkpoints of a tree.
+    #[derive(Debug)]
+    struct TestFile {
+        file: MemoryFile,
+        allocator: BlockAllocator,
+
+        /// The root and version of the last saved checkpoint, with the entries it has.
+        saved: Option<(BlockId, u64, Model)>,
+
+        /// The checkpoint being written, with the entries it has.
+        pending: Option<(TreeImage, Model)>,
+    }
+
+    impl TestFile {
+        /// Creates the [TestFile] with no blocks.
+        fn new() -> Self {
+            Self {
+                file: MemoryFile::new(),
+                allocator: BlockAllocator::new(0),
+                saved: None,
+                pending: None,
+            }
+        }
+
+        /// Starts a checkpoint of the `tree`, which has the entries of the `model`.
+        fn start(&mut self, tree: &Tree, model: &Model) {
+            let image: TreeImage = tree.image(|count| self.allocator.alloc(count));
+            self.pending = Some((image, model.clone()));
+        }
+
+        /// Writes the pending checkpoint, then saves it in the `tree` and frees what it gives.
+        fn finish(&mut self, tree: &mut Tree) {
+            let Some((image, model)) = self.pending.take() else {
+                return;
+            };
+            block_on(image.write(&self.file)).unwrap();
+            self.check();
+            self.saved = Some((image.root(), image.version(), model));
+            for block in tree.save(image) {
+                self.allocator.free_run(block.index()..block.index() + 1);
+            }
+            self.check();
+        }
+
+        /// Writes the pending checkpoint, then fails it.
+        fn fail(&mut self, tree: &mut Tree) {
+            if let Some((image, _)) = self.pending.take() {
+                block_on(image.write(&self.file)).unwrap();
+                tree.retire(image.blocks());
+            }
+        }
+
+        /// Checks that the last saved checkpoint reads back.
+        fn check(&self) {
+            if let Some((root, version, model)) = &self.saved {
+                let read: Tree = block_on(Tree::read(&self.file, *root, *version)).unwrap();
+                check(&read, model, *version);
+            }
+        }
+
+        /// Checks that each block is held by the `tree`, or the pending checkpoint, or is free.
+        fn check_blocks(&self, tree: &Tree) {
+            let mut blocks: Vec<BlockId> = tree.held_blocks();
+            blocks.extend(self.pending.iter().flat_map(|(image, _)| image.blocks()));
+            let free = self
+                .allocator
+                .free()
+                .into_iter()
+                .flat_map(|(start, end)| start..end);
+            blocks.extend(free.map(BlockId::new));
+            blocks.sort();
+            let all: Vec<BlockId> = (0..self.allocator.len()).map(BlockId::new).collect();
+            assert_eq!(blocks, all);
+        }
+    }
+
+    #[test]
+    fn checkpoints_read_back() {
+        let mut random: Random = Random::new(23);
+        let mut tree: Tree = Tree::default();
+        let mut model: Model = Model::default();
+        let mut file: TestFile = TestFile::new();
+        for version in 1..=300 {
+            let (ranges, keys): (Vec<KeyRange>, KeyWrites) = random_commit(&mut random, &model);
+            apply_to_model(&mut model, version, &ranges, &keys);
+            tree.apply(version, ranges, keys);
+            match random.next_below(6) {
+                0 if file.pending.is_none() => file.start(&tree, &model),
+                1 => file.finish(&mut tree),
+                2 => file.fail(&mut tree),
+                _ => {}
+            }
+            if version % 20 == 0 {
+                check(&tree, &model, version);
+                file.check_blocks(&tree);
+            }
+        }
+        file.start(&tree, &model);
+        file.finish(&mut tree);
+        assert_eq!(tree.pages.retired(), 0);
+        assert!(audit(&tree, tree.root, None, None) >= 3);
+        assert_eq!(
+            tree.image(|count| file.allocator.alloc(count))
+                .pages()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn one_change_writes_its_path() {
+        let (mut tree, mut model): (Tree, Model) = tree_of(0..10_000);
+        assert_eq!(audit(&tree, tree.root, None, None), 3);
+        let mut file: TestFile = TestFile::new();
+        file.start(&tree, &model);
+        file.finish(&mut tree);
+        let keys: KeyWrites = [(key(5000), Some(vec![9; 100]))].into_iter().collect();
+        apply_to_model(&mut model, 2, &[], &keys);
+        tree.apply(2, Vec::default(), keys);
+        file.start(&tree, &model);
+        let pages = file.pending.iter().map(|(image, _)| image.pages().len());
+        assert_eq!(pages.collect::<Vec<usize>>(), [3]);
+        let held: usize = tree.held_blocks().len();
+        file.finish(&mut tree);
+        assert_eq!(tree.held_blocks().len(), held);
+        file.check_blocks(&tree);
+    }
+
+    #[test]
+    fn pages_removed_during_a_checkpoint_last_until_the_next() {
+        let (mut tree, mut model): (Tree, Model) = tree_of(0..3000);
+        let mut file: TestFile = TestFile::new();
+        file.start(&tree, &model);
+        file.finish(&mut tree);
+        let keys: KeyWrites = [(key(0), Some(vec![9; 100]))].into_iter().collect();
+        apply_to_model(&mut model, 2, &[], &keys);
+        tree.apply(2, Vec::default(), keys);
+        file.start(&tree, &model);
+        let pages: usize = tree.pages.len();
+        let ranges: Vec<KeyRange> = vec![(Bound::Included(key(100)), Bound::Excluded(key(2900)))];
+        apply_to_model(&mut model, 3, &ranges, &KeyWrites::default());
+        tree.apply(3, ranges, KeyWrites::default());
+        assert!(tree.pages.len() * 10 < pages, "pages: {}", tree.pages.len());
+        file.finish(&mut tree);
+        assert!(tree.pages.retired() > 0);
+        file.start(&tree, &model);
+        file.finish(&mut tree);
+        assert_eq!(tree.pages.retired(), 0);
+        file.check_blocks(&tree);
+    }
+
+    #[test]
+    fn read_drops_old_values_at_the_next_commit() {
+        let (mut tree, model): (Tree, Model) = tree_of(0..1000);
+        let pinned: u64 = tree.pin();
+        let (ranges, keys): (Vec<KeyRange>, KeyWrites) = delete_half(1000);
+        tree.apply(2, ranges, keys);
+        let mut file: TestFile = TestFile::new();
+        file.start(&tree, &model);
+        let Some((image, _)) = &file.pending else {
+            panic!("no checkpoint");
+        };
+        block_on(image.write(&file.file)).unwrap();
+        let mut read: Tree = block_on(Tree::read(&file.file, image.root(), 2)).unwrap();
+        check(&read, &model, 1);
+        assert_eq!(versions(&read), 2000);
+        read.apply(3, Vec::default(), KeyWrites::default());
+        assert_eq!(versions(&read), 500);
+        tree.unpin(pinned);
+    }
+
+    /// Encodes an inner page with one key, whose children are the blocks with the `children`.
+    fn inner_bytes(children: [u64; 2]) -> Vec<u8> {
+        let mut inner: InnerPage = InnerPage::new(PageId::new(0));
+        inner.insert(0, vec![(b"m".to_vec(), PageId::new(1))]);
+        Page::Inner(inner).encode(&children.map(BlockId::new))
+    }
+
+    #[test]
+    fn read_a_broken_tree() {
+        let leaf: Vec<u8> = Page::default().encode(&[]);
+        let test_cases: &[(&str, &[Vec<u8>])] = &[
+            ("a root that names itself", &[inner_bytes([0, 0])]),
+            (
+                "leaves at two depths",
+                &[inner_bytes([1, 2]), leaf.clone(), inner_bytes([1, 1])],
+            ),
+            ("not a page", &[b"not a page".to_vec()]),
+        ];
+        for (name, pages) in test_cases {
+            let file: MemoryFile = MemoryFile::new();
+            for (index, bytes) in (0..).zip(pages.iter()) {
+                let blocks: [BlockId; 1] = [BlockId::new(index)];
+                block_on(BlockChain::write(&file, &blocks, bytes)).unwrap();
+            }
+            let read: Result<Tree, Error> = block_on(Tree::read(&file, BlockId::new(0), 1));
+            assert_eq!(read.err(), Some(BlockChain::CORRUPT), "case: {name}");
+        }
+        let file: MemoryFile = MemoryFile::new();
+        block_on(BlockChain::write(&file, &[BlockId::new(0)], &leaf)).unwrap();
+        assert!(block_on(Tree::read(&file, BlockId::new(0), 1)).is_ok());
     }
 }

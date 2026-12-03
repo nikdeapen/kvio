@@ -1,7 +1,7 @@
-use crate::disk::{BlockChain, InnerPage, LeafPage};
+use crate::disk::{BlockChain, BlockId, Encoding, InnerPage, LeafPage};
 
 /// A page of a [Tree](crate::disk::Tree).
-#[derive(Clone, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) enum Page {
     /// A page of entries.
     Leaf(LeafPage),
@@ -13,14 +13,20 @@ pub(crate) enum Page {
 impl Page {
     //! Constants
 
-    /// The bytes of an encoded page before its items: its kind, and its number of items.
-    pub(crate) const HEADER_LEN: usize = 5;
+    /// The bytes of an encoded page before its items: its kind, and its number of entries or keys.
+    pub(crate) const HEADER_LEN: usize = 9;
 
     /// The most bytes of an encoded page that fit in a block.
     pub(crate) const MAX_LEN: usize = BlockChain::PART_LEN;
 
     /// The fewest bytes of an encoded page that has no need to merge with a sibling.
     pub(crate) const MIN_LEN: usize = Self::MAX_LEN / 4;
+
+    /// The kind of a leaf.
+    const LEAF: u8 = 0;
+
+    /// The kind of an inner page.
+    const INNER: u8 = 1;
 }
 
 impl Default for Page {
@@ -141,9 +147,104 @@ impl Page {
     }
 }
 
+impl Page {
+    //! Encoding
+
+    /// Encodes the page, with the first block of each of its `children`.
+    ///
+    /// # Note
+    /// - It's the page's kind, its number of entries or keys, then its items.
+    /// - A leaf has no children.
+    ///
+    /// # Panics
+    /// - If an inner page doesn't have a block for each child.
+    pub(crate) fn encode(&self, children: &[BlockId]) -> Vec<u8> {
+        let mut buffer: Vec<u8> = Vec::with_capacity(self.encoded_len());
+        match self {
+            Self::Leaf(leaf) => {
+                buffer.push(Self::LEAF);
+                Encoding::put_number(&mut buffer, leaf.entries().len() as u64);
+                leaf.encode(&mut buffer);
+            }
+            Self::Inner(inner) => {
+                buffer.push(Self::INNER);
+                Encoding::put_number(&mut buffer, inner.keys().len() as u64);
+                inner.encode(children, &mut buffer);
+            }
+        }
+        buffer
+    }
+
+    /// Decodes the page in the `bytes`.
+    ///
+    /// # Note
+    /// - It gives the page, and the first block of each of its children. See [InnerPage::decode].
+    /// - It gives `None` unless the bytes are a whole page.
+    pub(crate) fn decode(mut bytes: &[u8]) -> Option<(Self, Vec<BlockId>)> {
+        let kind: u8 = Encoding::take_tag(&mut bytes)?;
+        let count: u64 = Encoding::take_number(&mut bytes)?;
+        let decoded: (Self, Vec<BlockId>) = match kind {
+            Self::LEAF => (
+                Self::Leaf(LeafPage::decode(&mut bytes, count)?),
+                Vec::default(),
+            ),
+            Self::INNER => {
+                let (inner, children): (InnerPage, Vec<BlockId>) =
+                    InnerPage::decode(&mut bytes, count)?;
+                (Self::Inner(inner), children)
+            }
+            _ => return None,
+        };
+        bytes.is_empty().then_some(decoded)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::PageId;
+
+    #[test]
+    fn encode_then_decode_a_leaf() {
+        let mut leaf: LeafPage = LeafPage::default();
+        assert!(leaf.write(b"a", 1, Some(b"1".to_vec()), 0));
+        assert!(leaf.write(b"b", 1, Some(b"2".to_vec()), 0));
+        assert!(leaf.write(b"a", 2, None, 0));
+        let page: Page = Page::Leaf(leaf);
+        let bytes: Vec<u8> = page.encode(&[]);
+        assert_eq!(bytes.len(), page.encoded_len());
+        assert_eq!(Page::decode(&bytes), Some((page, Vec::default())));
+    }
+
+    #[test]
+    fn encode_then_decode_an_inner_page() {
+        let mut inner: InnerPage = InnerPage::new(PageId::new(0));
+        inner.insert(0, vec![(b"m".to_vec(), PageId::new(1))]);
+        let page: Page = Page::Inner(inner);
+        let blocks: [BlockId; 2] = [BlockId::new(5), BlockId::new(6)];
+        let bytes: Vec<u8> = page.encode(&blocks);
+        assert_eq!(bytes.len(), page.encoded_len());
+        let (decoded, children): (Page, Vec<BlockId>) = Page::decode(&bytes).unwrap();
+        assert!(matches!(decoded, Page::Inner(inner) if inner.keys() == [b"m"]));
+        assert_eq!(children, blocks);
+    }
+
+    #[test]
+    fn decode_a_broken_page() {
+        let leaf: Vec<u8> = Page::default().encode(&[]);
+        let unknown: Vec<u8> = [vec![2], leaf[1..].to_vec()].concat();
+        let longer: Vec<u8> = [leaf.as_slice(), &[0]].concat();
+        let test_cases: &[(&str, &[u8])] = &[
+            ("empty", &[]),
+            ("short", &leaf[..leaf.len() - 1]),
+            ("unknown kind", &unknown),
+            ("longer", &longer),
+        ];
+        for (name, bytes) in test_cases {
+            assert_eq!(Page::decode(bytes), None, "case: {name}");
+        }
+        assert!(Page::decode(&leaf).is_some());
+    }
 
     #[test]
     fn cuts_of() {

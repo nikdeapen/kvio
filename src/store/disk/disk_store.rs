@@ -1,22 +1,22 @@
 use crate::disk::{
-    BlockAllocator, BlockFile, BlockId, Checkpoint, CheckpointTurn, Checkpoints, DiskSnapshot,
-    DiskTransaction, Log, LogPosition, LogRecord, LogSegment, StdFile, StoreFile, StoreHeader,
-    StoreImage, Tree,
+    BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskSnapshot, DiskTransaction,
+    Log, LogPosition, LogRecord, LogSegment, PendingImage, StdFile, StoreFile, StoreHeader, Tree,
+    TreeImage,
 };
 use crate::transact::Isolation;
-use crate::{Error, IndexStore, KeyRange, KeyWrites, Store};
-use std::collections::BTreeMap;
+use crate::{Error, Index, IndexStore, KeyRange, KeyWrites, Store};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::RwLockReadGuard;
 
 /// A key-value store in a file.
 ///
 /// # Note
-/// - The file holds an image of the entries, and a log of the commits after the image.
+/// - The file holds the pages of a tree of the entries, and a log of the commits after the tree.
 /// - A commit appends its writes to the log.
-/// - A checkpoint writes a new image while commits go on. Then the log before it is freed.
-/// - Closing the store writes a new image. So does opening it, if its log has commits.
-/// - The new image and log take free blocks of the file. The old ones are freed after them.
+/// - A checkpoint writes the changed pages while commits go on. Then the log before it is freed.
+/// - Closing the store writes a checkpoint. So does opening it, if its log has commits.
+/// - The new pages and log take free blocks of the file. The old ones are freed after them.
 /// - The file grows when too few blocks are free, and shrinks when a close or open frees its end.
 /// - The store keeps every entry in memory as well, so they must fit there.
 /// - A file is open in one store at a time.
@@ -47,21 +47,18 @@ impl DiskStore {
     /// Creates the [DiskStore] in the `file`, which has no blocks.
     pub(crate) async fn create_in(file: StoreFile) -> Result<Self, Error> {
         let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
-        let values: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::default();
-        let checkpoint: Checkpoint =
-            Self::write_checkpoint(&file, &mut allocator, 0, 0, &values).await?;
         let store: IndexStore<Tree> = IndexStore::default();
-        Ok(Self::from_parts(store, file, allocator, checkpoint))
+        let header: StoreHeader = Self::write_checkpoint(&file, &mut allocator, &store, 0).await?;
+        Ok(Self::from_parts(store, file, allocator, header))
     }
 
-    /// Opens the [DiskStore] in the file at the `path`, with the entries of its image and log.
+    /// Opens the [DiskStore] in the file at the `path`, with the entries of its tree and log.
     ///
     /// # Note
     /// - A crash can cut the log short. Then the commits before the cut are kept, and no others.
     ///
     /// # Errors
-    /// - An I/O error with `NotFound` if there is no file at the `path`.
-    /// - An I/O error with `InvalidData` if the file's image isn't whole.
+    /// - An I/O error with `InvalidData` if a page of the file's tree isn't whole.
     /// - [Error::FileInUse] if the file is open in another store.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -69,25 +66,25 @@ impl DiskStore {
         Self::open_in(StoreFile::Std(file)).await
     }
 
-    /// Opens the [DiskStore] in the `file`, with the entries of its image and log.
+    /// Opens the [DiskStore] in the `file`, with the entries of its tree and log.
     ///
     /// # Errors
-    /// - An I/O error with `InvalidData` if the file's image isn't whole.
+    /// - An I/O error with `InvalidData` if a page of the file's tree isn't whole.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
-        let header: StoreHeader = StoreHeader::read(&file).await?;
-        let (values, image) = StoreImage::read(&file, header.image).await?;
-        let store: IndexStore<Tree> = IndexStore::new(Tree::new(header.sequence, values));
-        let segments: Vec<BlockId> = Self::replay(&file, header, &store).await?;
-        let opened: Checkpoint = Checkpoint { header, image };
+        let opened: StoreHeader = StoreHeader::read(&file).await?;
+        let tree: Tree = Tree::read(&file, opened.root, opened.sequence).await?;
+        let pages: Vec<BlockId> = tree.held_blocks();
+        let store: IndexStore<Tree> = IndexStore::new(tree);
+        let segments: Vec<BlockId> = Self::replay(&file, opened, &store).await?;
         let mut allocator: BlockAllocator =
-            BlockAllocator::with_held(StoreHeader::END, Self::held(&opened, &segments));
-        let checkpoint: Checkpoint =
+            BlockAllocator::with_held(StoreHeader::END, Self::held(&pages, &segments));
+        let header: StoreHeader =
             Self::reopen(&file, &mut allocator, &store, opened, &segments).await?;
-        Ok(Self::from_parts(store, file, allocator, checkpoint))
+        Ok(Self::from_parts(store, file, allocator, header))
     }
 
-    /// Applies the commits of the log that the `header` names to the `store`, after its image.
+    /// Applies the commits of the log that the `header` names to the `store`, after its tree.
     ///
     /// # Note
     /// - It gives the first block of each segment of the log it found.
@@ -105,17 +102,17 @@ impl DiskStore {
         Log::replay(file, header.log, header.salt, replay).await
     }
 
-    /// Creates the [DiskStore] of the `store`, in the `file` with the `checkpoint`.
+    /// Creates the [DiskStore] of the `store`, in the `file` whose latest checkpoint has the
+    /// `header`.
     ///
     /// # Panics
-    /// - If the checkpoint's log doesn't start at its first segment.
+    /// - If the header's log doesn't start at its first segment.
     fn from_parts(
         store: IndexStore<Tree>,
         file: StoreFile,
         allocator: BlockAllocator,
-        checkpoint: Checkpoint,
+        header: StoreHeader,
     ) -> Self {
-        let header: StoreHeader = checkpoint.header;
         debug_assert_eq!(header.log.block, 0);
 
         let log: Log<StoreFile> = Log::new(
@@ -128,99 +125,108 @@ impl DiskStore {
         Self {
             store,
             log,
-            checkpoints: Checkpoints::new(checkpoint),
+            checkpoints: Checkpoints::new(header),
         }
     }
 
-    /// Gets the runs of blocks that the image of the `checkpoint` and the log's `segments` hold.
-    fn held(checkpoint: &Checkpoint, segments: &[BlockId]) -> Vec<Range<u64>> {
-        let image = checkpoint
-            .image
-            .iter()
-            .map(|block| block.index()..block.index() + 1);
+    /// Gets the runs of blocks that the tree's `pages` and the log's `segments` hold.
+    fn held(pages: &[BlockId], segments: &[BlockId]) -> Vec<Range<u64>> {
+        let pages = pages.iter().map(|block| block.index()..block.index() + 1);
         let log = segments.iter().map(|segment| LogSegment::run(*segment));
-        image.chain(log).collect()
+        pages.chain(log).collect()
     }
 }
 
 impl DiskStore {
     //! Checkpoints
 
-    /// Writes an image of the entries, then frees the old image and the log before the new one.
+    /// Writes the pages that changed since the last checkpoint, then a header that names them.
     ///
     /// # Note
-    /// - Commits go on while it writes. The image has the commits made before it starts writing.
+    /// - Commits go on while it writes. It has the commits made before it starts writing.
     /// - The commits made before it are durable once it returns.
     /// - One checkpoint is written at a time. Another one waits for it to end.
-    /// - It writes nothing if there were no commits since the last image.
-    /// - The log before an image is only freed by a checkpoint or a close.
+    /// - It writes nothing if there were no commits since the last checkpoint.
+    /// - Then it frees the old blocks of the pages, and the log before it.
+    /// - The log before a checkpoint is only freed by a checkpoint or a close.
     ///
     /// # Errors
     /// - The error that failed the store.
-    /// - An I/O error if the image can't be written.
+    /// - An I/O error if the checkpoint can't be written.
     pub async fn checkpoint(&self) -> Result<(), Error> {
         let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
-        // The position comes before the snapshot, so every commit after the snapshot is after it.
+        // The position comes before the image, so every commit after the image is after it.
         let start: LogPosition = self.log.position();
-        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = self.store.entries();
-        if sequence == turn.header().sequence {
+        let latest: StoreHeader = turn.header();
+        let Some(image) = self.image(latest.sequence) else {
             return Ok(());
-        }
-        self.log.flush_to(sequence).await?;
-        let checkpoint: Checkpoint = self.write_next(&turn, start, sequence, &values).await?;
-        let old: Checkpoint = turn.replace(checkpoint);
-        self.log.free(&old.image);
+        };
+        let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
+        self.log.flush_to(image.version()).await?;
+        let header: StoreHeader = self.write_next(latest, start, &image).await?;
+        self.log.free(&pending.save(image));
+        turn.replace(header);
         self.log.trim(start);
         Ok(())
     }
 
-    /// Writes the checkpoint after the latest one of the `turn`.
+    /// Makes an image of the changed pages, unless there were no commits after the `latest` one.
     ///
     /// # Note
-    /// - Its image has the `values` as of the `sequence`, and takes free blocks of the file.
-    /// - Its header names the image, and the log from the `start` on.
+    /// - Its pages take free blocks of the file.
+    fn image(&self, latest: u64) -> Option<TreeImage> {
+        let tree: RwLockReadGuard<Tree> = self.store.read();
+        (tree.version() != latest).then(|| tree.image(|count| self.log.alloc(count)))
+    }
+
+    /// Writes the checkpoint of the `image` after the `latest` one.
+    ///
+    /// # Note
+    /// - Its header names the image's root page, and the log from the `start` on.
     async fn write_next(
         &self,
-        turn: &CheckpointTurn<'_>,
+        latest: StoreHeader,
         start: LogPosition,
-        sequence: u64,
-        values: &BTreeMap<Vec<u8>, Vec<u8>>,
-    ) -> Result<Checkpoint, Error> {
-        let latest: StoreHeader = turn.header();
+        image: &TreeImage,
+    ) -> Result<StoreHeader, Error> {
         let file: &StoreFile = self.log.file();
-        let image: Vec<BlockId> =
-            StoreImage::write(file, values, |count| self.log.alloc(count)).await?;
+        image.write(file).await?;
         let header: StoreHeader = StoreHeader {
             number: latest.number + 1,
-            sequence,
-            image: image[0],
+            sequence: image.version(),
+            root: image.root(),
             log: start,
             salt: latest.salt,
         };
         header.write(file).await?;
-        Ok(Checkpoint { header, image })
+        Ok(header)
     }
 
-    /// Writes an image of the `values` as of the `sequence`, then the header with the `number`.
+    /// Writes a checkpoint of the tree of the `store`, whose header has the `number`.
     ///
     /// # Note
-    /// - The header names the image and a new log. They take free blocks of the `allocator`.
-    /// - The image is synced before the header is written. Then the header is synced.
+    /// - Its pages and a new log take free blocks of the `allocator`.
+    /// - Its pages are synced before the header is written. Then the header is synced.
+    /// - The blocks that it frees go back to the `allocator`.
     async fn write_checkpoint(
         file: &StoreFile,
         allocator: &mut BlockAllocator,
+        store: &IndexStore<Tree>,
         number: u64,
-        sequence: u64,
-        values: &BTreeMap<Vec<u8>, Vec<u8>>,
-    ) -> Result<Checkpoint, Error> {
-        let image: Vec<BlockId> =
-            StoreImage::write(file, values, |count| allocator.alloc(count)).await?;
+    ) -> Result<StoreHeader, Error> {
+        let image: TreeImage = store.read().image(|count| allocator.alloc(count));
+        image.write(file).await?;
+        let (sequence, root): (u64, BlockId) = (image.version(), image.root());
         let header: StoreHeader =
-            Self::write_header(file, allocator, number, sequence, image[0]).await?;
-        Ok(Checkpoint { header, image })
+            Self::write_header(file, allocator, number, sequence, root).await?;
+        let free: Vec<BlockId> = store.write().save(image);
+        for block in free {
+            allocator.free_run(block.index()..block.index() + 1);
+        }
+        Ok(header)
     }
 
-    /// Writes the header with the `number`, which names the `image` as of the `sequence`.
+    /// Writes the header with the `number`, which names the `root` page as of the `sequence`.
     ///
     /// # Note
     /// - The header also names a new log, whose first segment takes free blocks of the `allocator`.
@@ -230,7 +236,7 @@ impl DiskStore {
         allocator: &mut BlockAllocator,
         number: u64,
         sequence: u64,
-        image: BlockId,
+        root: BlockId,
     ) -> Result<StoreHeader, Error> {
         let log: LogPosition = LogPosition {
             segment: allocator.alloc_run(LogSegment::BLOCKS),
@@ -240,7 +246,7 @@ impl DiskStore {
         let header: StoreHeader = StoreHeader {
             number,
             sequence,
-            image,
+            root,
             log,
             salt: LogRecord::new_salt()?,
         };
@@ -248,46 +254,30 @@ impl DiskStore {
         Ok(header)
     }
 
-    /// Writes the header of a new log for the `store`, after the `opened` checkpoint.
+    /// Writes a checkpoint of the `store` with a new log, after the `opened` one.
     ///
     /// # Note
-    /// - If the old log has commits after the image, it writes an image of the `store` first.
-    /// - Then it frees the old log's `segments`, with the old image if there is a new one.
+    /// - It only writes pages if the old log has commits after the opened checkpoint.
+    /// - Then it frees the old log's `segments`.
     async fn reopen(
         file: &StoreFile,
         allocator: &mut BlockAllocator,
         store: &IndexStore<Tree>,
-        opened: Checkpoint,
+        opened: StoreHeader,
         segments: &[BlockId],
-    ) -> Result<Checkpoint, Error> {
-        let number: u64 = opened.header.number + 1;
-        if store.sequence() == opened.header.sequence {
-            let (sequence, image): (u64, BlockId) = (opened.header.sequence, opened.header.image);
-            let header: StoreHeader =
-                Self::write_header(file, allocator, number, sequence, image).await?;
-            Self::free(file, allocator, &[], segments).await?;
-            return Ok(Checkpoint { header, ..opened });
-        }
-        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = store.entries();
-        let checkpoint: Checkpoint =
-            Self::write_checkpoint(file, allocator, number, sequence, &values).await?;
-        Self::free(file, allocator, &opened.image, segments).await?;
-        Ok(checkpoint)
+    ) -> Result<StoreHeader, Error> {
+        let number: u64 = opened.number + 1;
+        let header: StoreHeader = Self::write_checkpoint(file, allocator, store, number).await?;
+        Self::free(file, allocator, segments).await?;
+        Ok(header)
     }
 
-    /// Frees the blocks of an old `image` and the `segments` of an old log.
-    ///
-    /// # Note
-    /// - Then it cuts the free blocks at the end off the `file`.
+    /// Frees the `segments` of an old log, then cuts the free blocks at the end off the `file`.
     async fn free(
         file: &StoreFile,
         allocator: &mut BlockAllocator,
-        image: &[BlockId],
         segments: &[BlockId],
     ) -> Result<(), Error> {
-        for block in image {
-            allocator.free_run(block.index()..block.index() + 1);
-        }
         for segment in segments {
             allocator.free_run(LogSegment::run(*segment));
         }
@@ -301,26 +291,26 @@ impl DiskStore {
 impl DiskStore {
     //! Close
 
-    /// Makes every commit durable, writes an image of the entries, then closes the store's file.
+    /// Makes every commit durable, writes a checkpoint, then closes the store's file.
     ///
     /// # Note
-    /// - The image is only written if there were commits since the last one.
+    /// - The checkpoint is only written if there were commits since the last one.
     /// - The file is closed, and free for another store, even if this gives an error.
     ///
     /// # Errors
     /// - The error that failed the store, unless every commit was durable before it failed.
-    /// - An I/O error if the image can't be written.
+    /// - An I/O error if the checkpoint can't be written.
     pub async fn close(self) -> Result<(), Error> {
         self.log.sync().await?;
-        let latest: Checkpoint = self.checkpoints.into_latest();
-        if self.store.sequence() == latest.header.sequence {
+        let latest: StoreHeader = self.checkpoints.into_latest();
+        if self.store.sequence() == latest.sequence {
             return Ok(());
         }
-        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = self.store.entries();
         let (file, mut allocator, segments) = self.log.into_parts();
-        let number: u64 = latest.header.number + 1;
-        Self::write_checkpoint(&file, &mut allocator, number, sequence, &values).await?;
-        Self::free(&file, &mut allocator, &latest.image, &segments).await
+        let number: u64 = latest.number + 1;
+        let _: StoreHeader =
+            Self::write_checkpoint(&file, &mut allocator, &self.store, number).await?;
+        Self::free(&file, &mut allocator, &segments).await
     }
 }
 
@@ -427,8 +417,8 @@ mod tests {
     }
 
     #[test]
-    fn create_writes_a_header_and_an_image() {
-        let path: TempPath = TempPath::new("create_writes_a_header_and_an_image");
+    fn create_writes_a_header_and_a_root() {
+        let path: TempPath = TempPath::new("create_writes_a_header_and_a_root");
         let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
         let bytes: Vec<u8> = std::fs::read(path.path()).unwrap();
         assert_eq!(bytes.len(), 3 * BlockBuf::BLOCK_SIZE);
@@ -518,7 +508,7 @@ mod tests {
         let len: usize = blocks(&path);
         let store: DiskStore = open(&path).unwrap();
         assert_eq!((store.sequence(), entries(&store)), (8, before.clone()));
-        assert!(blocks(&path) > len, "the open writes an image");
+        assert!(blocks(&path) > len, "the open writes a checkpoint");
         drop(store);
         let store: DiskStore = open(&path).unwrap();
         assert_eq!((store.sequence(), entries(&store)), (8, before));
@@ -792,14 +782,14 @@ mod tests {
     }
 
     #[test]
-    fn open_a_broken_image() {
+    fn open_a_broken_root() {
         let file: FaultFile = FaultFile::new();
         let store: DiskStore =
             block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
         assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
-        let image: BlockId = store.header().image;
+        let root: BlockId = store.header().root;
         drop(store);
-        tear(&file, image, 100);
+        tear(&file, root, 100);
         let broken = block_on(DiskStore::open_in(StoreFile::Fault(file)));
         assert_eq!(kind(broken.unwrap_err()), Some(ErrorKind::InvalidData));
     }

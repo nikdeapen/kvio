@@ -1,4 +1,4 @@
-use crate::disk::{DiskStore, DiskTransaction, FaultFile, StoreFile};
+use crate::disk::{BlockFile, DiskStore, DiskTransaction, FaultFile, StoreFile};
 use crate::store::suite::{WakeFlag, block_on};
 use crate::transact::{Durability, Transaction};
 use crate::{Direction, Get, KeyValue, Scan, Set, Snapshot, Store};
@@ -89,8 +89,8 @@ fn failed_store_still_reads() {
 #[test]
 fn failed_checkpoint_keeps_the_store() {
     let test_cases: &[(&str, u64)] = &[
-        ("image write", 0),
-        ("image sync", 1),
+        ("page write", 0),
+        ("page sync", 1),
         ("header write", 2),
         ("header sync", 3),
     ];
@@ -112,6 +112,79 @@ fn failed_checkpoint_keeps_the_store() {
         let expected: [KeyValue; 3] = [entry(b"a", b"1"), entry(b"b", b"2"), entry(b"c", b"3")];
         assert_eq!(entries(&open(&file)), expected, "case: {name}");
     }
+}
+
+#[test]
+fn failed_checkpoints_free_their_blocks() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let mut lens: Vec<u64> = Vec::default();
+    for round in 0..20u8 {
+        assert_eq!(block_on(store.set(&[round], &[round; 3000])), Ok(()));
+        file.fail_from(file.ops() + 2);
+        assert_eq!(block_on(store.checkpoint()), Err(FaultFile::FAILED));
+        file.fail_from(u64::MAX);
+        assert_eq!(block_on(store.set(&[round], b"1")), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        lens.push(block_on(file.blocks()).unwrap());
+    }
+    assert!(
+        lens[10..].iter().all(|len| *len <= lens[9]),
+        "lens: {lens:?}"
+    );
+}
+
+/// Polls the `future` once, and checks that it's pending.
+fn poll_pending<F: Future>(future: Pin<&mut F>) {
+    let mut context: Context = Context::from_waker(Waker::noop());
+    assert!(future.poll(&mut context).is_pending());
+}
+
+#[test]
+fn dropped_checkpoint_keeps_the_store() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    file.stall_writes(true);
+    poll_pending(pin!(store.checkpoint()));
+    file.stall_writes(false);
+    assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    drop(store);
+    assert_eq!(
+        entries(&open(&file)),
+        [entry(b"a", b"1"), entry(b"b", b"2")]
+    );
+}
+
+/// Checks that a commit made while a checkpoint writes is in the next checkpoint.
+///
+/// # Note
+/// - The checkpoint makes its image, then waits for the flush of a commit that stalls.
+/// - A commit is made while it waits. Then the stalled one is dropped, and the checkpoint goes on.
+#[test]
+fn commits_go_on_during_a_checkpoint() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    file.stall_writes(true);
+    let mut stalled: Pin<Box<_>> = Box::pin(begin_set(&store, b"a").commit());
+    poll_pending(stalled.as_mut());
+    {
+        let mut checkpoint = pin!(store.checkpoint());
+        poll_pending(checkpoint.as_mut());
+        let deferred = begin_set(&store, b"b").commit_with_durability(Durability::Deferred);
+        assert_eq!(block_on(deferred), Ok(2));
+        drop(stalled);
+        file.stall_writes(false);
+        assert_eq!(block_on(checkpoint), Ok(()));
+    }
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    let ops: u64 = file.ops();
+    drop(store);
+    assert_eq!(file.ops(), ops, "the drop writes nothing");
+    let store: DiskStore = open(&file);
+    assert_eq!(store.sequence(), 2);
+    assert_eq!(entries(&store), [entry(b"a", b"1"), entry(b"b", b"1")]);
 }
 
 #[test]

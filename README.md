@@ -110,7 +110,7 @@ async fn usage() -> Result<(), Error> {
     transaction.set(b"plum", b"purple").await?;
     transaction.commit_with_durability(Durability::Deferred).await?;
 
-    // A checkpoint writes an image while commits go on, and frees the log before it.
+    // A checkpoint writes the changed pages while commits go on, and frees the log before them.
     store.checkpoint().await?;
     store.close().await?;
 
