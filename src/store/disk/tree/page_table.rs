@@ -84,12 +84,13 @@ impl PageTable {
         self.clock
     }
 
-    /// Gets the number of retired blocks.
-    pub(crate) fn retired(&self) -> usize {
-        self.retired.len()
+    /// Gets the retired blocks, oldest first.
+    pub(crate) fn retired(&self) -> &[BlockId] {
+        &self.retired
     }
 
     /// Gets the blocks that the table holds: its pages' blocks, and the retired ones.
+    #[cfg(test)]
     pub(crate) fn held_blocks(&self) -> Vec<BlockId> {
         let pages = self.slots.iter().flat_map(|slot| slot.blocks.iter());
         pages.chain(&self.retired).copied().collect()
@@ -172,8 +173,7 @@ impl PageTable {
 impl PageTable {
     //! Saves
 
-    /// Gives the page with the `id` the `blocks` of the copy of it from the `time`, once the copy's
-    /// checkpoint is on disk.
+    /// Gives the page with the `id` the `blocks` of its copy as of the `time`, once it's on disk.
     ///
     /// # Note
     /// - A page that changed after the `time` stays changed.
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(table.save(saved, time, blocks(&[7])), []);
         assert_eq!(table.save(changed, time, blocks(&[8])), []);
         assert!(table.is_changed(changed));
-        assert_eq!(table.retired(), 3);
+        assert_eq!(table.retired().len(), 3);
         assert_eq!(table.take_retired(2), blocks(&[2, 7]));
         assert_eq!(table.take_retired(1), blocks(&[8]));
     }

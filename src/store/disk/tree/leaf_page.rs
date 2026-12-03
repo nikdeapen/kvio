@@ -38,6 +38,7 @@ impl LeafPage {
     }
 
     /// Gets the runs of the large values that a checkpoint wrote.
+    #[cfg(test)]
     pub(crate) fn runs(&self) -> impl Iterator<Item = ValueRun> {
         self.entries.iter().flat_map(LeafEntry::runs)
     }

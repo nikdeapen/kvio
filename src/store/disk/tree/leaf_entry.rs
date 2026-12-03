@@ -109,6 +109,7 @@ impl LeafEntry {
     }
 
     /// Gets the runs of the large values that a checkpoint wrote.
+    #[cfg(test)]
     pub(crate) fn runs(&self) -> impl Iterator<Item = ValueRun> {
         self.versions.iter().filter_map(|version| version.run)
     }

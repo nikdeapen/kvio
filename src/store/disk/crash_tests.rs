@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockBuf, BlockChain, BlockFile, BlockId, DiskStore, DiskTransaction, FaultFile, LogRecord,
-    LogSegment, MemoryFile, Page, StoreFile, StoreHeader,
+    BlockBuf, BlockChain, BlockFile, BlockId, DiskStore, DiskTransaction, FaultFile, FreeMap,
+    LogRecord, LogSegment, MemoryFile, Page, StoreFile, StoreHeader, Tree,
 };
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
@@ -53,9 +53,24 @@ fn entries(store: &DiskStore) -> Vec<KeyValue> {
     block_on(store.scan(start, end, Direction::Forward, usize::MAX)).unwrap()
 }
 
-/// Opens the store in the `file`.
+/// Opens the store in the `file`, once its map of the free blocks checks out.
 fn open(file: &FaultFile) -> Result<DiskStore, Error> {
+    check_map(file);
     block_on(DiskStore::open_in(StoreFile::Fault(file.clone())))
+}
+
+/// Checks that the map of the free blocks of the `file` has each block that its tree doesn't.
+///
+/// # Note
+/// - A file without a header has nothing to check.
+fn check_map(file: &FaultFile) {
+    let Ok(header) = block_on(StoreHeader::read(file)) else {
+        return;
+    };
+    let (map, _): (FreeMap, Vec<BlockId>) = block_on(FreeMap::read(file, header.map)).unwrap();
+    let read = Tree::read(file, header.root, header.sequence, Vec::default());
+    let tree: Tree = block_on(read).unwrap();
+    map.assert_partition(tree.held_blocks());
 }
 
 /// Writes the keys of the commit with the `number` in the `transaction`.
@@ -396,7 +411,8 @@ fn across_segments_starts_and_crosses_segments() {
     let read = |block: u64| -> BlockBuf {
         block_on(file.read(BlockId::new(block), BlockBuf::new(1))).unwrap()
     };
-    let first: u64 = StoreHeader::END + 1;
+    // The first segment comes after the root page and the map.
+    let first: u64 = StoreHeader::END + 2;
     let segments: [(u64, u64); 3] = [
         (1, first + LogSegment::BLOCKS),
         (2, first + 2 * LogSegment::BLOCKS),
@@ -430,5 +446,6 @@ fn block_value_fills_a_block() {
     assert_eq!(block_on(store.set(b"k", &[1; BLOCK_VALUE])), Ok(()));
     assert_eq!(block_on(store.set(b"k", &[1; BLOCK_VALUE + 1])), Ok(()));
     let blocks: u64 = block_on(file.blocks()).unwrap();
-    assert_eq!(blocks, StoreHeader::END + 1 + 1 + 1 + 2);
+    // The root page and the map, the segment's header, then the records of each commit.
+    assert_eq!(blocks, StoreHeader::END + 2 + 1 + 1 + 2);
 }

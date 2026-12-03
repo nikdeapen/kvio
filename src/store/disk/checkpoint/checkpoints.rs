@@ -126,6 +126,7 @@ mod tests {
             number,
             sequence: number,
             root: BlockId::new(2),
+            map: BlockId::new(3),
             log: LogPosition {
                 segment: BlockId::new(3),
                 block: 0,

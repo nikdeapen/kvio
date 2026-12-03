@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockAllocator, BlockBuf, BlockFile, BlockId, LogPosition, LogReader, LogRecord, LogSegment,
-    Waiters,
+    BlockAllocator, BlockBuf, BlockFile, BlockId, FreeMap, LogPosition, LogReader, LogRecord,
+    LogSegment, Waiters,
 };
 use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
@@ -328,6 +328,23 @@ impl<F: BlockFile> Log<F> {
         }
     }
 
+    /// Makes the map of the file's blocks that are free once the `freed` ones are.
+    ///
+    /// # Note
+    /// - The blocks of the log's segments are free in it.
+    ///
+    /// # Panics
+    /// - If one of the `freed` blocks isn't in use.
+    pub(crate) fn free_map(&self, freed: &[BlockId]) -> FreeMap {
+        let state: MutexGuard<LogState> = self.state();
+        let segments = state
+            .segments
+            .iter()
+            .map(|segment| LogSegment::run(*segment));
+        let freed = freed.iter().map(|block| block.index()..block.index() + 1);
+        state.allocator.free_map(freed.chain(segments))
+    }
+
     /// Trims the segments before the one of the `start` off the log, and frees them.
     ///
     /// # Panics
@@ -630,6 +647,18 @@ mod tests {
         let (_, allocator, segments) = log.into_parts();
         assert_eq!(indexes(&segments), [1, 257]);
         assert_eq!(allocator.len(), 513);
+    }
+
+    #[test]
+    fn free_map_frees_the_segments() {
+        let path: TempPath = TempPath::new("free_map_frees_the_segments");
+        let log: Log<StdFile> = new_log(&path);
+        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
+        assert_eq!(block_on(log.sync()), Ok(()));
+        let first: BlockId = log.alloc_run(2);
+        let map: FreeMap = log.free_map(&[first]);
+        assert_eq!(map.len(), 515);
+        assert_eq!(map.blocks(), BlockId::new(1).run(513));
     }
 
     #[test]

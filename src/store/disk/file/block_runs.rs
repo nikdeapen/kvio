@@ -14,8 +14,12 @@ pub(crate) struct BlockRuns {
 impl BlockRuns {
     //! Properties
 
+    /// Gets the number of runs.
+    pub(crate) fn len(&self) -> usize {
+        self.runs.len()
+    }
+
     /// Gets the runs in rising order.
-    #[cfg(test)]
     pub(crate) fn runs(&self) -> impl Iterator<Item = Range<u64>> + '_ {
         self.runs.iter().map(|(start, end)| *start..*end)
     }

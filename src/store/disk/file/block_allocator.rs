@@ -1,4 +1,4 @@
-use crate::disk::{BlockId, BlockRuns};
+use crate::disk::{BlockId, BlockRuns, FreeMap};
 use std::ops::Range;
 
 /// The allocator of the blocks of a store's file.
@@ -27,21 +27,27 @@ impl BlockAllocator {
         }
     }
 
-    /// Creates the [BlockAllocator] for a file whose blocks before the `start` are in use.
+    /// Creates the [BlockAllocator] for a file whose free blocks are the `map`'s, but the `held`.
     ///
     /// # Note
-    /// - Past the `start`, only the blocks of the `held` runs are in use.
-    pub(crate) fn with_held(start: u64, held: impl IntoIterator<Item = Range<u64>>) -> Self {
-        let held: Vec<Range<u64>> = held.into_iter().collect();
-        let len: u64 = held.iter().map(|run| run.end).fold(start, u64::max);
-        let mut free: BlockRuns = BlockRuns::default();
-        if start < len {
-            free.insert(start..len);
-        }
+    /// - A held run can end past the map's length. Then the file grows to the run's end.
+    /// - The blocks between the map's length and a held run past it are free.
+    pub(crate) fn from_map(map: FreeMap, held: impl IntoIterator<Item = Range<u64>>) -> Self {
+        let (len, free): (u64, BlockRuns) = map.into_parts();
+        let mut allocator: Self = Self { len, free };
         for run in held {
-            free.remove(run);
+            allocator.hold(run);
         }
-        Self { len, free }
+        allocator
+    }
+
+    /// Takes the blocks of the `run` out of the free ones, and grows the file to hold them.
+    fn hold(&mut self, run: Range<u64>) {
+        if run.end > self.len {
+            self.free.insert(self.len..run.end);
+            self.len = run.end;
+        }
+        self.free.remove(run);
     }
 }
 
@@ -51,6 +57,20 @@ impl BlockAllocator {
     /// Gets the block after the last block in use.
     pub(crate) fn len(&self) -> u64 {
         self.len
+    }
+
+    /// Makes the map of the blocks that are free once the `freed` runs are.
+    ///
+    /// # Panics
+    /// - If a freed block is free now, or past the length.
+    pub(crate) fn free_map(&self, freed: impl IntoIterator<Item = Range<u64>>) -> FreeMap {
+        let mut free: BlockRuns = self.free.clone();
+        for run in freed {
+            debug_assert!(run.end <= self.len);
+
+            free.insert(run);
+        }
+        FreeMap::new(self.len, free)
     }
 
     /// Gets the free runs, each as its first block and the block after it.
@@ -109,6 +129,7 @@ impl BlockAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::iter;
 
     /// A run, as its first block and the block after it.
     type Run = (u64, u64);
@@ -143,16 +164,33 @@ mod tests {
     }
 
     #[test]
-    fn with_held() {
+    fn free_map_adds_the_freed_runs() {
+        let mut allocator: BlockAllocator = BlockAllocator::new(20);
+        allocator.free_run(2..4);
+        allocator.free_run(9..10);
+        let map: FreeMap = allocator.free_map([4..6, 15..20]);
+        let free: BlockRuns = allocator.free_map(iter::once(4..6)).into_parts().1;
+        assert_eq!(map.len(), 15);
+        assert_eq!(free.runs().collect::<Vec<Range<u64>>>(), [2..6, 9..10]);
+        assert_eq!(allocator.free(), [(2, 4), (9, 10)]);
+    }
+
+    #[test]
+    fn from_map() {
         let test_cases: &[(&[Run], u64, &[Run])] = &[
-            (&[], 2, &[]),
-            (&[(2, 5)], 5, &[]),
-            (&[(4, 5), (9, 12)], 12, &[(2, 4), (5, 9)]),
-            (&[(9, 12), (4, 5), (10, 11)], 12, &[(2, 4), (5, 9)]),
+            (&[], 12, &[(2, 4), (5, 9)]),
+            (&[(2, 4)], 12, &[(5, 9)]),
+            (&[(6, 7), (3, 4)], 12, &[(2, 3), (5, 6), (7, 9)]),
+            (&[(14, 15)], 15, &[(2, 4), (5, 9), (12, 14)]),
+            (&[(12, 15), (20, 21)], 21, &[(2, 4), (5, 9), (15, 20)]),
         ];
         for (held, len, free) in test_cases {
+            let mut runs: BlockRuns = BlockRuns::default();
+            runs.insert(2..4);
+            runs.insert(5..9);
+            let map: FreeMap = FreeMap::new(12, runs);
             let runs = held.iter().map(|(start, end)| *start..*end);
-            let allocator: BlockAllocator = BlockAllocator::with_held(2, runs);
+            let allocator: BlockAllocator = BlockAllocator::from_map(map, runs);
             let expected: (u64, Vec<Run>) = (*len, free.to_vec());
             assert_eq!(
                 (allocator.len(), allocator.free()),

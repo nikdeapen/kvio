@@ -1,7 +1,7 @@
 use crate::disk::{
     BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskSnapshot, DiskTransaction,
-    Log, LogPosition, LogRecord, LogSegment, PendingImage, StdFile, StoreFile, StoreHeader, Tree,
-    TreeImage,
+    FreeMap, Log, LogPosition, LogRecord, LogSegment, PendingImage, StdFile, StoreFile,
+    StoreHeader, Tree, TreeImage,
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexStore, KeyRange, KeyWrites, Store};
@@ -15,7 +15,8 @@ use std::sync::RwLockReadGuard;
 /// - The file holds the pages of a tree of the entries, and a log of the commits after the tree.
 /// - A value over a quarter of a block has blocks of its own, which later checkpoints reuse.
 /// - A commit appends its writes to the log.
-/// - A checkpoint writes the changed pages while commits go on. Then the log before it is freed.
+/// - A checkpoint writes the changed pages and a map of the free blocks while commits go on.
+/// - Then the log before the checkpoint is freed.
 /// - Closing the store writes a checkpoint. So does opening it, if its log has commits.
 /// - The new pages and log take free blocks of the file. The old ones are freed after them.
 /// - The file grows when too few blocks are free, and shrinks when a close or open frees its end.
@@ -49,7 +50,8 @@ impl DiskStore {
     pub(crate) async fn create_in(file: StoreFile) -> Result<Self, Error> {
         let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
         let store: IndexStore<Tree> = IndexStore::default();
-        let header: StoreHeader = Self::write_checkpoint(&file, &mut allocator, &store, 0).await?;
+        let header: StoreHeader =
+            Self::write_checkpoint(&file, &mut allocator, &store, 0, &[]).await?;
         Ok(Self::from_parts(store, file, allocator, header))
     }
 
@@ -59,7 +61,7 @@ impl DiskStore {
     /// - A crash can cut the log short. Then the commits before the cut are kept, and no others.
     ///
     /// # Errors
-    /// - An I/O error with `InvalidData` if a page of the file's tree isn't whole.
+    /// - An I/O error with `InvalidData` if a page of the file's tree or its map isn't whole.
     /// - [Error::FileInUse] if the file is open in another store.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -70,16 +72,17 @@ impl DiskStore {
     /// Opens the [DiskStore] in the `file`, with the entries of its tree and log.
     ///
     /// # Errors
-    /// - An I/O error with `InvalidData` if a page of the file's tree isn't whole.
+    /// - An I/O error with `InvalidData` if a page of the file's tree or its map isn't whole.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
         let opened: StoreHeader = StoreHeader::read(&file).await?;
-        let tree: Tree = Tree::read(&file, opened.root, opened.sequence).await?;
-        let pages: Vec<BlockId> = tree.held_blocks();
+        let (map, map_blocks): (FreeMap, Vec<BlockId>) = FreeMap::read(&file, opened.map).await?;
+        let tree: Tree =
+            Tree::read(&file, opened.root, opened.sequence, map_blocks.clone()).await?;
         let store: IndexStore<Tree> = IndexStore::new(tree);
         let segments: Vec<BlockId> = Self::replay(&file, opened, &store).await?;
-        let mut allocator: BlockAllocator =
-            BlockAllocator::with_held(StoreHeader::END, Self::held(&pages, &segments));
+        let held: Vec<Range<u64>> = Self::held(&map_blocks, &segments);
+        let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
         let header: StoreHeader =
             Self::reopen(&file, &mut allocator, &store, opened, &segments).await?;
         Ok(Self::from_parts(store, file, allocator, header))
@@ -130,11 +133,11 @@ impl DiskStore {
         }
     }
 
-    /// Gets the runs of blocks that the tree's `pages` and the log's `segments` hold.
-    fn held(pages: &[BlockId], segments: &[BlockId]) -> Vec<Range<u64>> {
-        let pages = pages.iter().map(|block| block.index()..block.index() + 1);
+    /// Gets the runs of blocks that the `map` of the free blocks and the log's `segments` hold.
+    fn held(map: &[BlockId], segments: &[BlockId]) -> Vec<Range<u64>> {
+        let map = map.iter().map(|block| block.index()..block.index() + 1);
         let log = segments.iter().map(|segment| LogSegment::run(*segment));
-        pages.chain(log).collect()
+        map.chain(log).collect()
     }
 }
 
@@ -174,10 +177,16 @@ impl DiskStore {
     /// Makes an image of the changed pages, unless there were no commits after the `latest` one.
     ///
     /// # Note
-    /// - Its pages take free blocks of the file.
+    /// - Its pages take free blocks of the file. So does its map of the free blocks.
     fn image(&self, latest: u64) -> Option<TreeImage> {
         let tree: RwLockReadGuard<Tree> = self.store.read();
-        (tree.version() != latest).then(|| tree.image(|count| self.log.alloc_run(count)))
+        if tree.version() == latest {
+            return None;
+        }
+        let mut image: TreeImage = tree.image(|count| self.log.alloc_run(count));
+        let map: FreeMap = self.log.free_map(image.freed());
+        image.add_map(&map, |count| self.log.alloc_run(count));
+        Some(image)
     }
 
     /// Writes the checkpoint of the `image` after the `latest` one.
@@ -196,6 +205,7 @@ impl DiskStore {
             number: latest.number + 1,
             sequence: image.version(),
             root: image.root(),
+            map: image.map(),
             log: start,
             salt: latest.salt,
         };
@@ -206,7 +216,8 @@ impl DiskStore {
     /// Writes a checkpoint of the tree of the `store`, whose header has the `number`.
     ///
     /// # Note
-    /// - Its pages and a new log take free blocks of the `allocator`.
+    /// - Its pages, its map of the free blocks and a new log take free blocks of the `allocator`.
+    /// - The old log's `segments` are free in its map. Free them once it returns.
     /// - Its pages are synced before the header is written. Then the header is synced.
     /// - The blocks that it frees go back to the `allocator`.
     async fn write_checkpoint(
@@ -214,12 +225,11 @@ impl DiskStore {
         allocator: &mut BlockAllocator,
         store: &IndexStore<Tree>,
         number: u64,
+        segments: &[BlockId],
     ) -> Result<StoreHeader, Error> {
-        let image: TreeImage = store.read().image(|count| allocator.alloc_run(count));
+        let image: TreeImage = Self::image_with_map(allocator, store, segments);
         image.write(file).await?;
-        let (sequence, root): (u64, BlockId) = (image.version(), image.root());
-        let header: StoreHeader =
-            Self::write_header(file, allocator, number, sequence, root).await?;
+        let header: StoreHeader = Self::write_header(file, allocator, number, &image).await?;
         let free: Vec<BlockId> = store.write().save(image);
         for block in free {
             allocator.free_run(block.index()..block.index() + 1);
@@ -227,7 +237,28 @@ impl DiskStore {
         Ok(header)
     }
 
-    /// Writes the header with the `number`, which names the `root` page as of the `sequence`.
+    /// Makes an image of the changed pages of the tree of the `store`, with a map of free blocks.
+    ///
+    /// # Note
+    /// - Its pages and its map take free blocks of the `allocator`.
+    /// - The old log's `segments` are free in the map.
+    fn image_with_map(
+        allocator: &mut BlockAllocator,
+        store: &IndexStore<Tree>,
+        segments: &[BlockId],
+    ) -> TreeImage {
+        let mut image: TreeImage = store.read().image(|count| allocator.alloc_run(count));
+        let freed = image
+            .freed()
+            .iter()
+            .map(|block| block.index()..block.index() + 1);
+        let log = segments.iter().map(|segment| LogSegment::run(*segment));
+        let map: FreeMap = allocator.free_map(freed.chain(log));
+        image.add_map(&map, |count| allocator.alloc_run(count));
+        image
+    }
+
+    /// Writes the header with the `number`, which names the root page and the map of the `image`.
     ///
     /// # Note
     /// - The header also names a new log, whose first segment takes free blocks of the `allocator`.
@@ -236,18 +267,18 @@ impl DiskStore {
         file: &StoreFile,
         allocator: &mut BlockAllocator,
         number: u64,
-        sequence: u64,
-        root: BlockId,
+        image: &TreeImage,
     ) -> Result<StoreHeader, Error> {
         let log: LogPosition = LogPosition {
             segment: allocator.alloc_run(LogSegment::BLOCKS),
             block: 0,
-            sequence,
+            sequence: image.version(),
         };
         let header: StoreHeader = StoreHeader {
             number,
-            sequence,
-            root,
+            sequence: image.version(),
+            root: image.root(),
+            map: image.map(),
             log,
             salt: LogRecord::new_salt()?,
         };
@@ -268,7 +299,8 @@ impl DiskStore {
         segments: &[BlockId],
     ) -> Result<StoreHeader, Error> {
         let number: u64 = opened.number + 1;
-        let header: StoreHeader = Self::write_checkpoint(file, allocator, store, number).await?;
+        let header: StoreHeader =
+            Self::write_checkpoint(file, allocator, store, number, segments).await?;
         Self::free(file, allocator, segments).await?;
         Ok(header)
     }
@@ -310,7 +342,7 @@ impl DiskStore {
         let (file, mut allocator, segments) = self.log.into_parts();
         let number: u64 = latest.number + 1;
         let _: StoreHeader =
-            Self::write_checkpoint(&file, &mut allocator, &self.store, number).await?;
+            Self::write_checkpoint(&file, &mut allocator, &self.store, number, &segments).await?;
         Self::free(&file, &mut allocator, &segments).await
     }
 }
@@ -418,14 +450,17 @@ mod tests {
     }
 
     #[test]
-    fn create_writes_a_header_and_a_root() {
-        let path: TempPath = TempPath::new("create_writes_a_header_and_a_root");
+    fn create_writes_a_header_a_root_and_a_map() {
+        let path: TempPath = TempPath::new("create_writes_a_header_a_root_and_a_map");
         let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
         let bytes: Vec<u8> = std::fs::read(path.path()).unwrap();
-        assert_eq!(bytes.len(), 3 * BlockBuf::BLOCK_SIZE);
+        assert_eq!(bytes.len(), 4 * BlockBuf::BLOCK_SIZE);
         assert_eq!(&bytes[..4], b"kvio");
-        assert_eq!(&bytes[2 * BlockBuf::BLOCK_SIZE + 4..][..4], b"kvch");
-        drop(store);
+        for block in [2, 3] {
+            let mark: &[u8] = &bytes[block * BlockBuf::BLOCK_SIZE + 4..][..4];
+            assert_eq!(mark, b"kvch", "block: {block}");
+        }
+        assert_eq!(store.header().map, BlockId::new(3));
     }
 
     #[test]
@@ -433,7 +468,7 @@ mod tests {
         let path: TempPath = TempPath::new("immediate_commit_is_logged");
         let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
         assert_eq!(block_on(store.set(b"key", b"value")), Ok(()));
-        assert_eq!(blocks(&path), 5);
+        assert_eq!(blocks(&path), 6);
     }
 
     #[test]
@@ -443,9 +478,9 @@ mod tests {
         let transaction: DiskTransaction<'_> = store.begin();
         assert_eq!(block_on(transaction.set(b"key", b"value")), Ok(()));
         assert!(block_on(transaction.commit_with_durability(Durability::Deferred)).is_ok());
-        assert_eq!(blocks(&path), 3);
+        assert_eq!(blocks(&path), 4);
         assert_eq!(block_on(store.sync()), Ok(()));
-        assert_eq!(blocks(&path), 5);
+        assert_eq!(blocks(&path), 6);
     }
 
     #[test]
@@ -457,7 +492,7 @@ mod tests {
         assert!(block_on(transaction.commit_with_durability(Durability::Deferred)).is_ok());
         let empty: DiskTransaction<'_> = store.begin();
         assert!(block_on(empty.commit()).is_ok());
-        assert_eq!(blocks(&path), 3);
+        assert_eq!(blocks(&path), 4);
     }
 
     #[test]
@@ -533,8 +568,8 @@ mod tests {
     }
 
     #[test]
-    fn reopen_without_commits_keeps_the_file_len() {
-        let path: TempPath = TempPath::new("reopen_without_commits_keeps_the_file_len");
+    fn reopen_without_commits_doesnt_grow_the_file() {
+        let path: TempPath = TempPath::new("reopen_without_commits_doesnt_grow_the_file");
         let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
         assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
         assert_eq!(block_on(store.close()), Ok(()));
@@ -545,7 +580,11 @@ mod tests {
                 assert_eq!(block_on(store.close()), Ok(()));
             }
         }
-        assert_eq!(blocks(&path), len);
+        assert!(
+            blocks(&path) <= len,
+            "len: {}, before: {len}",
+            blocks(&path)
+        );
         let store: DiskStore = open(&path).unwrap();
         assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
         drop(store);
@@ -821,6 +860,20 @@ mod tests {
             panic!("the root isn't a leaf");
         };
         leaf.runs().next().unwrap()
+    }
+
+    #[test]
+    fn open_a_broken_map() {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+        assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        let map: BlockId = store.header().map;
+        drop(store);
+        tear(&file, map, 30);
+        let broken = block_on(DiskStore::open_in(StoreFile::Fault(file)));
+        assert_eq!(kind(broken.unwrap_err()), Some(ErrorKind::InvalidData));
     }
 
     #[test]
