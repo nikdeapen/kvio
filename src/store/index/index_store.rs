@@ -1,6 +1,7 @@
 use crate::transact::Isolation;
-use crate::{Direction, Index, IndexTransaction, KeyRange, KeyWrites};
+use crate::{Direction, Error, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -11,6 +12,9 @@ pub(crate) struct IndexStore<I> {
     index: RwLock<I>,
     savepoints: AtomicU64,
 }
+
+/// The ranges and keys of a commit that is yet to be applied.
+type Pending = Option<(Vec<KeyRange>, KeyWrites)>;
 
 impl<I: Index> IndexStore<I> {
     //! Construction
@@ -45,25 +49,69 @@ impl<I: Index> IndexStore<I> {
     pub(crate) fn sequence(&self) -> u64 {
         self.read().version()
     }
+}
+
+impl<I: Index<Missing = Infallible>> IndexStore<I> {
+    //! Copies
 
     /// Gets the sequence number of the last commit, with a copy of every key and its value.
     pub(crate) fn entries(&self) -> (u64, BTreeMap<Vec<u8>, Vec<u8>>) {
         let index: RwLockReadGuard<I> = self.read();
-        let entries: BTreeMap<Vec<u8>, Vec<u8>> = index
-            .range(Bound::Unbounded, Bound::Unbounded, Direction::Forward)
-            .map(|(key, entry)| (key.to_vec(), entry.value.to_vec()))
+        let entries = index.range(Bound::Unbounded, Bound::Unbounded, Direction::Forward);
+        let entries: BTreeMap<Vec<u8>, Vec<u8>> = entries
+            .map(|Ok((key, entry))| (key.to_vec(), entry.value.to_vec()))
             .collect();
         (index.version(), entries)
     }
 }
 
 impl<I: Index> IndexStore<I> {
+    //! Loads
+
+    /// Loads the `missing` part of the index from the `file`, and adds it.
+    ///
+    /// # Errors
+    /// - The error of the load.
+    pub(crate) async fn load(&self, file: &I::File, missing: I::Missing) -> Result<(), Error> {
+        let loaded: I::Loaded = I::load(file, missing).await?;
+        self.write().add_loaded(loaded);
+        Ok(())
+    }
+
+    /// Makes the `attempt` again until it doesn't stop at a missing part of the index.
+    ///
+    /// # Note
+    /// - Each missing part is loaded from the `file` before the next attempt.
+    ///
+    /// # Errors
+    /// - The error that the attempt failed with, or that a load failed with.
+    pub(crate) async fn retry<T>(
+        &self,
+        file: &I::File,
+        mut attempt: impl FnMut() -> Result<T, ReadStop<I::Missing>>,
+    ) -> Result<T, Error> {
+        loop {
+            let missing: I::Missing = match attempt() {
+                Ok(value) => return Ok(value),
+                Err(ReadStop::Failed(error)) => return Err(error),
+                Err(ReadStop::Missing(missing)) => missing,
+            };
+            self.load(file, missing).await?;
+        }
+    }
+}
+
+impl<I: Index> IndexStore<I> {
     //! Transactions
 
-    /// Begins a transaction with the `isolation`.
-    pub(crate) fn begin(&self, isolation: Isolation) -> IndexTransaction<'_, I> {
+    /// Begins a transaction with the `isolation`, which loads the parts it needs from the `file`.
+    pub(crate) fn begin<'a>(
+        &'a self,
+        isolation: Isolation,
+        file: &'a I::File,
+    ) -> IndexTransaction<'a, I> {
         match isolation {
-            Isolation::Serializable => IndexTransaction::new(self, isolation),
+            Isolation::Serializable => IndexTransaction::new(self, isolation, file),
         }
     }
 
@@ -80,10 +128,43 @@ impl<I: Index> IndexStore<I> {
     ///
     /// # Note
     /// - It is for a store that replays the commits of its log.
+    /// - It loads the parts that the commit needs from the `file` first.
+    ///
+    /// # Errors
+    /// - The error of a load.
     ///
     /// # Panics
     /// - If the `sequence` isn't the one after the last commit.
-    pub(crate) fn replay(&self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
-        self.write().apply(sequence, ranges, keys);
+    pub(crate) async fn replay(
+        &self,
+        file: &I::File,
+        sequence: u64,
+        ranges: Vec<KeyRange>,
+        keys: KeyWrites,
+    ) -> Result<(), Error> {
+        let mut pending: Pending = Some((ranges, keys));
+        self.retry(file, || self.apply_loaded(sequence, &mut pending))
+            .await
+    }
+
+    /// Applies the `pending` commit at the `sequence` number, if the index has the parts it needs.
+    ///
+    /// # Errors
+    /// - [ReadStop::Missing] with a part that the commit needs, which is yet to be loaded.
+    fn apply_loaded(
+        &self,
+        sequence: u64,
+        pending: &mut Pending,
+    ) -> Result<(), ReadStop<I::Missing>> {
+        let mut index: RwLockWriteGuard<I> = self.write();
+        if let Some((ranges, keys)) = pending.as_ref()
+            && let Some(missing) = index.missing(ranges, keys.keys().map(Vec::as_slice))
+        {
+            return Err(ReadStop::Missing(missing));
+        }
+        if let Some((ranges, keys)) = pending.take() {
+            index.apply(sequence, ranges, keys);
+        }
+        Ok(())
     }
 }

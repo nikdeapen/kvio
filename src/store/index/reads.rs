@@ -1,4 +1,4 @@
-use crate::{Direction, Error, Index};
+use crate::{Direction, Error, Index, IndexEntry, ReadStop};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -59,21 +59,36 @@ impl Reads {
     ///
     /// # Errors
     /// - [Error::Conflict] if a commit since changed a key or range that was read.
-    pub(super) fn validate<I: Index>(&self, version: u64, index: &I) -> Result<(), Error> {
-        if version == index.version() || self.is_match(index) {
+    /// - [ReadStop::Missing] with a part of the index that a read is in, if it's yet to be loaded.
+    pub(super) fn validate<I: Index>(
+        &self,
+        version: u64,
+        index: &I,
+    ) -> Result<(), ReadStop<I::Missing>> {
+        if version == index.version() || self.is_match(index).map_err(ReadStop::Missing)? {
             Ok(())
         } else {
-            Err(Error::Conflict)
+            Err(ReadStop::Failed(Error::Conflict))
         }
     }
 
     /// Checks whether the reads still match the `index`.
-    fn is_match<I: Index>(&self, index: &I) -> bool {
-        let keys_match: bool = self
-            .keys
-            .iter()
-            .all(|(key, version)| index.get(key).map(|entry| entry.version) == *version);
-        keys_match && self.ranges.iter().all(|range| range.is_match(index))
+    ///
+    /// # Errors
+    /// - A part of the index that a read is in, if it's yet to be loaded.
+    fn is_match<I: Index>(&self, index: &I) -> Result<bool, I::Missing> {
+        for (key, version) in &self.keys {
+            let entry: Option<IndexEntry> = index.get(key)?;
+            if entry.map(|entry| entry.version) != *version {
+                return Ok(false);
+            }
+        }
+        for range in &self.ranges {
+            if !range.is_match(index)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -81,16 +96,21 @@ impl RangeRead {
     //! Validation
 
     /// Checks whether the range still has the same entries in the `index`.
-    fn is_match<I: Index>(&self, index: &I) -> bool {
+    ///
+    /// # Errors
+    /// - A part of the index that the range is in, if it's yet to be loaded.
+    fn is_match<I: Index>(&self, index: &I) -> Result<bool, I::Missing> {
         let start: Bound<&[u8]> = self.start.as_ref().map(Vec::as_slice);
         let end: Bound<&[u8]> = self.end.as_ref().map(Vec::as_slice);
-        let seen = self
-            .entries
-            .iter()
-            .map(|(key, version)| (key.as_slice(), *version));
-        index
-            .range(start, end, Direction::Forward)
-            .map(|(key, entry)| (key, entry.version))
-            .eq(seen)
+        let mut seen = self.entries.iter();
+        for found in index.range(start, end, Direction::Forward) {
+            let (key, entry): (&[u8], IndexEntry) = found?;
+            let is_seen =
+                |(seen, version): &(Vec<u8>, u64)| seen == key && *version == entry.version;
+            if !seen.next().is_some_and(is_seen) {
+                return Ok(false);
+            }
+        }
+        Ok(seen.next().is_none())
     }
 }

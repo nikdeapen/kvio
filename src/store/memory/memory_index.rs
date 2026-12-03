@@ -1,9 +1,13 @@
-use crate::{Direction, Index, IndexEntry, KeyRange, KeyWrites};
+use crate::{Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::iter;
 use std::ops::Bound;
 
 /// The committed entries of a [MemoryStore](crate::memory::MemoryStore), in a map.
+///
+/// # Note
+/// - It has no file, so no part of it is ever missing.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryIndex {
     version: u64,
@@ -30,12 +34,16 @@ impl Entry {
 }
 
 impl Index for MemoryIndex {
+    type File = ();
+    type Missing = Infallible;
+    type Loaded = Infallible;
+
     fn version(&self) -> u64 {
         self.version
     }
 
-    fn get(&self, key: &[u8]) -> Option<IndexEntry<'_>> {
-        self.entries.get(key).map(Entry::to_index_entry)
+    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_>>, Infallible> {
+        Ok(self.entries.get(key).map(Entry::to_index_entry))
     }
 
     fn range<'a>(
@@ -43,13 +51,29 @@ impl Index for MemoryIndex {
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
-    ) -> impl Iterator<Item = (&'a [u8], IndexEntry<'a>)> {
+    ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a>), Infallible>> {
         let mut entries = self.entries.range::<[u8], _>((start, end));
         let next = move || match direction {
             Direction::Forward => entries.next(),
             Direction::Reverse => entries.next_back(),
         };
-        iter::from_fn(next).map(|(key, entry)| (key.as_slice(), entry.to_index_entry()))
+        iter::from_fn(next).map(|(key, entry)| Ok((key.as_slice(), entry.to_index_entry())))
+    }
+
+    fn missing<'k>(
+        &self,
+        _ranges: &[KeyRange],
+        _keys: impl Iterator<Item = &'k [u8]>,
+    ) -> Option<Infallible> {
+        None
+    }
+
+    async fn load(_file: &(), missing: Infallible) -> Result<Infallible, Error> {
+        match missing {}
+    }
+
+    fn add_loaded(&mut self, loaded: Infallible) {
+        match loaded {}
     }
 
     fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {

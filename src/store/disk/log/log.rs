@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockAllocator, BlockBuf, BlockFile, BlockId, FreeMap, LogPosition, LogReader, LogRecord,
-    LogSegment, Waiters,
+    BlockAllocator, BlockBuf, BlockFile, BlockId, FreeMap, LogPosition, LogRecord, LogSegment,
+    Waiters,
 };
 use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
@@ -138,28 +138,6 @@ impl<F: BlockFile> Log<F> {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         (self.file, state.allocator, state.segments)
-    }
-}
-
-impl<F: BlockFile> Log<F> {
-    //! Replay
-
-    /// Gives each record of the log with the `salt` in the `file` to the `replay`, in order.
-    ///
-    /// # Note
-    /// - It starts at the `start`.
-    /// - It gives the first block of each segment it found, as [LogReader::into_segments] does.
-    pub(crate) async fn replay(
-        file: &F,
-        start: LogPosition,
-        salt: u64,
-        mut replay: impl FnMut(LogRecord),
-    ) -> Result<Vec<BlockId>, Error> {
-        let mut reader: LogReader<F> = LogReader::new(file, start, salt).await?;
-        while let Some(record) = reader.next_record().await? {
-            replay(record);
-        }
-        Ok(reader.into_segments())
     }
 }
 
@@ -468,6 +446,7 @@ impl LogState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::LogReader;
     use crate::disk::{StdFile, TempPath};
     use crate::store::suite::block_on;
 
@@ -541,9 +520,11 @@ mod tests {
     /// Replays the log in the file at the `path` from the `start` on, as [replay] does.
     fn replay_from(path: &TempPath, start: LogPosition) -> Vec<u64> {
         let file: StdFile = StdFile::open(path.path()).unwrap();
+        let mut reader: LogReader<StdFile> = block_on(LogReader::new(&file, start, SALT)).unwrap();
         let mut sequences: Vec<u64> = Vec::default();
-        let replay = |record: LogRecord| sequences.push(record.sequence());
-        block_on(Log::replay(&file, start, SALT, replay)).unwrap();
+        while let Some(record) = block_on(reader.next_record()).unwrap() {
+            sequences.push(record.sequence());
+        }
         sequences
     }
 

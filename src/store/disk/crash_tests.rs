@@ -68,7 +68,7 @@ fn check_map(file: &FaultFile) {
         return;
     };
     let (map, _): (FreeMap, Vec<BlockId>) = block_on(FreeMap::read(file, header.map)).unwrap();
-    let read = Tree::read(file, header.root, header.sequence, Vec::default());
+    let read = Tree::read_all(file, header.root, header.sequence, Vec::default());
     let tree: Tree = block_on(read).unwrap();
     map.assert_partition(tree.held_blocks());
 }

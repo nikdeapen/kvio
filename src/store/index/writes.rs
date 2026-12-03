@@ -1,4 +1,4 @@
-use crate::Bounds;
+use crate::{Bounds, Index};
 use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
 
@@ -39,8 +39,10 @@ impl Writes {
         self.keys.insert(key.to_vec(), Some(value.to_vec()));
     }
 
-    /// Adds the set of the key made of the `prefix`, the sequence number of the commit, and the
-    /// `suffix`, to the `value`.
+    /// Adds the set of a stamped key to the `value`.
+    ///
+    /// # Note
+    /// - The key is the `prefix`, then the sequence number of the commit, then the `suffix`.
     pub(super) fn add_set_stamped(&mut self, prefix: &[u8], suffix: &[u8], value: &[u8]) {
         self.stamped.push(StampedWrite {
             prefix: prefix.to_vec(),
@@ -105,6 +107,17 @@ impl Writes {
         }
     }
 
+    /// Gets a part of the `index` to load, which the commit with the `sequence` number needs.
+    pub(super) fn missing<I: Index>(&self, index: &I, sequence: u64) -> Option<I::Missing> {
+        let stamped: Vec<Vec<u8>> = self
+            .stamped
+            .iter()
+            .map(|stamped| stamped.key(sequence))
+            .collect();
+        let keys = self.keys.keys().chain(&stamped).map(Vec::as_slice);
+        index.missing(&self.ranges, keys)
+    }
+
     /// Gets the written keys between the `start` and the `end`, in key order.
     ///
     /// # Note
@@ -124,20 +137,14 @@ impl Writes {
 impl Writes {
     //! Commit
 
-    /// Converts the writes to the deleted ranges and the written keys, for the commit with the
-    /// `sequence` number.
+    /// Converts the writes to the ranges and keys of the commit with the `sequence` number.
     ///
     /// # Note
     /// - The ranges are deleted first, then the keys are written.
     /// - A stamped key is left out if a range that was deleted after it holds it.
     pub(super) fn into_parts(mut self, sequence: u64) -> (Vec<KeyRange>, KeyWrites) {
         for stamped in self.stamped {
-            let key: Vec<u8> = [
-                stamped.prefix.as_slice(),
-                &sequence.to_be_bytes(),
-                stamped.suffix.as_slice(),
-            ]
-            .concat();
+            let key: Vec<u8> = stamped.key(sequence);
             let is_deleted: bool = self.ranges[stamped.ranges..]
                 .iter()
                 .any(|range| Self::is_in_range(range, &key));
@@ -146,5 +153,15 @@ impl Writes {
             }
         }
         (self.ranges, self.keys)
+    }
+}
+
+impl StampedWrite {
+    //! Properties
+
+    /// Gets the key, as it is in the commit with the `sequence` number.
+    fn key(&self, sequence: u64) -> Vec<u8> {
+        let sequence: [u8; 8] = sequence.to_be_bytes();
+        [self.prefix.as_slice(), &sequence, self.suffix.as_slice()].concat()
     }
 }

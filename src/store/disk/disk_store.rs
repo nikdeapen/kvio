@@ -1,6 +1,6 @@
 use crate::disk::{
     BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskSnapshot, DiskTransaction,
-    FreeMap, Log, LogPosition, LogRecord, LogSegment, PendingImage, StdFile, StoreFile,
+    FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment, PendingImage, StdFile, StoreFile,
     StoreHeader, Tree, TreeImage,
 };
 use crate::transact::Isolation;
@@ -20,7 +20,9 @@ use std::sync::RwLockReadGuard;
 /// - Closing the store writes a checkpoint. So does opening it, if its log has commits.
 /// - The new pages and log take free blocks of the file. The old ones are freed after them.
 /// - The file grows when too few blocks are free, and shrinks when a close or open frees its end.
-/// - The store keeps every entry in memory as well, so they must fit there.
+/// - Opening the store reads the root page. A page is read once a read or commit needs it.
+/// - A page that was read stays in memory, so the pages that are read must fit there.
+/// - A page that isn't whole fails the read or commit that needs it.
 /// - A file is open in one store at a time.
 /// - A failed write to the log fails the store for good. A failed store still reads.
 /// - The reads of a failed store can see the commits whose log writes failed.
@@ -61,7 +63,8 @@ impl DiskStore {
     /// - A crash can cut the log short. Then the commits before the cut are kept, and no others.
     ///
     /// # Errors
-    /// - An I/O error with `InvalidData` if a page of the file's tree or its map isn't whole.
+    /// - An I/O error with `InvalidData` if the tree's root page or the map isn't whole.
+    /// - An I/O error with `InvalidData` if a page that the log's commits change isn't whole.
     /// - [Error::FileInUse] if the file is open in another store.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -72,7 +75,8 @@ impl DiskStore {
     /// Opens the [DiskStore] in the `file`, with the entries of its tree and log.
     ///
     /// # Errors
-    /// - An I/O error with `InvalidData` if a page of the file's tree or its map isn't whole.
+    /// - An I/O error with `InvalidData` if the tree's root page or the map isn't whole.
+    /// - An I/O error with `InvalidData` if a page that the log's commits change isn't whole.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub(crate) async fn open_in(file: StoreFile) -> Result<Self, Error> {
         let opened: StoreHeader = StoreHeader::read(&file).await?;
@@ -92,22 +96,24 @@ impl DiskStore {
     ///
     /// # Note
     /// - It gives the first block of each segment of the log it found.
+    /// - It reads the pages that the commits change from the `file`.
     async fn replay(
         file: &StoreFile,
         header: StoreHeader,
         store: &IndexStore<Tree>,
     ) -> Result<Vec<BlockId>, Error> {
-        let replay = |record: LogRecord| {
+        let mut reader: LogReader<StoreFile> =
+            LogReader::new(file, header.log, header.salt).await?;
+        while let Some(record) = reader.next_record().await? {
             if record.sequence() > header.sequence {
                 let (sequence, ranges, keys): (u64, Vec<KeyRange>, KeyWrites) = record.into_parts();
-                store.replay(sequence, ranges, keys);
+                store.replay(file, sequence, ranges, keys).await?;
             }
-        };
-        Log::replay(file, header.log, header.salt, replay).await
+        }
+        Ok(reader.into_segments())
     }
 
-    /// Creates the [DiskStore] of the `store`, in the `file` whose latest checkpoint has the
-    /// `header`.
+    /// Creates the [DiskStore] of the `store` in the `file`, with its latest checkpoint's `header`.
     ///
     /// # Panics
     /// - If the header's log doesn't start at its first segment.
@@ -352,11 +358,11 @@ impl Store for DiskStore {
     type Snapshot<'a> = DiskSnapshot<'a>;
 
     fn begin_with_isolation(&self, isolation: Isolation) -> DiskTransaction<'_> {
-        DiskTransaction::new(self.store.begin(isolation), &self.log)
+        DiskTransaction::new(self.store.begin(isolation, self.log.file()), &self.log)
     }
 
     fn snapshot(&self) -> DiskSnapshot<'_> {
-        DiskSnapshot::new(&self.store)
+        DiskSnapshot::new(&self.store, self.log.file())
     }
 
     fn sequence(&self) -> u64 {

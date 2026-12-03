@@ -18,6 +18,8 @@ mod crash_tests;
 #[cfg(test)]
 mod fault_tests;
 mod file;
+#[cfg(test)]
+mod load_tests;
 mod log;
 mod tree;
 mod waiters;

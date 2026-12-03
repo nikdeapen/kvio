@@ -13,8 +13,11 @@ pub(crate) enum Page {
 impl Page {
     //! Constants
 
-    /// The bytes of an encoded page before its items: its kind, and its number of entries or keys.
-    pub(crate) const HEADER_LEN: usize = 9;
+    /// The bytes of an encoded page before its items: its kind, its level, and its number of items.
+    pub(crate) const HEADER_LEN: usize = 10;
+
+    /// The highest level of a page. A file can't hold a tree that tall.
+    pub(crate) const MAX_LEVEL: u8 = 63;
 
     /// The most bytes of an encoded page that fit in a block.
     pub(crate) const MAX_LEN: usize = BlockChain::PART_LEN;
@@ -41,6 +44,14 @@ impl Page {
     /// Checks whether the page is a leaf.
     pub(crate) fn is_leaf(&self) -> bool {
         matches!(self, Self::Leaf(_))
+    }
+
+    /// Gets the level: zero for a leaf, and one above its children for an inner page.
+    pub(crate) fn level(&self) -> u8 {
+        match self {
+            Self::Leaf(_) => 0,
+            Self::Inner(inner) => inner.level(),
+        }
     }
 
     /// Gets the length of the encoded page.
@@ -153,7 +164,7 @@ impl Page {
     /// Encodes the page, with the first block of each of its `children`.
     ///
     /// # Note
-    /// - It's the page's kind, its number of entries or keys, then its items.
+    /// - It's the page's kind, its level, its number of entries or keys, then its items.
     /// - A leaf has no children. A large value of a leaf without a run gets one from the `new_run`.
     ///
     /// # Panics
@@ -162,12 +173,12 @@ impl Page {
         let mut buffer: Vec<u8> = Vec::with_capacity(self.encoded_len());
         match self {
             Self::Leaf(leaf) => {
-                buffer.push(Self::LEAF);
+                buffer.extend_from_slice(&[Self::LEAF, 0]);
                 Encoding::put_number(&mut buffer, leaf.entries().len() as u64);
                 leaf.encode(&mut buffer, new_run);
             }
             Self::Inner(inner) => {
-                buffer.push(Self::INNER);
+                buffer.extend_from_slice(&[Self::INNER, inner.level()]);
                 Encoding::put_number(&mut buffer, inner.keys().len() as u64);
                 inner.encode(children, &mut buffer);
             }
@@ -179,18 +190,19 @@ impl Page {
     ///
     /// # Note
     /// - It gives the page, and the first block of each of its children. See [InnerPage::decode].
-    /// - It gives `None` unless the bytes are a whole page.
+    /// - It gives `None` unless the bytes are a whole page, at a level that fits its kind.
     pub(crate) fn decode(mut bytes: &[u8]) -> Option<(Self, Vec<BlockId>)> {
         let kind: u8 = Encoding::take_tag(&mut bytes)?;
+        let level: u8 = Encoding::take_tag(&mut bytes)?;
         let count: u64 = Encoding::take_number(&mut bytes)?;
-        let decoded: (Self, Vec<BlockId>) = match kind {
-            Self::LEAF => (
+        let decoded: (Self, Vec<BlockId>) = match (kind, level) {
+            (Self::LEAF, 0) => (
                 Self::Leaf(LeafPage::decode(&mut bytes, count)?),
                 Vec::default(),
             ),
-            Self::INNER => {
+            (Self::INNER, 1..=Self::MAX_LEVEL) => {
                 let (inner, children): (InnerPage, Vec<BlockId>) =
-                    InnerPage::decode(&mut bytes, count)?;
+                    InnerPage::decode(&mut bytes, level, count)?;
                 (Self::Inner(inner), children)
             }
             _ => return None,
@@ -223,27 +235,31 @@ mod tests {
 
     #[test]
     fn encode_then_decode_an_inner_page() {
-        let mut inner: InnerPage = InnerPage::new(PageId::new(0));
+        let mut inner: InnerPage = InnerPage::new(PageId::new(0), 3);
         inner.insert(0, vec![(b"m".to_vec(), PageId::new(1))]);
         let page: Page = Page::Inner(inner);
         let blocks: [BlockId; 2] = [BlockId::new(5), BlockId::new(6)];
         let bytes: Vec<u8> = page.encode(&blocks, &mut no_run);
         assert_eq!(bytes.len(), page.encoded_len());
         let (decoded, children): (Page, Vec<BlockId>) = Page::decode(&bytes).unwrap();
-        assert!(matches!(decoded, Page::Inner(inner) if inner.keys() == [b"m"]));
-        assert_eq!(children, blocks);
+        assert!(matches!(&decoded, Page::Inner(inner) if inner.keys() == [b"m"]));
+        assert_eq!((decoded.level(), children), (3, blocks.to_vec()));
     }
 
     #[test]
     fn decode_a_broken_page() {
         let leaf: Vec<u8> = Page::default().encode(&[], &mut no_run);
-        let unknown: Vec<u8> = [vec![2], leaf[1..].to_vec()].concat();
+        let with_header = |kind: u8, level: u8| [vec![kind, level], leaf[2..].to_vec()].concat();
+        let unknown: Vec<u8> = with_header(2, 0);
         let longer: Vec<u8> = [leaf.as_slice(), &[0]].concat();
         let test_cases: &[(&str, &[u8])] = &[
             ("empty", &[]),
             ("short", &leaf[..leaf.len() - 1]),
             ("unknown kind", &unknown),
             ("longer", &longer),
+            ("a leaf above level zero", &with_header(Page::LEAF, 1)),
+            ("an inner page at level zero", &with_header(Page::INNER, 0)),
+            ("too high", &with_header(Page::INNER, Page::MAX_LEVEL + 1)),
         ];
         for (name, bytes) in test_cases {
             assert_eq!(Page::decode(bytes), None, "case: {name}");

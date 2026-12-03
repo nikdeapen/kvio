@@ -5,8 +5,10 @@ use crate::disk::{BlockId, Encoding, Page, PageId};
 /// # Note
 /// - It has one more child than keys. A key is between the two children around it.
 /// - Each key is above every key of the child before it, and at most each key of the child after.
+/// - Its level is one above its children's. A leaf's level is zero.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) struct InnerPage {
+    level: u8,
     keys: Vec<Vec<u8>>,
     children: Vec<PageId>,
 }
@@ -24,9 +26,15 @@ impl InnerPage {
 impl InnerPage {
     //! Construction
 
-    /// Creates the [InnerPage] with only the `child`.
-    pub(crate) fn new(child: PageId) -> Self {
+    /// Creates the [InnerPage] at the `level` with only the `child`.
+    ///
+    /// # Panics
+    /// - If the `level` is zero, or past the highest one. See [Page::MAX_LEVEL].
+    pub(crate) fn new(child: PageId, level: u8) -> Self {
+        debug_assert!(level > 0 && level <= Page::MAX_LEVEL);
+
         Self {
+            level,
             keys: Vec::default(),
             children: vec![child],
         }
@@ -35,6 +43,11 @@ impl InnerPage {
 
 impl InnerPage {
     //! Properties
+
+    /// Gets the level.
+    pub(crate) fn level(&self) -> u8 {
+        self.level
+    }
 
     /// Gets the keys.
     pub(crate) fn keys(&self) -> &[Vec<u8>] {
@@ -142,14 +155,27 @@ impl InnerPage {
             let children: Vec<PageId> = self.children.split_off(*cut);
             let keys: Vec<Vec<u8>> = self.keys.split_off(*cut);
             let key: Vec<u8> = self.keys.pop().unwrap_or_default();
-            pages.push((key, InnerPage { keys, children }));
+            let level: u8 = self.level;
+            pages.push((
+                key,
+                InnerPage {
+                    level,
+                    keys,
+                    children,
+                },
+            ));
         }
         pages.reverse();
         pages
     }
 
     /// Moves the children of the `right` page to the end of this one, with the `key` between.
+    ///
+    /// # Panics
+    /// - If the pages aren't at the same level.
     pub(crate) fn merge(&mut self, key: Vec<u8>, right: InnerPage) {
+        debug_assert_eq!(self.level, right.level);
+
         self.keys.push(key);
         self.keys.extend(right.keys);
         self.children.extend(right.children);
@@ -177,12 +203,12 @@ impl InnerPage {
         }
     }
 
-    /// Takes the page with `count` keys from the front of the `bytes`.
+    /// Takes the page at the `level` with `count` keys from the front of the `bytes`.
     ///
     /// # Note
     /// - It gives the page without its children, and the first block of each child.
     /// - It gives `None` if the bytes don't start with a whole page whose keys rise.
-    pub(crate) fn decode(bytes: &mut &[u8], count: u64) -> Option<(Self, Vec<BlockId>)> {
+    pub(crate) fn decode(bytes: &mut &[u8], level: u8, count: u64) -> Option<(Self, Vec<BlockId>)> {
         let mut children: Vec<BlockId> = vec![Self::take_block(bytes)?];
         let mut keys: Vec<Vec<u8>> = Vec::default();
         for _ in 0..count {
@@ -190,6 +216,7 @@ impl InnerPage {
             children.push(Self::take_block(bytes)?);
         }
         let page: Self = Self {
+            level,
             keys,
             children: Vec::default(),
         };
@@ -210,7 +237,7 @@ mod tests {
 
     /// Makes a page whose children have the ids from zero up, with the `keys` between them.
     fn page(keys: &[&[u8]]) -> InnerPage {
-        let mut page: InnerPage = InnerPage::new(PageId::new(0));
+        let mut page: InnerPage = InnerPage::new(PageId::new(0), 1);
         let children = keys
             .iter()
             .enumerate()
@@ -297,12 +324,12 @@ mod tests {
         assert_eq!(buffer.len() + Page::HEADER_LEN, page.encoded_len());
         let mut rest: &[u8] = &buffer;
         let (decoded, children): (InnerPage, Vec<BlockId>) =
-            InnerPage::decode(&mut rest, 2).unwrap();
+            InnerPage::decode(&mut rest, 1, 2).unwrap();
         assert_eq!((keys(&decoded), children), (keys(&page), blocks.to_vec()));
         assert!(decoded.children().is_empty() && rest.is_empty());
         for len in 0..buffer.len() {
             assert!(
-                InnerPage::decode(&mut &buffer[..len], 2).is_none(),
+                InnerPage::decode(&mut &buffer[..len], 1, 2).is_none(),
                 "len: {len}"
             );
         }
@@ -313,7 +340,7 @@ mod tests {
         let mut buffer: Vec<u8> = Vec::default();
         page(&[b"b", b"def"]).encode(&[BlockId::new(1); 3], &mut buffer);
         buffer[16] = b'x';
-        assert!(InnerPage::decode(&mut &buffer[..], 2).is_none());
+        assert!(InnerPage::decode(&mut &buffer[..], 1, 2).is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::disk::{BlockId, Page, PageId};
+use crate::disk::{BlockId, MissingPage, Page, PageId};
 use std::mem;
 
 /// The pages of a [Tree](crate::disk::Tree) by id, with where each one is in the file.
@@ -8,6 +8,7 @@ use std::mem;
 /// - A page has changed unless the file has a copy of it as it is now.
 /// - A clock counts the adds, changes and removes. Each page has the times of its own.
 /// - A removed page's blocks are retired, and freed once a checkpoint without them is on disk.
+/// - A page can be in the file and yet to be read. Then only its first block is known.
 #[derive(Debug, Default)]
 pub(crate) struct PageTable {
     slots: Vec<Slot>,
@@ -25,7 +26,10 @@ pub(crate) struct PageTable {
 /// A page of a [PageTable], with its copy in the file.
 #[derive(Debug, Default)]
 struct Slot {
-    page: Page,
+    /// The page, unless it's yet to be read from the file.
+    page: Option<Page>,
+
+    level: u8,
 
     /// The blocks of the page's copy in the file. A page that was never saved has none.
     blocks: Vec<BlockId>,
@@ -45,21 +49,57 @@ impl PageTable {
 
     /// Gets the page with the `id`.
     ///
+    /// # Errors
+    /// - The [MissingPage] if the page is yet to be read from the file.
+    ///
     /// # Panics
-    /// - If the table never had a page with the `id`.
-    pub(crate) fn page(&self, id: PageId) -> &Page {
-        &self.slots[id.index()].page
+    /// - If the table doesn't have a page with the `id`.
+    pub(crate) fn page(&self, id: PageId) -> Result<&Page, MissingPage> {
+        let slot: &Slot = &self.slots[id.index()];
+        if let Some(page) = &slot.page {
+            return Ok(page);
+        }
+        Err(MissingPage {
+            id,
+            block: slot.blocks[0],
+            added: slot.added,
+            level: slot.level,
+        })
     }
 
-    /// Gets the page with the `id` to change it.
+    /// Gets the page with the `id` to change it, unless it's yet to be read from the file.
     ///
     /// # Note
     /// - It doesn't mark the page as changed. See [PageTable::touch].
     ///
     /// # Panics
     /// - If the table never had a page with the `id`.
-    pub(crate) fn page_mut(&mut self, id: PageId) -> &mut Page {
-        &mut self.slots[id.index()].page
+    pub(crate) fn page_mut(&mut self, id: PageId) -> Option<&mut Page> {
+        self.slots[id.index()].page.as_mut()
+    }
+
+    /// Checks whether the `missing` page is still yet to be read, in the same place in the file.
+    pub(crate) fn is_missing(&self, missing: &MissingPage) -> bool {
+        let slot: &Slot = &self.slots[missing.id.index()];
+        let is_same: bool =
+            slot.added == missing.added && slot.blocks.first() == Some(&missing.block);
+        is_same && slot.page.is_none()
+    }
+
+    /// Gets a page that is yet to be read from the file.
+    #[cfg(test)]
+    pub(crate) fn unread(&self) -> Option<MissingPage> {
+        let ids = (0..self.slots.len()).map(PageId::new);
+        let mut ids = ids.filter(|id| !self.free.contains(id));
+        ids.find_map(|id| self.page(id).err())
+    }
+
+    /// Gets the level of the page with the `id`, even if it's yet to be read.
+    ///
+    /// # Panics
+    /// - If the table never had a page with the `id`.
+    pub(crate) fn level(&self, id: PageId) -> u8 {
+        self.slots[id.index()].level
     }
 
     /// Checks whether the page with the `id` changed since it was saved.
@@ -114,20 +154,35 @@ impl PageTable {
 
     /// Adds the `page`, which has changed, and gives its id.
     pub(crate) fn add(&mut self, page: Page) -> PageId {
-        self.add_slot(page, Vec::default(), false)
+        let level: u8 = page.level();
+        self.add_slot(Some(page), level, Vec::default())
     }
 
-    /// Adds the `page` whose copy in the file is in the `blocks`, and gives its id.
-    pub(crate) fn add_saved(&mut self, page: Page, blocks: Vec<BlockId>) -> PageId {
-        self.add_slot(page, blocks, true)
+    /// Adds the page at the `level` whose copy in the file starts at the `block`.
+    ///
+    /// # Note
+    /// - It's yet to be read. It's given as the [MissingPage] to read.
+    pub(crate) fn add_unread(&mut self, block: BlockId, level: u8) -> MissingPage {
+        let id: PageId = self.add_slot(None, level, vec![block]);
+        let slot: &Slot = &self.slots[id.index()];
+        MissingPage {
+            id,
+            block,
+            added: slot.added,
+            level,
+        }
     }
 
-    /// Adds the `page` with the `blocks` of its copy, and gives its id.
-    fn add_slot(&mut self, page: Page, blocks: Vec<BlockId>, is_saved: bool) -> PageId {
+    /// Adds the `page` at the `level` with the `blocks` of its copy, and gives its id.
+    ///
+    /// # Note
+    /// - A page with blocks is as its copy is. A page without them has changed.
+    fn add_slot(&mut self, page: Option<Page>, level: u8, blocks: Vec<BlockId>) -> PageId {
         let time: u64 = self.tick();
-        let saved: u64 = if is_saved { time } else { 0 };
+        let saved: u64 = if blocks.is_empty() { 0 } else { time };
         let slot: Slot = Slot {
             page,
+            level,
             blocks,
             added: time,
             changed: time,
@@ -159,14 +214,28 @@ impl PageTable {
     /// - The blocks of its copy are retired.
     ///
     /// # Panics
-    /// - If the table never had a page with the `id`.
-    pub(crate) fn remove(&mut self, id: PageId) -> Page {
+    /// - If the table never had a page with the `id`, or the page is yet to be read.
+    pub(crate) fn remove(&mut self, id: PageId) -> Option<Page> {
+        debug_assert!(self.slots[id.index()].page.is_some());
+
         let time: u64 = self.tick();
         let slot: Slot = mem::take(&mut self.slots[id.index()]);
         self.slots[id.index()].added = time;
         self.retired.extend(slot.blocks);
         self.free.push(id);
         slot.page
+    }
+
+    /// Puts the `page` that was read from the `blocks` in the place of the `missing` page.
+    ///
+    /// # Panics
+    /// - If the page isn't missing there now. See [PageTable::is_missing].
+    pub(crate) fn add_read(&mut self, missing: &MissingPage, page: Page, blocks: Vec<BlockId>) {
+        debug_assert!(self.is_missing(missing));
+
+        let slot: &mut Slot = &mut self.slots[missing.id.index()];
+        slot.page = Some(page);
+        slot.blocks = blocks;
     }
 }
 
@@ -216,11 +285,11 @@ mod tests {
         let mut table: PageTable = PageTable::default();
         let ids: Vec<PageId> = (0..3).map(|_| table.add(Page::default())).collect();
         assert_eq!(ids, [PageId::new(0), PageId::new(1), PageId::new(2)]);
-        assert!(matches!(table.remove(ids[1]), Page::Leaf(_)));
+        assert!(matches!(table.remove(ids[1]), Some(Page::Leaf(_))));
         assert_eq!(table.len(), 2);
-        let inner: Page = Page::Inner(InnerPage::new(ids[0]));
+        let inner: Page = Page::Inner(InnerPage::new(ids[0], 1));
         assert_eq!(table.add(inner), ids[1]);
-        assert!(matches!(table.page(ids[1]), Page::Inner(_)));
+        assert!(matches!(table.page(ids[1]), Ok(Page::Inner(_))));
         assert_eq!(table.add(Page::Leaf(LeafPage::default())), PageId::new(3));
         assert_eq!(table.len(), 4);
     }
@@ -250,7 +319,9 @@ mod tests {
     #[test]
     fn removed_pages_retire_their_blocks() {
         let mut table: PageTable = PageTable::default();
-        let saved: PageId = table.add_saved(Page::default(), blocks(&[2]));
+        let saved: MissingPage = table.add_unread(BlockId::new(2), 0);
+        table.add_read(&saved, Page::default(), blocks(&[2]));
+        let saved: PageId = saved.id;
         let changed: PageId = table.add(Page::default());
         assert!(!table.is_changed(saved));
         let time: u64 = table.clock();
@@ -263,5 +334,39 @@ mod tests {
         assert_eq!(table.retired().len(), 3);
         assert_eq!(table.take_retired(2), blocks(&[2, 7]));
         assert_eq!(table.take_retired(1), blocks(&[8]));
+    }
+
+    #[test]
+    fn unread_pages_are_missing_until_read() {
+        let mut table: PageTable = PageTable::default();
+        let missing: MissingPage = table.add_unread(BlockId::new(9), 2);
+        let expected: MissingPage = MissingPage {
+            id: PageId::new(0),
+            block: BlockId::new(9),
+            added: 1,
+            level: 2,
+        };
+        assert_eq!(missing, expected);
+        assert_eq!(table.page(missing.id).err(), Some(missing));
+        assert_eq!(table.unread(), Some(missing));
+        assert!(!table.is_changed(missing.id));
+        assert!(table.page_mut(missing.id).is_none());
+        let elsewhere: MissingPage = MissingPage {
+            block: BlockId::new(8),
+            ..missing
+        };
+        let later: MissingPage = MissingPage {
+            added: 2,
+            ..missing
+        };
+        let test_cases: &[(MissingPage, bool)] =
+            &[(missing, true), (elsewhere, false), (later, false)];
+        for (page, is_missing) in test_cases {
+            assert_eq!(table.is_missing(page), *is_missing, "page: {page:?}");
+        }
+        table.add_read(&missing, Page::default(), blocks(&[9, 10]));
+        assert!(!table.is_missing(&missing));
+        assert!(table.page(missing.id).is_ok() && table.unread().is_none());
+        assert_eq!(table.blocks(missing.id), blocks(&[9, 10]));
     }
 }

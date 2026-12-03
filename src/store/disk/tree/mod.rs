@@ -1,6 +1,8 @@
 pub(crate) use inner_page::*;
 pub(crate) use leaf_entry::*;
 pub(crate) use leaf_page::*;
+pub(crate) use loaded_page::*;
+pub(crate) use missing_page::*;
 pub(crate) use page::*;
 pub(crate) use page_id::*;
 pub(crate) use page_image::*;
@@ -14,6 +16,8 @@ pub(crate) use value_run::*;
 mod inner_page;
 mod leaf_entry;
 mod leaf_page;
+mod loaded_page;
+mod missing_page;
 mod page;
 mod page_id;
 mod page_image;

@@ -127,10 +127,11 @@ impl Transaction for DiskTransaction<'_> {
     async fn commit_with_durability(self, durability: Durability) -> Result<u64, Error> {
         let log: &Log<StoreFile> = self.log;
         let mut logged: bool = false;
-        let sequence: u64 = self.transaction.commit_logged(|sequence, ranges, keys| {
+        let commit = self.transaction.commit_logged(|sequence, ranges, keys| {
             logged = true;
             log.append(sequence, ranges, keys)
-        })?;
+        });
+        let sequence: u64 = commit.await?;
         if logged && durability == Durability::Immediate {
             log.flush_to(sequence).await?;
         }

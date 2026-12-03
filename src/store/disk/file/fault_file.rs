@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId, CrashWrite, MemoryFile};
 use std::io::ErrorKind;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// A block file in memory for tests, with faults that a test stages.
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// - A crash can be staged before any write, truncate or sync.
 /// - The test gets the file as the staged crash left it, and the file itself goes on.
 /// - A clone is the same file, so a test keeps one to stage faults.
+/// - It keeps the first block of each read, for a test to see what was read.
 #[derive(Clone, Debug)]
 pub(crate) struct FaultFile {
     shared: Arc<Shared>,
@@ -39,6 +41,9 @@ struct Faults {
 
     /// The file as the staged crash left it.
     crashed: Option<MemoryFile>,
+
+    /// The first block of each read since the reads were last taken.
+    reads: Vec<BlockId>,
 }
 
 impl FaultFile {
@@ -87,6 +92,11 @@ impl FaultFile {
     /// Gets the number of writes, truncates and syncs so far.
     pub(crate) fn ops(&self) -> u64 {
         self.faults().ops
+    }
+
+    /// Takes the first block of each read since the reads were last taken, in order.
+    pub(crate) fn take_reads(&self) -> Vec<BlockId> {
+        mem::take(&mut self.faults().reads)
     }
 
     /// Checks if writes never finish.
@@ -168,6 +178,7 @@ impl BlockFile for FaultFile {
     }
 
     async fn read(&self, first: BlockId, buffer: BlockBuf) -> Result<BlockBuf, Error> {
+        self.faults().reads.push(first);
         self.shared.file.read(first, buffer).await
     }
 
@@ -308,5 +319,15 @@ mod tests {
         write(&over, 2, 9);
         assert_eq!(first_bytes(&over.crash(1), 3), [Some(7), Some(0), Some(9)]);
         assert_eq!(first_bytes(&file.crash(1), 3), [Some(7), Some(8), None]);
+    }
+
+    #[test]
+    fn take_reads() {
+        let file: FaultFile = FaultFile::new();
+        write(&file, 0, 1);
+        write(&file, 1, 2);
+        assert_eq!(first_bytes(&file, 2), [Some(1), Some(2)]);
+        assert_eq!(file.take_reads(), [BlockId::new(0), BlockId::new(1)]);
+        assert_eq!(file.take_reads(), []);
     }
 }

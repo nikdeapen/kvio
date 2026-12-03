@@ -1,18 +1,35 @@
-use crate::{Direction, IndexEntry, KeyRange, KeyWrites};
+use crate::{Direction, Error, IndexEntry, KeyRange, KeyWrites};
 use std::ops::Bound;
 
 /// The committed entries of a store, by key.
 ///
 /// # Note
 /// - Each entry has the version of the commit that wrote it last.
+/// - Parts of it can be in a file and yet to be loaded. A read that needs one stops at it.
+/// - A part is loaded without a lock on the index, then added to it.
 pub(crate) trait Index: Send + Sync {
+    /// The file that the parts of the index are loaded from.
+    type File: Sync;
+
+    /// A part of the index that is yet to be loaded, which a read stopped at.
+    type Missing: Send;
+
+    /// A part of the index that was loaded, to add to it.
+    type Loaded: Send;
+
     /// Gets the version of the last commit.
     fn version(&self) -> u64;
 
     /// Gets the entry of the `key`.
-    fn get(&self, key: &[u8]) -> Option<IndexEntry<'_>>;
+    ///
+    /// # Errors
+    /// - The part of the index that the key is in, if it's yet to be loaded.
+    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_>>, Self::Missing>;
 
     /// Gets the entries between the `start` and the `end` with their keys, in the `direction`.
+    ///
+    /// # Note
+    /// - It stops at a part of the index that is yet to be loaded, and gives it as an error.
     ///
     /// # Panics
     /// - If the `start` is after the `end`, or they are equal and both excluded.
@@ -21,11 +38,34 @@ pub(crate) trait Index: Send + Sync {
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
-    ) -> impl Iterator<Item = (&'a [u8], IndexEntry<'a>)>;
+    ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a>), Self::Missing>>;
+
+    /// Gets a part of the index that is yet to be loaded, which a commit of the writes needs.
+    ///
+    /// # Note
+    /// - The commit deletes the `ranges`, then writes the `keys`.
+    fn missing<'k>(
+        &self,
+        ranges: &[KeyRange],
+        keys: impl Iterator<Item = &'k [u8]>,
+    ) -> Option<Self::Missing>;
+
+    /// Loads the `missing` part of the index from the `file`.
+    ///
+    /// # Errors
+    /// - An I/O error if the part can't be read, or with `InvalidData` if it isn't whole.
+    fn load(
+        file: &Self::File,
+        missing: Self::Missing,
+    ) -> impl Future<Output = Result<Self::Loaded, Error>> + Send;
+
+    /// Adds the `loaded` part, unless the index changed since the part was missing.
+    fn add_loaded(&mut self, loaded: Self::Loaded);
 
     /// Applies a commit at the `sequence` number. It deletes the `ranges`, then writes the `keys`.
     ///
     /// # Panics
     /// - If the `sequence` isn't the one after the last commit.
+    /// - If a part that the commit needs is yet to be loaded. See [Index::missing].
     fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites);
 }

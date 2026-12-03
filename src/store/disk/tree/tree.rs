@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockChain, BlockFile, BlockId, InnerPage, LeafPage, Page, PageId, PageImage, PageTable,
-    TreeImage, TreeRange, ValueImage, ValueRun,
+    BlockChain, BlockFile, BlockId, InnerPage, LeafPage, LoadedPage, MissingPage, Page, PageId,
+    PageImage, PageTable, StoreFile, TreeImage, TreeRange, ValueImage, ValueRun,
 };
 use crate::{Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
 use std::collections::{BTreeMap, VecDeque};
@@ -19,6 +19,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// - Once the last pin of a version is gone, the next commit drops the values only it could see.
 /// - A checkpoint writes the pages that changed since the last one. See [Tree::image].
 /// - A large value has a run of blocks of its own, which later checkpoints reuse.
+/// - A tree read from a file reads each page the first time a read or commit needs it.
+/// - A page that shrinks merges only with a sibling that was read. Else a later write merges it.
 #[derive(Debug)]
 pub(crate) struct Tree {
     version: u64,
@@ -44,26 +46,6 @@ struct Step {
 
 /// A page read from a file, with the first block of each of its children, and its own blocks.
 type ReadPage = (Page, Vec<BlockId>, Vec<BlockId>);
-
-/// A page of a [Tree] in a file that is yet to be read.
-#[derive(Copy, Clone, Debug)]
-struct Unread {
-    /// The page's first block.
-    block: BlockId,
-
-    /// The page above it, unless it's the root.
-    parent: Option<PageId>,
-
-    /// The number of pages above it.
-    depth: usize,
-}
-
-impl Tree {
-    //! Constants
-
-    /// The most pages above a page of a tree in a file. A file can't hold a tree that deep.
-    const MAX_DEPTH: usize = 64;
-}
 
 impl Tree {
     //! Construction
@@ -107,28 +89,34 @@ impl Tree {
     //! Search
 
     /// Gets the leaf of the `key`.
-    fn leaf(&self, key: &[u8]) -> &LeafPage {
-        let mut page: &Page = self.pages.page(self.root);
+    ///
+    /// # Errors
+    /// - The page on the way down to the leaf that is yet to be read.
+    fn leaf(&self, key: &[u8]) -> Result<&LeafPage, MissingPage> {
+        let mut page: &Page = self.pages.page(self.root)?;
         loop {
             match page {
                 Page::Inner(inner) => {
-                    page = self.pages.page(inner.children()[inner.child_index(key)]);
+                    page = self.pages.page(inner.children()[inner.child_index(key)])?;
                 }
-                Page::Leaf(leaf) => return leaf,
+                Page::Leaf(leaf) => return Ok(leaf),
             }
         }
     }
 
     /// Gets the steps down to the leaf of the `key`, with the leaf.
-    fn path(&self, key: &[u8]) -> (Vec<Step>, PageId) {
+    ///
+    /// # Errors
+    /// - The page on the way down to the leaf that is yet to be read.
+    fn path(&self, key: &[u8]) -> Result<(Vec<Step>, PageId), MissingPage> {
         let mut steps: Vec<Step> = Vec::default();
         let mut id: PageId = self.root;
-        while let Page::Inner(inner) = self.pages.page(id) {
+        while let Page::Inner(inner) = self.pages.page(id)? {
             let index: usize = inner.child_index(key);
             steps.push(Step { page: id, index });
             id = inner.children()[index];
         }
-        (steps, id)
+        Ok((steps, id))
     }
 }
 
@@ -139,8 +127,16 @@ impl Tree {
     ///
     /// # Note
     /// - The `version` is the current one or a pinned one.
-    pub(crate) fn get_at(&self, key: &[u8], version: u64) -> Option<IndexEntry<'_>> {
-        self.leaf(key).get(key)?.at(version)
+    ///
+    /// # Errors
+    /// - The page on the way down to the key's leaf that is yet to be read.
+    pub(crate) fn get_at(
+        &self,
+        key: &[u8],
+        version: u64,
+    ) -> Result<Option<IndexEntry<'_>>, MissingPage> {
+        let leaf: &LeafPage = self.leaf(key)?;
+        Ok(leaf.get(key).and_then(|entry| entry.at(version)))
     }
 
     /// Gets the entries between the `start` and the `end` as of the `version`, in the `direction`.
@@ -162,11 +158,15 @@ impl Tree {
 }
 
 impl Index for Tree {
+    type File = StoreFile;
+    type Missing = MissingPage;
+    type Loaded = LoadedPage;
+
     fn version(&self) -> u64 {
         self.version
     }
 
-    fn get(&self, key: &[u8]) -> Option<IndexEntry<'_>> {
+    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_>>, MissingPage> {
         self.get_at(key, self.version)
     }
 
@@ -175,12 +175,57 @@ impl Index for Tree {
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
-    ) -> impl Iterator<Item = (&'a [u8], IndexEntry<'a>)> {
+    ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a>), MissingPage>> {
         self.range_at(start, end, direction, self.version)
+    }
+
+    fn missing<'k>(
+        &self,
+        ranges: &[KeyRange],
+        mut keys: impl Iterator<Item = &'k [u8]>,
+    ) -> Option<MissingPage> {
+        let in_ranges: Option<MissingPage> = ranges.iter().find_map(|(start, end)| {
+            let (start, end) = (
+                start.as_ref().map(Vec::as_slice),
+                end.as_ref().map(Vec::as_slice),
+            );
+            let mut entries = self.range(start, end, Direction::Forward);
+            entries.find_map(Result::err)
+        });
+        in_ranges.or_else(|| keys.find_map(|key| self.path(key).err()))
+    }
+
+    async fn load(file: &StoreFile, missing: MissingPage) -> Result<LoadedPage, Error> {
+        Self::load_page(file, missing).await
+    }
+
+    fn add_loaded(&mut self, loaded: LoadedPage) {
+        if !self.pages.is_missing(&loaded.missing) {
+            return;
+        }
+        let LoadedPage {
+            missing,
+            mut page,
+            children,
+            blocks,
+        } = loaded;
+        match &mut page {
+            Page::Inner(inner) => {
+                for block in children {
+                    inner.add_child(self.pages.add_unread(block, missing.level - 1).id);
+                }
+            }
+            Page::Leaf(leaf) => self.add_stale(leaf),
+        }
+        self.pages.add_read(&missing, page, blocks);
     }
 
     fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
         debug_assert_eq!(sequence, self.version + 1);
+        debug_assert!(
+            self.missing(&ranges, keys.keys().map(Vec::as_slice))
+                .is_none()
+        );
 
         let horizon: u64 = self.horizon(sequence);
         self.version = sequence;
@@ -254,9 +299,11 @@ impl Tree {
     /// # Note
     /// - The versions of the key that no read from the `horizon` on can see are dropped.
     fn write(&mut self, key: &[u8], value: Option<Vec<u8>>, horizon: u64) {
-        let (steps, id): (Vec<Step>, PageId) = self.path(key);
+        let Ok((steps, id)) = self.path(key) else {
+            return;
+        };
         let version: u64 = self.version;
-        let Page::Leaf(leaf) = self.pages.page_mut(id) else {
+        let Some(Page::Leaf(leaf)) = self.pages.page_mut(id) else {
             return;
         };
         let mut retired: Vec<BlockId> = Vec::default();
@@ -280,6 +327,7 @@ impl Tree {
     fn delete_range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>, horizon: u64) {
         let keys: Vec<Vec<u8>> = self
             .range(start, end, Direction::Forward)
+            .map_while(Result::ok)
             .map(|(key, _)| key.to_vec())
             .collect();
         for key in keys {
@@ -299,12 +347,17 @@ impl Tree {
     }
 
     /// Drops the versions of the `key` that no read from the `horizon` on can see.
+    ///
+    /// # Note
+    /// - A key in a leaf that is yet to be read is left. The leaf's keys are queued once it's read.
     fn prune(&mut self, key: &[u8], horizon: u64) {
-        let (steps, id): (Vec<Step>, PageId) = self.path(key);
+        let Ok((steps, id)) = self.path(key) else {
+            return;
+        };
         let mut retired: Vec<BlockId> = Vec::default();
         let is_pruned: bool = match self.pages.page_mut(id) {
-            Page::Leaf(leaf) => leaf.prune(key, horizon, &mut retired),
-            Page::Inner(_) => false,
+            Some(Page::Leaf(leaf)) => leaf.prune(key, horizon, &mut retired),
+            _ => false,
         };
         self.pages.retire(retired);
         if is_pruned {
@@ -333,7 +386,9 @@ impl Tree {
     /// # Note
     /// - It splits a page that is too large, and merges one that is too small.
     fn balance(&mut self, steps: Vec<Step>, id: PageId) {
-        let page: &Page = self.pages.page(id);
+        let Ok(page) = self.pages.page(id) else {
+            return;
+        };
         let cuts: Vec<usize> = page.cuts();
         if !cuts.is_empty() {
             self.split(steps, id, &cuts);
@@ -349,21 +404,28 @@ impl Tree {
     /// # Note
     /// - The new pages go after it in its parent. A new root is made for a root that splits.
     fn split(&mut self, mut steps: Vec<Step>, id: PageId, cuts: &[usize]) {
-        let pages: Vec<(Vec<u8>, Page)> = self.pages.page_mut(id).split(cuts);
+        let Some(page) = self.pages.page_mut(id) else {
+            return;
+        };
+        let pages: Vec<(Vec<u8>, Page)> = page.split(cuts);
         let children: Vec<(Vec<u8>, PageId)> = pages
             .into_iter()
             .map(|(key, page)| (key, self.pages.add(page)))
             .collect();
         let step: Step = steps.pop().unwrap_or_else(|| self.grow_root());
-        if let Page::Inner(parent) = self.pages.page_mut(step.page) {
+        if let Some(Page::Inner(parent)) = self.pages.page_mut(step.page) {
             parent.insert(step.index, children);
         }
         self.balance(steps, step.page);
     }
 
     /// Makes a new root with the old root as its only child, and gives the step down to it.
+    ///
+    /// # Panics
+    /// - If the old root is at the highest level, which a file can't hold.
     fn grow_root(&mut self) -> Step {
-        let root: Page = Page::Inner(InnerPage::new(self.root));
+        let level: u8 = self.pages.level(self.root) + 1;
+        let root: Page = Page::Inner(InnerPage::new(self.root, level));
         self.root = self.pages.add(root);
         Step {
             page: self.root,
@@ -379,13 +441,16 @@ impl Tree {
         let Some(index) = self.merge_index(step) else {
             return;
         };
-        let Page::Inner(parent) = self.pages.page_mut(step.page) else {
+        let Some(Page::Inner(parent)) = self.pages.page_mut(step.page) else {
             return;
         };
         let (key, right): (Vec<u8>, PageId) = parent.remove(index);
         let left: PageId = parent.children()[index];
-        let right: Page = self.pages.remove(right);
-        self.pages.page_mut(left).merge(key, right);
+        if let Some(right) = self.pages.remove(right)
+            && let Some(left) = self.pages.page_mut(left)
+        {
+            left.merge(key, right);
+        }
         self.pages.touch(left);
         self.balance(steps, step.page);
     }
@@ -395,20 +460,21 @@ impl Tree {
     /// # Note
     /// - It's the child of the step, unless that's the last child. Then it's the one before.
     /// - It gives nothing if the parent has one child, or if the two don't fit in one page.
+    /// - It gives nothing if either child is yet to be read.
     fn merge_index(&self, step: Step) -> Option<usize> {
-        let Page::Inner(parent) = self.pages.page(step.page) else {
+        let Ok(Page::Inner(parent)) = self.pages.page(step.page) else {
             return None;
         };
         let index: usize = step.index.min(parent.keys().len().checked_sub(1)?);
-        let left: &Page = self.pages.page(parent.children()[index]);
-        let right: &Page = self.pages.page(parent.children()[index + 1]);
+        let left: &Page = self.pages.page(parent.children()[index]).ok()?;
+        let right: &Page = self.pages.page(parent.children()[index + 1]).ok()?;
         let merged: usize = left.merged_len(&parent.keys()[index], right);
         (merged <= Page::MAX_LEN).then_some(index)
     }
 
     /// Replaces the root with its child while the root is an inner page with one child.
     fn shrink_root(&mut self) {
-        while let Page::Inner(root) = self.pages.page(self.root)
+        while let Ok(Page::Inner(root)) = self.pages.page(self.root)
             && root.children().len() == 1
         {
             let child: PageId = root.children()[0];
@@ -450,10 +516,10 @@ impl Tree {
         alloc: &mut impl FnMut(u64) -> BlockId,
         image: &mut TreeImage,
     ) -> BlockId {
-        if !self.pages.is_changed(id) {
-            return self.pages.blocks(id)[0];
-        }
-        let page: &Page = self.pages.page(id);
+        let page: &Page = match self.pages.page(id) {
+            Ok(page) if self.pages.is_changed(id) => page,
+            _ => return self.pages.blocks(id)[0],
+        };
         let children: Vec<BlockId> = self.encode_children(page, alloc, image);
         let bytes: Vec<u8> = page.encode(&children, &mut |key, version, value| {
             Self::new_run(alloc, image, key, version, value)
@@ -534,11 +600,14 @@ impl Tree {
     ///
     /// # Note
     /// - The run of a dropped value is retired, since the checkpoint on disk names it.
+    /// - A leaf that is yet to be read names the run in the file already.
     fn save_run(&mut self, value: ValueImage) {
-        let (_, id): (Vec<Step>, PageId) = self.path(&value.key);
+        let Ok((_, id)) = self.path(&value.key) else {
+            return;
+        };
         let is_saved: bool = match self.pages.page_mut(id) {
-            Page::Leaf(leaf) => leaf.save_run(&value.key, value.version, value.run),
-            Page::Inner(_) => false,
+            Some(Page::Leaf(leaf)) => leaf.save_run(&value.key, value.version, value.run),
+            _ => false,
         };
         if !is_saved {
             self.pages.retire(value.run.blocks());
@@ -554,6 +623,9 @@ impl Tree {
     }
 
     /// Gets the blocks that the tree holds: its pages', its runs', the retired ones and its map's.
+    ///
+    /// # Panics
+    /// - If a page is yet to be read.
     #[cfg(test)]
     pub(crate) fn held_blocks(&self) -> Vec<BlockId> {
         let mut blocks: Vec<BlockId> = self.pages.held_blocks();
@@ -561,8 +633,9 @@ impl Tree {
         let mut ids: Vec<PageId> = vec![self.root];
         while let Some(id) = ids.pop() {
             match self.pages.page(id) {
-                Page::Inner(inner) => ids.extend(inner.children()),
-                Page::Leaf(leaf) => blocks.extend(leaf.runs().flat_map(|run| run.blocks())),
+                Ok(Page::Inner(inner)) => ids.extend(inner.children()),
+                Ok(Page::Leaf(leaf)) => blocks.extend(leaf.runs().flat_map(|run| run.blocks())),
+                Err(missing) => panic!("a page is yet to be read: {missing:?}"),
             }
         }
         blocks
@@ -572,15 +645,16 @@ impl Tree {
 impl Tree {
     //! Read
 
-    /// Reads the tree of the `file` from the first block of its `root` page, as of the `version`.
+    /// Reads the root of the tree of the `file` from its first block, as of the `version`.
     ///
     /// # Note
-    /// - Its pages are saved, in the blocks they're read from.
-    /// - Its old values are dropped at the next commit, since no read can see them.
+    /// - The other pages are read once a read or commit needs them. See [Tree::load_page].
+    /// - The pages are saved, in the blocks they're read from.
+    /// - Their old values are dropped at the next commit, since no read can see them.
     /// - The `map` has the blocks of the map of the free blocks of the tree's checkpoint.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if a page isn't whole, or the pages aren't a tree.
+    /// - [BlockChain::CORRUPT] if the root page isn't whole.
     pub(crate) async fn read(
         file: &impl BlockFile,
         root: BlockId,
@@ -589,15 +663,53 @@ impl Tree {
     ) -> Result<Self, Error> {
         let mut tree: Self = Self::without_pages(version);
         tree.map = map;
-        let mut unread: Vec<Unread> = vec![Unread::root(root)];
-        let mut leaf_depth: Option<usize> = None;
-        while let Some(next) = unread.pop() {
-            let (page, children, blocks): ReadPage = Self::read_page(file, next.block).await?;
-            Self::check_depth(&page, next.depth, &mut leaf_depth)?;
-            let id: PageId = tree.add_read(page, blocks, next.parent);
-            unread.extend(next.children(id, children));
+        let (page, children, blocks): ReadPage = Self::read_page(file, root).await?;
+        let missing: MissingPage = tree.pages.add_unread(root, page.level());
+        tree.root = missing.id;
+        tree.add_loaded(LoadedPage {
+            missing,
+            page,
+            children,
+            blocks,
+        });
+        Ok(tree)
+    }
+
+    /// Reads the tree of the `file` as [Tree::read] does, then reads every other page.
+    #[cfg(test)]
+    pub(crate) async fn read_all(
+        file: &impl BlockFile,
+        root: BlockId,
+        version: u64,
+        map: Vec<BlockId>,
+    ) -> Result<Self, Error> {
+        let mut tree: Self = Self::read(file, root, version, map).await?;
+        while let Some(missing) = tree.pages.unread() {
+            let loaded: LoadedPage = Self::load_page(file, missing).await?;
+            tree.add_loaded(loaded);
         }
         Ok(tree)
+    }
+
+    /// Reads the `missing` page from the `file`, to add to the tree.
+    ///
+    /// # Errors
+    /// - [BlockChain::CORRUPT] if the page or a large value of it isn't whole.
+    /// - [BlockChain::CORRUPT] if the page isn't at the level of the missing one.
+    pub(crate) async fn load_page(
+        file: &impl BlockFile,
+        missing: MissingPage,
+    ) -> Result<LoadedPage, Error> {
+        let (page, children, blocks): ReadPage = Self::read_page(file, missing.block).await?;
+        if page.level() != missing.level {
+            return Err(BlockChain::CORRUPT);
+        }
+        Ok(LoadedPage {
+            missing,
+            page,
+            children,
+            blocks,
+        })
     }
 
     /// Reads the page that starts at the `first` block of the `file`, with its large values.
@@ -619,68 +731,15 @@ impl Tree {
         Ok((page, children, blocks))
     }
 
-    /// Checks the `depth` of the `page`, when the leaves read before it are at the `leaf_depth`.
-    ///
-    /// # Errors
-    /// - [BlockChain::CORRUPT] if it's a leaf at another depth, or an inner page that is too deep.
-    fn check_depth(page: &Page, depth: usize, leaf_depth: &mut Option<usize>) -> Result<(), Error> {
-        let is_bad: bool = match page {
-            Page::Leaf(_) => *leaf_depth.get_or_insert(depth) != depth,
-            Page::Inner(_) => depth >= Self::MAX_DEPTH,
-        };
-        if is_bad {
-            return Err(BlockChain::CORRUPT);
-        }
-        Ok(())
-    }
-
-    /// Adds the `page` that was read from the `blocks`, as the next child of its `parent`.
+    /// Queues the keys of the `leaf` with old values, to drop those values.
     ///
     /// # Note
-    /// - A page without a parent is the root.
-    /// - Its keys with old values are queued, to drop those values.
-    fn add_read(&mut self, page: Page, blocks: Vec<BlockId>, parent: Option<PageId>) -> PageId {
-        if let Page::Leaf(leaf) = &page {
-            let version: u64 = self.version;
-            let stale = leaf.entries().iter().filter(|entry| entry.len() > 1);
-            self.stale
-                .extend(stale.map(|entry| (version, entry.key.clone())));
-        }
-        let id: PageId = self.pages.add_saved(page, blocks);
-        match parent.map(|parent| self.pages.page_mut(parent)) {
-            Some(Page::Inner(inner)) => inner.add_child(id),
-            Some(Page::Leaf(_)) => {}
-            None => self.root = id,
-        }
-        id
-    }
-}
-
-impl Unread {
-    //! Construction
-
-    /// Creates the [Unread] root page that starts at the `block`.
-    fn root(block: BlockId) -> Self {
-        Self {
-            block,
-            parent: None,
-            depth: 0,
-        }
-    }
-
-    /// Creates the [Unread] children of this page, once it's read as the page with the `id`.
-    ///
-    /// # Note
-    /// - Each child starts at one of the `blocks`.
-    /// - They come last to first, so a stack pops them in order.
-    fn children(&self, id: PageId, blocks: Vec<BlockId>) -> impl Iterator<Item = Self> {
-        let depth: usize = self.depth + 1;
-        let child = move |block: BlockId| Self {
-            block,
-            parent: Some(id),
-            depth,
-        };
-        blocks.into_iter().rev().map(child)
+    /// - A leaf that was read can have old values that no read can see now.
+    fn add_stale(&mut self, leaf: &LeafPage) {
+        let version: u64 = self.version;
+        let stale = leaf.entries().iter().filter(|entry| entry.len() > 1);
+        self.stale
+            .extend(stale.map(|entry| (version, entry.key.clone())));
     }
 }
 
@@ -702,7 +761,7 @@ mod tests {
     /// # Note
     /// - Each key is at least the `low` key and below the `high` key.
     fn audit(tree: &Tree, id: PageId, low: Option<&[u8]>, high: Option<&[u8]>) -> usize {
-        let page: &Page = tree.pages.page(id);
+        let page: &Page = tree.pages.page(id).unwrap();
         assert!(page.cuts().is_empty(), "page: {id:?}");
         let is_in =
             |key: &[u8]| low.is_none_or(|low| key >= low) && high.is_none_or(|high| key < high);
@@ -774,6 +833,7 @@ mod tests {
         direction: Direction,
     ) -> Vec<Entry<'a>> {
         tree.range(start, end, direction)
+            .map(Result::unwrap)
             .map(|(key, entry)| (key, entry.version, entry.value))
             .collect()
     }
@@ -786,6 +846,7 @@ mod tests {
             let expected: Vec<Entry> = model_range(model, start, end, direction);
             let entries = tree.range_at(start, end, direction, version);
             let entries: Vec<Entry> = entries
+                .map(Result::unwrap)
                 .map(|(key, at)| (key, at.version, at.value))
                 .collect();
             assert_eq!(entries, expected, "version: {version}, {direction:?}");
@@ -797,7 +858,7 @@ mod tests {
             };
             assert_eq!(
                 tree.get_at(key, version),
-                Some(expected),
+                Ok(Some(expected)),
                 "version: {version}, key: {key:?}"
             );
         }
@@ -805,7 +866,7 @@ mod tests {
 
     /// Gets the entries of the leaves under the page with the `id`, in key order.
     fn leaf_entries(tree: &Tree, id: PageId) -> Vec<&LeafEntry> {
-        match tree.pages.page(id) {
+        match tree.pages.page(id).unwrap() {
             Page::Leaf(leaf) => leaf.entries().iter().collect(),
             Page::Inner(inner) => {
                 let children = inner.children().iter();
@@ -1004,7 +1065,7 @@ mod tests {
     fn ranges_from_each_bound() {
         let (tree, model): (Tree, Model) = tree_of((0..2000).map(|number| number * 2));
         assert_eq!(audit(&tree, tree.root, None, None), 2);
-        let Page::Inner(root) = tree.pages.page(tree.root) else {
+        let Ok(Page::Inner(root)) = tree.pages.page(tree.root) else {
             panic!("the root is a leaf");
         };
         let separators: &[Vec<u8>] = root.keys();
@@ -1064,7 +1125,7 @@ mod tests {
             check(&tree, &model, version);
         }
         assert_eq!(tree.pages.len(), 1);
-        assert!(tree.pages.page(tree.root).is_leaf());
+        assert!(tree.pages.page(tree.root).unwrap().is_leaf());
     }
 
     #[test]
@@ -1224,7 +1285,7 @@ mod tests {
 
     /// Reads the tree of the `file` from the first block of its `root` page, as of the `version`.
     fn read_tree(file: &MemoryFile, root: BlockId, version: u64) -> Tree {
-        block_on(Tree::read(file, root, version, Vec::default())).unwrap()
+        block_on(Tree::read_all(file, root, version, Vec::default())).unwrap()
     }
 
     /// Checks that the map of the `file` from its `first` block has each block the `tree` doesn't.
@@ -1390,7 +1451,7 @@ mod tests {
 
     /// Encodes an inner page with one key, whose children are the blocks with the `children`.
     fn inner_bytes(children: [u64; 2]) -> Vec<u8> {
-        let mut inner: InnerPage = InnerPage::new(PageId::new(0));
+        let mut inner: InnerPage = InnerPage::new(PageId::new(0), 1);
         inner.insert(0, vec![(b"m".to_vec(), PageId::new(1))]);
         Page::Inner(inner).encode(&children.map(BlockId::new), &mut no_run)
     }
@@ -1413,11 +1474,202 @@ mod tests {
                 block_on(BlockChain::write(&file, &blocks, bytes)).unwrap();
             }
             let read: Result<Tree, Error> =
-                block_on(Tree::read(&file, BlockId::new(0), 1, Vec::default()));
+                block_on(Tree::read_all(&file, BlockId::new(0), 1, Vec::default()));
             assert_eq!(read.err(), Some(BlockChain::CORRUPT), "case: {name}");
         }
         let file: MemoryFile = MemoryFile::new();
         block_on(BlockChain::write(&file, &[BlockId::new(0)], &leaf)).unwrap();
-        assert!(block_on(Tree::read(&file, BlockId::new(0), 1, Vec::default())).is_ok());
+        assert!(block_on(Tree::read_all(&file, BlockId::new(0), 1, Vec::default())).is_ok());
+    }
+
+    /// Writes the `tree`, which has the entries of the `model`, then reads its root back.
+    ///
+    /// # Note
+    /// - It gives the tree that was read, whose other pages are yet to be read, and the file.
+    fn written(mut tree: Tree, model: &Model) -> (Tree, MemoryFile) {
+        let mut file: TestFile = TestFile::new();
+        file.start(&tree, model);
+        file.finish(&mut tree);
+        let Some((saved, _)) = file.saved else {
+            panic!("no checkpoint");
+        };
+        let read = Tree::read(&file.file, saved.root, saved.version, Vec::default());
+        (block_on(read).unwrap(), file.file)
+    }
+
+    /// Reads the `missing` page of the `tree` from the `file`, and adds it.
+    fn load(tree: &mut Tree, file: &MemoryFile, missing: MissingPage) {
+        let loaded: LoadedPage = block_on(Tree::load_page(file, missing)).unwrap();
+        tree.add_loaded(loaded);
+    }
+
+    /// Reads every page of the `tree` from the `file` that a forward range of it needs.
+    fn load_range(tree: &mut Tree, file: &MemoryFile, start: Bound<&[u8]>, end: Bound<&[u8]>) {
+        loop {
+            let entries = tree.range(start, end, Direction::Forward);
+            let Some(missing) = entries.into_iter().find_map(Result::err) else {
+                return;
+            };
+            load(tree, file, missing);
+        }
+    }
+
+    #[test]
+    fn reads_stop_at_pages_yet_to_be_read() {
+        let (tree, model): (Tree, Model) = tree_of(0..3000);
+        let (mut tree, file): (Tree, MemoryFile) = written(tree, &model);
+        let level: u8 = tree.pages.level(tree.root);
+        assert!(level >= 1, "level: {level}");
+        let mut reads: u8 = 0;
+        while let Err(missing) = tree.get(&key(1500)) {
+            assert_eq!(missing.level, level - 1 - reads);
+            load(&mut tree, &file, missing);
+            reads += 1;
+        }
+        assert_eq!(reads, level);
+        let found: Option<IndexEntry> = tree.get(&key(1500)).unwrap();
+        assert_eq!(found.map(|found| found.value), Some([7; 100].as_slice()));
+        let entries = tree.range(Bound::Unbounded, Bound::Unbounded, Direction::Forward);
+        let entries: Vec<Result<(&[u8], IndexEntry), MissingPage>> = entries.collect();
+        assert!(matches!(entries.as_slice(), [Err(_)]));
+        load_range(&mut tree, &file, Bound::Unbounded, Bound::Unbounded);
+        check(&tree, &model, 1);
+    }
+
+    /// A range as its direction and bounds, and whether it stops at a page yet to be read.
+    type RangeStop<'a> = (Direction, Bound<&'a [u8]>, Bound<&'a [u8]>, bool);
+
+    /// Writes a tree of two levels with the values of the keys below 1000, and reads its root.
+    ///
+    /// # Note
+    /// - It gives the tree, its model, its file, and the keys of the root.
+    fn two_levels() -> (Tree, Model, MemoryFile, Vec<Vec<u8>>) {
+        let (tree, model): (Tree, Model) = tree_of(0..1000);
+        let (tree, file): (Tree, MemoryFile) = written(tree, &model);
+        let Ok(Page::Inner(root)) = tree.pages.page(tree.root) else {
+            panic!("the root is a leaf");
+        };
+        assert_eq!(root.level(), 1);
+        let keys: Vec<Vec<u8>> = root.keys().to_vec();
+        (tree, model, file, keys)
+    }
+
+    #[test]
+    fn ranges_dont_read_pages_past_their_end() {
+        let (mut tree, model, file, keys): (Tree, Model, MemoryFile, Vec<Vec<u8>>) = two_levels();
+        let (first, last): (&[u8], &[u8]) = (&keys[0], &keys[keys.len() - 1]);
+        load_range(&mut tree, &file, Bound::Unbounded, Bound::Excluded(first));
+        load_range(&mut tree, &file, Bound::Included(last), Bound::Unbounded);
+        let below = (Bound::Unbounded, Bound::Excluded(last));
+        let below_last: &[u8] = model.range::<[u8], _>(below).next_back().unwrap().0;
+        let test_cases: &[RangeStop] = &[
+            (
+                Direction::Forward,
+                Bound::Unbounded,
+                Bound::Excluded(first),
+                false,
+            ),
+            (
+                Direction::Forward,
+                Bound::Unbounded,
+                Bound::Included(first),
+                true,
+            ),
+            (
+                Direction::Reverse,
+                Bound::Included(last),
+                Bound::Unbounded,
+                false,
+            ),
+            (
+                Direction::Reverse,
+                Bound::Excluded(last),
+                Bound::Unbounded,
+                false,
+            ),
+            (
+                Direction::Reverse,
+                Bound::Included(below_last),
+                Bound::Unbounded,
+                true,
+            ),
+        ];
+        for (direction, start, end, stops) in test_cases {
+            let mut entries = tree.range(*start, *end, *direction);
+            let stopped: bool = entries.any(|found| found.is_err());
+            assert_eq!(stopped, *stops, "{start:?}..{end:?}, {direction:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_read_twice_is_added_once() {
+        let prefix: [u8; 400] = [9; 400];
+        let long_key = |number: u64| [prefix.as_slice(), &number.to_be_bytes()].concat();
+        let values: BTreeMap<Vec<u8>, Vec<u8>> = (0..1000)
+            .map(|number| (long_key(number), vec![7; 100]))
+            .collect();
+        let model: Model = values
+            .iter()
+            .map(|(key, value)| (key.clone(), (1, value.clone())))
+            .collect();
+        let (mut tree, file): (Tree, MemoryFile) = written(Tree::new(1, values), &model);
+        assert!(tree.pages.level(tree.root) >= 2);
+        let Err(missing) = tree.get(&long_key(500)) else {
+            panic!("the page was read");
+        };
+        assert!(missing.level >= 1);
+        let first: LoadedPage = block_on(Tree::load_page(&file, missing)).unwrap();
+        let second: LoadedPage = block_on(Tree::load_page(&file, missing)).unwrap();
+        tree.add_loaded(first);
+        let pages: usize = tree.pages.len();
+        assert!(!tree.pages.is_missing(&missing));
+        tree.add_loaded(second);
+        assert_eq!(tree.pages.len(), pages);
+        load_range(&mut tree, &file, Bound::Unbounded, Bound::Unbounded);
+        check(&tree, &model, 1);
+    }
+
+    #[test]
+    fn missing_names_the_pages_a_commit_needs() {
+        let (tree, mut model): (Tree, Model) = tree_of(0..3000);
+        let (mut tree, file): (Tree, MemoryFile) = written(tree, &model);
+        let ranges: Vec<KeyRange> = vec![(Bound::Included(key(100)), Bound::Excluded(key(900)))];
+        let keys: KeyWrites = [(key(2000), Some(vec![8; 10])), (key(2900), None)].into();
+        let mut reads: usize = 0;
+        while let Some(missing) = tree.missing(&ranges, keys.keys().map(Vec::as_slice)) {
+            load(&mut tree, &file, missing);
+            reads += 1;
+        }
+        assert!(reads > 2 && reads < tree.pages.len(), "reads: {reads}");
+        apply_to_model(&mut model, 2, &ranges, &keys);
+        tree.apply(2, ranges, keys);
+        load_range(&mut tree, &file, Bound::Unbounded, Bound::Unbounded);
+        check(&tree, &model, 2);
+    }
+
+    #[test]
+    fn a_page_that_shrinks_waits_for_its_sibling() {
+        let (mut tree, mut model, file, separators): (Tree, Model, MemoryFile, Vec<Vec<u8>>) =
+            two_levels();
+        load_range(&mut tree, &file, Bound::Unbounded, Bound::Included(&key(0)));
+        let children = |tree: &Tree| match tree.pages.page(tree.root) {
+            Ok(Page::Inner(root)) => root.children().len(),
+            _ => 0,
+        };
+        let first_leaf = (
+            Bound::Excluded(key(0)),
+            Bound::Excluded(separators[0].clone()),
+        );
+        let deleted = model.range(first_leaf).map(|(key, _)| (key.clone(), None));
+        let deleted: KeyWrites = deleted.collect();
+        apply_to_model(&mut model, 2, &[], &deleted);
+        tree.apply(2, Vec::default(), deleted);
+        assert_eq!(children(&tree), separators.len() + 1);
+        load_range(&mut tree, &file, Bound::Unbounded, Bound::Unbounded);
+        let keys: KeyWrites = [(key(0), None)].into();
+        apply_to_model(&mut model, 3, &[], &keys);
+        tree.apply(3, Vec::default(), keys);
+        assert_eq!(children(&tree), separators.len());
+        check(&tree, &model, 3);
     }
 }

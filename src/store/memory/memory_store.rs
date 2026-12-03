@@ -27,7 +27,7 @@ impl Store for MemoryStore {
     type Snapshot<'a> = MemorySnapshot;
 
     fn begin_with_isolation(&self, isolation: Isolation) -> MemoryTransaction<'_> {
-        MemoryTransaction::new(self.store.begin(isolation))
+        MemoryTransaction::new(self.store.begin(isolation, &()))
     }
 
     fn snapshot(&self) -> MemorySnapshot {
