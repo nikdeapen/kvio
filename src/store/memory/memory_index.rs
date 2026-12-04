@@ -8,6 +8,7 @@ use std::ops::Bound;
 ///
 /// # Note
 /// - It has no file, so no part of it is ever missing, and a pin keeps nothing.
+/// - It reads as of its current version only. No read of it stops, so none reads on as of a pin.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryIndex {
     version: u64,
@@ -47,12 +48,15 @@ impl Index for MemoryIndex {
         Ok(self.entries.get(key).map(Entry::to_index_entry))
     }
 
-    fn range<'a>(
+    fn range_at<'a>(
         &'a self,
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
+        version: u64,
     ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a, Infallible>), Infallible>> {
+        debug_assert_eq!(version, self.version);
+
         let mut entries = self.entries.range::<[u8], _>((start, end));
         let next = move || match direction {
             Direction::Forward => entries.next(),

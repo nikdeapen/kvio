@@ -166,23 +166,6 @@ impl Tree {
         let leaf: &LeafPage = self.leaf(key)?;
         Ok(leaf.get(key).and_then(|entry| entry.at(version)))
     }
-
-    /// Gets the entries between the `start` and the `end` as of the `version`, in the `direction`.
-    ///
-    /// # Note
-    /// - The `version` is the current one or a pinned one.
-    ///
-    /// # Panics
-    /// - If the `start` is after the `end`, or they are equal and both excluded.
-    pub(crate) fn range_at<'a>(
-        &'a self,
-        start: Bound<&'a [u8]>,
-        end: Bound<&'a [u8]>,
-        direction: Direction,
-        version: u64,
-    ) -> TreeRange<'a> {
-        TreeRange::new(&self.pages, self.root, start, end, direction, version)
-    }
 }
 
 impl Index for Tree {
@@ -199,13 +182,14 @@ impl Index for Tree {
         self.get_at(key, self.version)
     }
 
-    fn range<'a>(
+    fn range_at<'a>(
         &'a self,
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
+        version: u64,
     ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a, ValueRun>), MissingPage>> {
-        self.range_at(start, end, direction, self.version)
+        TreeRange::new(&self.pages, self.root, start, end, direction, version)
     }
 
     fn missing<'k>(

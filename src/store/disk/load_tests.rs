@@ -5,12 +5,14 @@ use crate::disk::{
 use crate::store::suite::{Random, block_on};
 use crate::transact::Transaction;
 use crate::{
-    Bounds, CountRange, Delete, DeleteRange, Direction, Error, Get, KeyValue, Scan, Set,
+    Bounds, CountRange, Delete, DeleteRange, Direction, Error, Get, Index, KeyValue, Scan, Set,
     SetStamped, Store,
 };
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::ops::{Bound, Range, RangeBounds};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 
 /// The keys and values that a store should have.
@@ -374,6 +376,176 @@ fn a_scan_in_pieces_conflicts_with_commits_to_its_range() {
         );
         drop(store);
     }
+}
+
+/// Starts the `read`, which waits at the leaf of the key of the `number`, then makes the `commit`.
+///
+/// # Note
+/// - It gives what the read gives once it goes on, after the commit.
+fn read_around_commit<T>(
+    file: &FaultFile,
+    store: &DiskStore,
+    number: u64,
+    read: impl Future<Output = T>,
+    commit: impl FnOnce(),
+) -> T {
+    let Err(missing) = Index::get(&*store.tree(), &key(number)) else {
+        panic!("the leaf of the key is in memory");
+    };
+    file.stall_reads_at(Some(missing.block));
+    let mut context: Context = Context::from_waker(Waker::noop());
+    let mut read = pin!(read);
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    file.stall_reads_at(None);
+    commit();
+    let Poll::Ready(found) = read.as_mut().poll(&mut context) else {
+        panic!("the read still waits");
+    };
+    found
+}
+
+/// Sets the key of the `number` in the `store` to the `value`. No value deletes the key.
+fn write(store: &DiskStore, number: u64, value: Option<&[u8]>) {
+    let written: Result<(), Error> = match value {
+        Some(value) => block_on(store.set(&key(number), value)),
+        None => block_on(store.delete(&key(number))),
+    };
+    assert_eq!(written, Ok(()));
+}
+
+#[test]
+fn a_scan_in_pieces_reads_its_range_as_it_was_at_its_start() {
+    let (forward, reverse): (Direction, Direction) = (Direction::Forward, Direction::Reverse);
+    let test_cases: &[(Direction, u64, Option<&[u8]>)] = &[
+        (forward, 20, Some(b"new")),
+        (forward, 20, None),
+        (forward, 21, Some(b"new")),
+        (forward, 3000, Some(b"new")),
+        (forward, 5980, Some(b"new")),
+        (forward, 5981, Some(b"new")),
+        (reverse, 5980, Some(b"new")),
+        (reverse, 5980, None),
+        (reverse, 3000, None),
+        (reverse, 21, Some(b"new")),
+    ];
+    for (direction, number, value) in test_cases {
+        let case: String = format!("direction: {direction:?}, number: {number}, value: {value:?}");
+        let file: FaultFile = FaultFile::new();
+        let model: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+        let store: DiskStore = open(&file);
+        let scan = store.scan(Bound::Unbounded, Bound::Unbounded, *direction, usize::MAX);
+        let commit = || write(&store, *number, *value);
+        let found: Result<Vec<KeyValue>, Error> =
+            read_around_commit(&file, &store, 3000, scan, commit);
+        let mut expected: Vec<KeyValue> = model.into_iter().collect();
+        if *direction == Direction::Reverse {
+            expected.reverse();
+        }
+        assert_eq!(found, Ok(expected), "{case}");
+        let written: Option<Vec<u8>> = value.map(<[u8]>::to_vec);
+        assert_eq!(block_on(store.get(&key(*number))), Ok(written), "{case}");
+        assert!(!store.tree().is_pinned(), "{case}");
+    }
+}
+
+#[test]
+fn a_transaction_conflicts_after_a_scan_in_pieces_whose_range_changed() {
+    let test_cases: &[(u64, bool)] = &[
+        (4, false),
+        (20, true),
+        (21, true),
+        (3000, true),
+        (5970, true),
+        (5990, false),
+    ];
+    for (number, conflicts) in test_cases {
+        let file: FaultFile = FaultFile::new();
+        let _: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+        let store: DiskStore = open(&file);
+        let transaction: DiskTransaction = store.begin();
+        let (start, end): (Vec<u8>, Vec<u8>) = (key(10), key(5980));
+        let (start, end): (Bound<&[u8]>, Bound<&[u8]>) =
+            (Bound::Included(&start), Bound::Included(&end));
+        let scan = transaction.scan(start, end, Direction::Forward, usize::MAX);
+        let commit = || write(&store, *number, Some(b"new"));
+        let found: Result<Vec<KeyValue>, Error> =
+            read_around_commit(&file, &store, 3000, scan, commit);
+        assert_eq!(found.map(|found| found.len()), Ok(2986), "number: {number}");
+        let read: Result<Option<Vec<u8>>, Error> = block_on(transaction.get(b"other"));
+        assert_eq!(read == Err(Error::Conflict), *conflicts, "number: {number}");
+        assert_eq!(block_on(transaction.set(b"other", b"1")), Ok(()));
+        let committed: Result<u64, Error> = block_on(transaction.commit());
+        assert_eq!(
+            committed == Err(Error::Conflict),
+            *conflicts,
+            "number: {number}"
+        );
+    }
+}
+
+#[test]
+fn a_scan_in_pieces_reads_on_as_of_a_later_read_of_its_transaction() {
+    let file: FaultFile = FaultFile::new();
+    let mut model: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+    let store: DiskStore = open(&file);
+    let transaction: DiskTransaction = store.begin();
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+    let scan = transaction.scan(start, end, Direction::Forward, usize::MAX);
+    let commit = || {
+        write(&store, 5980, Some(b"new"));
+        assert_eq!(block_on(transaction.get(&key(0))), Ok(Some(value(0))));
+    };
+    let found: Result<Vec<KeyValue>, Error> = read_around_commit(&file, &store, 3000, scan, commit);
+    model.insert(key(5980), b"new".to_vec());
+    assert_eq!(found, Ok(model.into_iter().collect()));
+    assert_eq!(block_on(transaction.set(b"other", b"1")), Ok(()));
+    assert!(block_on(transaction.commit()).is_ok());
+    assert!(!store.tree().is_pinned());
+}
+
+/// Swaps the values of two keys of the `numbers` in the `store`, in one commit, `count` times.
+fn swap_values(store: &DiskStore, numbers: Range<u64>, count: usize) {
+    let mut random: Random = Random::new(3);
+    let mut values: Vec<Vec<u8>> = numbers.clone().map(value).collect();
+    for _ in 0..count {
+        let (first, second): (usize, usize) = (
+            random.next_below(values.len()),
+            random.next_below(values.len()),
+        );
+        values.swap(first, second);
+        let transaction: DiskTransaction = store.begin();
+        for index in [first, second] {
+            let key: Vec<u8> = key(numbers.start + index as u64);
+            assert_eq!(block_on(transaction.set(&key, &values[index])), Ok(()));
+        }
+        assert!(block_on(transaction.commit()).is_ok());
+    }
+}
+
+/// Gets the values of the `store` in their own order, whichever keys they're of.
+fn sorted_values(store: &DiskStore) -> Result<Vec<Vec<u8>>, Error> {
+    let found: Vec<KeyValue> = entries(store)?;
+    let mut values: Vec<Vec<u8>> = found.into_iter().map(|(_, value)| value).collect();
+    values.sort();
+    Ok(values)
+}
+
+#[test]
+fn scans_in_pieces_read_one_version_while_a_thread_commits() {
+    let file: FaultFile = FaultFile::new();
+    let _: Model = create_closed(&file, 0..2000);
+    let store: DiskStore = open_with(&file, DiskOptions::SMALL_CACHE);
+    let expected: Result<Vec<Vec<u8>>, Error> = sorted_values(&store);
+    thread::scope(|scope| {
+        scope.spawn(|| swap_values(&store, 0..2000, 1000));
+        for _ in 0..2 {
+            scope.spawn(|| {
+                for scan in 0..30 {
+                    assert!(sorted_values(&store) == expected, "scan: {scan}");
+                }
+            });
+        }
+    });
 }
 
 #[test]

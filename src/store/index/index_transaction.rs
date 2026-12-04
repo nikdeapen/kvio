@@ -16,6 +16,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuar
 /// # Note
 /// - Each read checks that the earlier reads still match.
 /// - A read that stops at a part of the index to load loads it, then reads on.
+/// - A scan that stops reads on as of the version it stopped at, under a pin.
 /// - A value in the index's file is read once the index is unlocked, under a pin.
 #[derive(Debug)]
 pub(crate) struct IndexTransaction<'a, I: Index> {
@@ -49,7 +50,10 @@ struct ScanState<'a, I: Index> {
     /// The index of each value in the file with where it is, unless the scan gives no values.
     stored: Option<Vec<(usize, I::Stored)>>,
 
-    /// The pins that keep the stored values in the file.
+    /// The pins of the versions that the scan read at, oldest first.
+    ///
+    /// # Note
+    /// - They keep what the scan reads on as of the last one, and the stored values in the file.
     pins: Vec<PinnedVersion<'a, I>>,
 }
 
@@ -166,18 +170,36 @@ impl<'a, I: Index> ScanState<'a, I> {
 }
 
 impl<'a, I: Index> ScanState<'a, I> {
+    //! Versions
+
+    /// Checks whether the scan pinned the `version` last, so it reads on as of it.
+    fn is_pinned_at(&self, version: u64) -> bool {
+        self.pins.last().is_some_and(|pin| pin.version() == version)
+    }
+
+    /// Pins the current version of the `index` of the `store`, which a part of the scan read at.
+    ///
+    /// # Note
+    /// - The `index` is the store's index, under a lock.
+    fn pin(&mut self, store: &'a IndexStore<I>, index: &I) {
+        self.pins.push(PinnedVersion::new(store, index));
+    }
+}
+
+impl<'a, I: Index> ScanState<'a, I> {
     //! Values
 
     /// Adds the `stored` values that a part of the scan found, if the scan gives values.
     ///
     /// # Note
-    /// - It pins the version of the `index` of the `store`, to keep them in the file.
-    fn add(&mut self, store: &'a IndexStore<I>, index: &I, stored: Vec<(usize, I::Stored)>) {
-        if let Some(values) = &mut self.stored
-            && !stored.is_empty()
-        {
-            values.extend(stored);
-            self.pins.push(PinnedVersion::new(store, index));
+    /// - It gives whether it added one, which a pin has to keep in the file.
+    fn add(&mut self, stored: Vec<(usize, I::Stored)>) -> bool {
+        match &mut self.stored {
+            Some(values) if !stored.is_empty() => {
+                values.extend(stored);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -333,6 +355,7 @@ impl<I: Index> IndexTransaction<'_, I> {
     /// - A value in the index's file is given as empty.
     /// - A scan that gives `values` keeps each one in the file, to read it once the scan is done.
     /// - A scan that stops at a part of the index to load goes on after the last key it passed.
+    /// - It reads on as of the version it stopped at, so no commit since changes what it gives.
     async fn scan_with(
         &self,
         start: Bound<&[u8]>,
@@ -355,6 +378,8 @@ impl<I: Index> IndexTransaction<'_, I> {
     ///
     /// # Note
     /// - The part of the range it covered is added to the reads, and the scan moves past it.
+    /// - It reads as of the version that [IndexTransaction::validate_for] leaves the reads at.
+    /// - It pins that version if it stops or finds a value in the file, unless the scan pinned it.
     ///
     /// # Errors
     /// - [ReadStop::Missing] with the part of the index the scan stopped at.
@@ -370,10 +395,9 @@ impl<I: Index> IndexTransaction<'_, I> {
         let mut guard: MutexGuard<AccessSet> = self.access();
         let access: &mut AccessSet = &mut guard;
         let index: RwLockReadGuard<I> = self.store.read();
-        access.reads.validate(access.version, &*index)?;
-        access.version = index.version();
+        let is_pinned: bool = Self::validate_for(access, &*index, scan)?;
         let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = scan.position.rest(start, end, direction);
-        let committed = index.range(start, end, direction);
+        let committed = index.range_at(start, end, direction, access.version);
         let offset: usize = scan.position.count();
         let mut stored: Vec<(usize, I::Stored)> = Vec::default();
         let visit = Self::visit_from(offset, visit, &mut stored);
@@ -381,11 +405,36 @@ impl<I: Index> IndexTransaction<'_, I> {
         let mut merged: Merged<I::Missing> =
             Self::merge_range(committed, writes, (start, end), direction, rest, visit);
         Self::add_read(&mut access.reads, &mut merged, start, end, direction);
-        scan.add(self.store, &index, stored);
         scan.position.advance(merged.count, merged.last.as_deref());
+        let is_read_later: bool = scan.add(stored) || merged.missing.is_some();
+        if is_read_later && !is_pinned {
+            scan.pin(self.store, &index);
+        }
         merged
             .missing
             .map_or(Ok(()), |missing| Err(ReadStop::Missing(missing)))
+    }
+
+    /// Checks that the reads of the `access` still match the `index`, for a part of the `scan`.
+    ///
+    /// # Note
+    /// - A scan that pinned the version the reads were last checked at reads on as of it instead.
+    /// - Else the reads move to the current version of the index, and the part reads as of it.
+    /// - It gives whether the part reads as of the scan's pin.
+    ///
+    /// # Errors
+    /// - What [Reads::validate] fails with.
+    fn validate_for(
+        access: &mut AccessSet,
+        index: &I,
+        scan: &ScanState<'_, I>,
+    ) -> Result<bool, ReadStop<I::Missing>> {
+        let is_pinned: bool = scan.is_pinned_at(access.version);
+        if !is_pinned {
+            access.reads.validate(access.version, index)?;
+            access.version = index.version();
+        }
+        Ok(is_pinned)
     }
 
     /// Makes the function that the merge of a part of a scan from the `offset` on visits with.

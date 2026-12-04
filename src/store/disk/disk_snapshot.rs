@@ -147,6 +147,7 @@ impl DiskSnapshot<'_> {
             }
         };
         let last: Option<Vec<u8>> = last.map(<[u8]>::to_vec);
+        drop(entries);
         position.advance(count - position.count(), last.as_deref());
         missing.map_or(Ok(()), |missing| Err(ReadStop::Missing(missing)))
     }

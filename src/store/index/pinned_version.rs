@@ -24,6 +24,15 @@ impl<'a, I: Index> PinnedVersion<'a, I> {
     }
 }
 
+impl<I: Index> PinnedVersion<'_, I> {
+    //! Properties
+
+    /// Gets the version that reads can still ask the index for.
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+}
+
 impl<I: Index> Drop for PinnedVersion<'_, I> {
     fn drop(&mut self) {
         self.store.read().unpin(self.version);

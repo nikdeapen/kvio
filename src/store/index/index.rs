@@ -49,6 +49,24 @@ pub(crate) trait Index: Send + Sync {
         start: Bound<&'a [u8]>,
         end: Bound<&'a [u8]>,
         direction: Direction,
+    ) -> impl Iterator<Item = Committed<'a, Self::Stored, Self::Missing>> {
+        self.range_at(start, end, direction, self.version())
+    }
+
+    /// Gets the entries between the `start` and the `end` as of the `version`, in the `direction`.
+    ///
+    /// # Note
+    /// - The `version` is the current one or a pinned one.
+    /// - It stops at a part of the index that is yet to be loaded, and gives it as an error.
+    ///
+    /// # Panics
+    /// - If the `start` is after the `end`, or they are equal and both excluded.
+    fn range_at<'a>(
+        &'a self,
+        start: Bound<&'a [u8]>,
+        end: Bound<&'a [u8]>,
+        direction: Direction,
+        version: u64,
     ) -> impl Iterator<Item = Committed<'a, Self::Stored, Self::Missing>>;
 
     /// Gets a part of the index that is yet to be loaded, which a commit of the writes needs.
