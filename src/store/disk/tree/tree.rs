@@ -148,26 +148,6 @@ impl Tree {
     }
 }
 
-impl Tree {
-    //! Versions
-
-    /// Gets the value of the `key` as of the `version`.
-    ///
-    /// # Note
-    /// - The `version` is the current one or a pinned one.
-    ///
-    /// # Errors
-    /// - The page on the way down to the key's leaf that is yet to be read.
-    pub(crate) fn get_at(
-        &self,
-        key: &[u8],
-        version: u64,
-    ) -> Result<Option<IndexEntry<'_, ValueRun>>, MissingPage> {
-        let leaf: &LeafPage = self.leaf(key)?;
-        Ok(leaf.get(key).and_then(|entry| entry.at(version)))
-    }
-}
-
 impl Index for Tree {
     type File = StoreFile;
     type Missing = MissingPage;
@@ -178,8 +158,13 @@ impl Index for Tree {
         self.version
     }
 
-    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_, ValueRun>>, MissingPage> {
-        self.get_at(key, self.version)
+    fn get_at(
+        &self,
+        key: &[u8],
+        version: u64,
+    ) -> Result<Option<IndexEntry<'_, ValueRun>>, MissingPage> {
+        let leaf: &LeafPage = self.leaf(key)?;
+        Ok(leaf.get(key).and_then(|entry| entry.at(version)))
     }
 
     fn range_at<'a>(

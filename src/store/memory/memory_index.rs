@@ -44,7 +44,13 @@ impl Index for MemoryIndex {
         self.version
     }
 
-    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_, Infallible>>, Infallible> {
+    fn get_at(
+        &self,
+        key: &[u8],
+        version: u64,
+    ) -> Result<Option<IndexEntry<'_, Infallible>>, Infallible> {
+        debug_assert_eq!(version, self.version);
+
         Ok(self.entries.get(key).map(Entry::to_index_entry))
     }
 

@@ -128,35 +128,62 @@ fn read_while_written_over<T>(
     found
 }
 
-#[test]
-fn a_scan_in_pieces_reads_an_old_large_value_after_its_overwritten() {
-    let file: FaultFile = FaultFile::new();
-    let store: DiskStore = create_with_a(&file);
-    let mut model: Model = (0..1000)
-        .map(|number| (key(number), vec![7; 100]))
-        .collect();
-    for (key, value) in &model {
-        assert_eq!(block_on(store.set(key, value)), Ok(()));
-    }
-    model.insert(b"a".to_vec(), large(1));
-    assert_eq!(block_on(store.close()), Ok(()));
-    let store: DiskStore = block_on(DiskStore::open_in(StoreFile::Fault(file.clone()))).unwrap();
-    let Err(missing) = Index::get(&*store.tree(), &key(500)) else {
+/// Makes the `read` wait at the leaf of the key of the `number`, then go on after [write_over_a].
+///
+/// # Note
+/// - It gives what the read gives.
+fn read_around_write_over<T>(
+    file: &FaultFile,
+    store: &DiskStore,
+    number: u64,
+    read: impl Future<Output = T>,
+) -> T {
+    let Err(missing) = Index::get(&*store.tree(), &key(number)) else {
         panic!("the leaf of the key is in memory");
     };
     file.stall_reads_at(Some(missing.block));
-    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
-    let mut scan = pin!(store.scan(start, end, Direction::Forward, usize::MAX));
     let mut context: Context = Context::from_waker(Waker::noop());
-    assert!(scan.as_mut().poll(&mut context).is_pending());
+    let mut read = pin!(read);
+    assert!(read.as_mut().poll(&mut context).is_pending());
     file.stall_reads_at(None);
-    write_over_a(&store);
-    let Poll::Ready(found) = scan.as_mut().poll(&mut context) else {
-        panic!("the scan still waits");
+    write_over_a(store);
+    let Poll::Ready(found) = read.as_mut().poll(&mut context) else {
+        panic!("the read still waits");
     };
-    let found: Result<Vec<KeyValue>, Error> = found;
-    assert_eq!(found.map(|found| found.into_iter().collect()), Ok(model));
-    assert!(!store.tree().is_pinned());
+    found
+}
+
+#[test]
+fn reads_in_pieces_read_an_old_large_value_after_its_overwritten() {
+    let test_cases: &[&str] = &["scan", "get many"];
+    for name in test_cases {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore = create_with_a(&file);
+        for number in 0..1000 {
+            assert_eq!(block_on(store.set(&key(number), &[7; 100])), Ok(()));
+        }
+        assert_eq!(block_on(store.close()), Ok(()));
+        let store: DiskStore =
+            block_on(DiskStore::open_in(StoreFile::Fault(file.clone()))).unwrap();
+        let keys: [Vec<u8>; 3] = [key(0), key(500), b"a".to_vec()];
+        let all: Bound<&[u8]> = Bound::Unbounded;
+        let found: Result<Vec<Vec<u8>>, Error> = match *name {
+            "scan" => {
+                let scan = store.scan(all, all, Direction::Forward, usize::MAX);
+                let found = read_around_write_over(&file, &store, 500, scan)
+                    .map(|found| found.into_iter().filter(|(key, _)| keys.contains(key)));
+                found.map(|found| found.map(|(_, value)| value).collect())
+            }
+            _ => {
+                let keys: [&[u8]; 3] = keys.each_ref().map(Vec::as_slice);
+                read_around_write_over(&file, &store, 500, store.get_many(&keys))
+                    .map(|found| found.into_iter().flatten().collect())
+            }
+        };
+        let expected: Vec<Vec<u8>> = vec![vec![7; 100], vec![7; 100], large(1)];
+        assert!(found == Ok(expected), "read: {name}");
+        assert!(!store.tree().is_pinned(), "read: {name}");
+    }
 }
 
 #[test]

@@ -1,6 +1,8 @@
 use crate::store::suite::{Random, block_on};
 use crate::transact::Transaction;
-use crate::{CountRange, Direction, Error, Get, KeyValue, Scan, Set, SetStamped, Snapshot, Store};
+use crate::{
+    CountRange, Direction, Error, Get, GetMany, KeyValue, Scan, Set, SetStamped, Snapshot, Store,
+};
 use std::ops::Bound;
 use std::thread;
 
@@ -81,6 +83,14 @@ fn total<R: Scan>(source: &R) -> Result<i64, Error> {
         .sum())
 }
 
+/// Adds up the balance of every account, which one read of the `source` gets by its key.
+fn total_by_key<R: GetMany>(source: &R) -> Result<i64, Error> {
+    let keys: Vec<Vec<u8>> = (0..ACCOUNTS).map(account).collect();
+    let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    let values: Vec<Option<Vec<u8>>> = block_on(source.get_many(&keys))?;
+    Ok(values.into_iter().map(to_number).sum())
+}
+
 /// Takes one from the `key` in a transaction, if `x` and `y` add up to more than zero.
 ///
 /// # Note
@@ -131,6 +141,8 @@ pub(crate) fn transfers_keep_total<S: Store>(store: &S) {
             retry(|| transfer(store, &account(from), &account(to), amount));
             let snapshot: S::Snapshot<'_> = store.snapshot();
             assert_eq!(total(&snapshot), Ok(expected), "thread: {index}");
+            assert_eq!(total(store), Ok(expected), "thread: {index}");
+            assert_eq!(total_by_key(store), Ok(expected), "thread: {index}");
         }
     });
     assert_eq!(total(store), Ok(expected));

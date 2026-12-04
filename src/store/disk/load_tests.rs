@@ -5,8 +5,8 @@ use crate::disk::{
 use crate::store::suite::{Random, block_on};
 use crate::transact::Transaction;
 use crate::{
-    Bounds, CountRange, Delete, DeleteRange, Direction, Error, Get, Index, KeyValue, Scan, Set,
-    SetStamped, Store,
+    Bounds, CountRange, Delete, DeleteRange, Direction, Error, Get, GetMany, Index, KeyValue, Scan,
+    Set, SetStamped, Store,
 };
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -498,6 +498,89 @@ fn a_scan_in_pieces_reads_on_as_of_a_later_read_of_its_transaction() {
     let found: Result<Vec<KeyValue>, Error> = read_around_commit(&file, &store, 3000, scan, commit);
     model.insert(key(5980), b"new".to_vec());
     assert_eq!(found, Ok(model.into_iter().collect()));
+    assert_eq!(block_on(transaction.set(b"other", b"1")), Ok(()));
+    assert!(block_on(transaction.commit()).is_ok());
+    assert!(!store.tree().is_pinned());
+}
+
+#[test]
+fn a_get_of_many_keys_in_pieces_reads_them_as_they_were_at_its_start() {
+    let test_cases: &[(u64, Option<&[u8]>)] = &[
+        (20, Some(b"new")),
+        (20, None),
+        (21, Some(b"new")),
+        (3000, Some(b"new")),
+        (5980, Some(b"new")),
+        (5980, None),
+    ];
+    for (number, value) in test_cases {
+        let case: String = format!("number: {number}, value: {value:?}");
+        let file: FaultFile = FaultFile::new();
+        let model: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+        let store: DiskStore = open(&file);
+        let keys: [Vec<u8>; 4] = [key(20), key(21), key(3000), key(5980)];
+        let expected: Vec<Option<Vec<u8>>> =
+            keys.iter().map(|key| model.get(key).cloned()).collect();
+        let keys: [&[u8]; 4] = keys.each_ref().map(Vec::as_slice);
+        let commit = || write(&store, *number, *value);
+        let found: Result<Vec<Option<Vec<u8>>>, Error> =
+            read_around_commit(&file, &store, 3000, store.get_many(&keys), commit);
+        assert_eq!(found, Ok(expected), "{case}");
+        let written: Option<Vec<u8>> = value.map(<[u8]>::to_vec);
+        assert_eq!(block_on(store.get(&key(*number))), Ok(written), "{case}");
+        assert!(!store.tree().is_pinned(), "{case}");
+    }
+}
+
+#[test]
+fn a_transaction_conflicts_after_a_get_of_many_keys_in_pieces_that_changed() {
+    let test_cases: &[(u64, bool)] = &[
+        (4, false),
+        (20, true),
+        (21, true),
+        (3000, true),
+        (5980, true),
+        (5990, false),
+    ];
+    for (number, conflicts) in test_cases {
+        let file: FaultFile = FaultFile::new();
+        let _: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+        let store: DiskStore = open(&file);
+        let transaction: DiskTransaction = store.begin();
+        let keys: [Vec<u8>; 4] = [key(20), key(21), key(3000), key(5980)];
+        let keys: [&[u8]; 4] = keys.each_ref().map(Vec::as_slice);
+        let commit = || write(&store, *number, Some(b"new"));
+        let found: Result<Vec<Option<Vec<u8>>>, Error> =
+            read_around_commit(&file, &store, 3000, transaction.get_many(&keys), commit);
+        assert_eq!(found.map(|found| found.len()), Ok(4), "number: {number}");
+        let read: Result<Option<Vec<u8>>, Error> = block_on(transaction.get(b"other"));
+        assert_eq!(read == Err(Error::Conflict), *conflicts, "number: {number}");
+        assert_eq!(block_on(transaction.set(b"other", b"1")), Ok(()));
+        let committed: Result<u64, Error> = block_on(transaction.commit());
+        assert_eq!(
+            committed == Err(Error::Conflict),
+            *conflicts,
+            "number: {number}"
+        );
+    }
+}
+
+#[test]
+fn a_get_of_many_keys_in_pieces_reads_on_as_of_a_later_read_of_its_transaction() {
+    let file: FaultFile = FaultFile::new();
+    let _: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+    let store: DiskStore = open(&file);
+    let transaction: DiskTransaction = store.begin();
+    let keys: [Vec<u8>; 3] = [key(20), key(3000), key(5980)];
+    let keys: [&[u8]; 3] = keys.each_ref().map(Vec::as_slice);
+    let commit = || {
+        write(&store, 5980, Some(b"new"));
+        assert_eq!(block_on(transaction.get(&key(0))), Ok(Some(value(0))));
+    };
+    let found: Result<Vec<Option<Vec<u8>>>, Error> =
+        read_around_commit(&file, &store, 3000, transaction.get_many(&keys), commit);
+    let expected: [Vec<u8>; 3] = [value(20), value(3000), b"new".to_vec()];
+    assert_eq!(found, Ok(expected.map(Some).to_vec()));
     assert_eq!(block_on(transaction.set(b"other", b"1")), Ok(()));
     assert!(block_on(transaction.commit()).is_ok());
     assert!(!store.tree().is_pinned());

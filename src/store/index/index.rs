@@ -35,7 +35,22 @@ pub(crate) trait Index: Send + Sync {
     ///
     /// # Errors
     /// - The part of the index that the key is in, if it's yet to be loaded.
-    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_, Self::Stored>>, Self::Missing>;
+    fn get(&self, key: &[u8]) -> Result<Option<IndexEntry<'_, Self::Stored>>, Self::Missing> {
+        self.get_at(key, self.version())
+    }
+
+    /// Gets the entry of the `key` as of the `version`.
+    ///
+    /// # Note
+    /// - The `version` is the current one or a pinned one.
+    ///
+    /// # Errors
+    /// - The part of the index that the key is in, if it's yet to be loaded.
+    fn get_at(
+        &self,
+        key: &[u8],
+        version: u64,
+    ) -> Result<Option<IndexEntry<'_, Self::Stored>>, Self::Missing>;
 
     /// Gets the entries between the `start` and the `end` with their keys, in the `direction`.
     ///
