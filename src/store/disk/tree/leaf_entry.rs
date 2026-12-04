@@ -107,6 +107,11 @@ impl LeafEntry {
         self.versions.len()
     }
 
+    /// Gets the version of the newest commit that wrote the key, unless the entry has no versions.
+    pub(crate) fn newest(&self) -> Option<u64> {
+        self.versions.first().map(|newest| newest.version)
+    }
+
     /// Checks whether the entry has no versions left.
     pub(crate) fn is_empty(&self) -> bool {
         self.versions.is_empty()

@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// - Its leaves hold the entries in key order. Its inner pages lead each key to one leaf.
 /// - Every leaf is at the same depth.
 /// - A page that grows too large for a block splits into pages of about the same length.
+/// - A leaf splits at a key that was written in key order, so keys written in order fill it.
 /// - A page that shrinks to a quarter of a block merges with a sibling, if the two fit in one.
 /// - It keeps the old values that a read as of a pinned version can see.
 /// - Once the last pin of a version is gone, the next commit drops the values only it could see.
@@ -382,6 +383,7 @@ impl Tree {
         let Some(Page::Leaf(leaf)) = self.pages.page_mut(id) else {
             return;
         };
+        let is_added: bool = leaf.get(key).is_none();
         let mut retired: Vec<BlockId> = Vec::default();
         let is_written: bool = leaf.write(key, version, value, horizon, &mut retired);
         let is_stale: bool = leaf.get(key).is_some_and(|entry| entry.len() > 1);
@@ -393,7 +395,7 @@ impl Tree {
             self.stale.push_back((version, key.to_vec()));
         }
         self.touch(&steps, id);
-        self.balance(steps, id);
+        self.balance(steps, id, is_added.then_some(key));
     }
 
     /// Deletes the keys between the `start` and the `end`.
@@ -438,7 +440,7 @@ impl Tree {
         self.pages.retire(retired);
         if is_pruned {
             self.touch(&steps, id);
-            self.balance(steps, id);
+            self.balance(steps, id, None);
         }
     }
 
@@ -461,11 +463,12 @@ impl Tree {
     ///
     /// # Note
     /// - It splits a page that is too large, and merges one that is too small.
-    fn balance(&mut self, steps: Vec<Step>, id: PageId) {
+    /// - The `added` key is of the entry that a write just added to the page, if one did.
+    fn balance(&mut self, steps: Vec<Step>, id: PageId, added: Option<&[u8]>) {
         let Ok(page) = self.pages.page(id) else {
             return;
         };
-        let cuts: Vec<usize> = page.cuts();
+        let cuts: Vec<usize> = page.cuts(added);
         if !cuts.is_empty() {
             self.split(steps, id, &cuts);
         } else if steps.is_empty() {
@@ -492,7 +495,7 @@ impl Tree {
         if let Some(Page::Inner(parent)) = self.pages.page_mut(step.page) {
             parent.insert(step.index, children);
         }
-        self.balance(steps, step.page);
+        self.balance(steps, step.page, None);
     }
 
     /// Makes a new root with the old root as its only child, and gives the step down to it.
@@ -528,7 +531,7 @@ impl Tree {
             left.merge(key, right);
         }
         self.pages.touch(left);
-        self.balance(steps, step.page);
+        self.balance(steps, step.page, None);
     }
 
     /// Gets the index of the child of the `step` that merges with the child after it.
@@ -902,7 +905,7 @@ mod tests {
     /// - Each key is at least the `low` key and below the `high` key.
     fn audit(tree: &Tree, id: PageId, low: Option<&[u8]>, high: Option<&[u8]>) -> usize {
         let page: &Page = tree.pages.page(id).unwrap();
-        assert!(page.cuts().is_empty(), "page: {id:?}");
+        assert!(page.cuts(None).is_empty(), "page: {id:?}");
         let is_in =
             |key: &[u8]| low.is_none_or(|low| key >= low) && high.is_none_or(|high| key < high);
         match page {
@@ -1267,6 +1270,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Gets the leaves under the page with the `id`, in key order.
+    fn leaves(tree: &Tree, id: PageId) -> Vec<&LeafPage> {
+        match tree.pages.page(id).unwrap() {
+            Page::Leaf(leaf) => vec![leaf],
+            Page::Inner(inner) => {
+                let children = inner.children().iter();
+                children.flat_map(|child| leaves(tree, *child)).collect()
+            }
+        }
+    }
+
+    /// Makes the writes that set the keys of the `numbers`. Each value has 100 bytes.
+    fn sets(numbers: impl Iterator<Item = u64>) -> KeyWrites {
+        numbers
+            .map(|number| (key(number), Some(vec![7; 100])))
+            .collect()
+    }
+
+    #[test]
+    fn keys_written_in_order_fill_their_leaves() {
+        for per_commit in [1, 7, 1000] {
+            let mut tree: Tree = Tree::default();
+            for (version, first) in (0..1000).step_by(per_commit).enumerate() {
+                let keys: KeyWrites = sets(first..(first + per_commit as u64).min(1000));
+                tree.apply(version as u64 + 1, Vec::default(), keys);
+            }
+            assert!(audit(&tree, tree.root, None, None) >= 2);
+            let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
+            let entry: usize = leaves[0].entries()[0].encoded_len();
+            for (index, leaf) in leaves[..leaves.len() - 1].iter().enumerate() {
+                let len: usize = leaf.encoded_len();
+                assert!(
+                    len + entry > Page::MAX_LEN,
+                    "per commit: {per_commit}, leaf: {index}, len: {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keys_written_in_order_between_others_fill_their_leaves() {
+        let (mut tree, mut model): (Tree, Model) = tree_of((0..500).chain(9000..9500));
+        for number in 1000..3000 {
+            let version: u64 = number - 998;
+            let keys: KeyWrites = sets(number..number + 1);
+            apply_to_model(&mut model, version, &[], &keys);
+            tree.apply(version, Vec::default(), keys);
+        }
+        check(&tree, &model, 2001);
+        let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
+        let entry: usize = leaves[0].entries()[0].encoded_len();
+        let per_leaf: usize = (Page::MAX_LEN - Page::HEADER_LEN) / entry;
+        let fewest: usize = model.len().div_ceil(per_leaf);
+        assert!(
+            leaves.len() * 10 <= fewest * 11,
+            "leaves: {}, fewest: {fewest}",
+            leaves.len()
+        );
     }
 
     #[test]

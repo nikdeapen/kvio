@@ -26,6 +26,18 @@ impl LeafPage {
             .binary_search_by(|entry| entry.key.as_slice().cmp(key))
     }
 
+    /// Gets the index of the entry of the `key`, if the key was written in key order.
+    ///
+    /// # Note
+    /// - It was if each entry after it is from an earlier commit than the entry before it.
+    /// - So the last entry was, and the first one wasn't.
+    pub(crate) fn ordered_index(&self, key: &[u8]) -> Option<usize> {
+        let index: usize = self.search(key).ok()?;
+        let before: Option<u64> = self.entries[index.checked_sub(1)?].newest();
+        let mut after = self.entries[index + 1..].iter();
+        after.all(|entry| entry.newest() < before).then_some(index)
+    }
+
     /// Gets the length of the encoded page.
     pub(crate) fn encoded_len(&self) -> usize {
         let entries: usize = self.entries.iter().map(LeafEntry::encoded_len).sum();
@@ -238,6 +250,34 @@ mod tests {
         assert!(!page.prune(b"c", 2, &mut Vec::default()));
         assert_eq!(keys(&page), [b"b"]);
         assert_eq!(page.get(b"b").map(LeafEntry::len), Some(1));
+    }
+
+    #[test]
+    fn ordered_index() {
+        let mut page: LeafPage = LeafPage::default();
+        let written: [(&[u8], u64); 6] = [
+            (b"a", 5),
+            (b"b", 2),
+            (b"c", 4),
+            (b"d", 4),
+            (b"e", 4),
+            (b"f", 1),
+        ];
+        for (key, version) in written {
+            assert!(page.write(key, version, Some(key.to_vec()), 0, &mut Vec::default()));
+        }
+        let test_cases: &[(&[u8], Option<usize>)] = &[
+            (b"a", None),
+            (b"b", Some(1)),
+            (b"c", None),
+            (b"d", None),
+            (b"e", Some(4)),
+            (b"f", Some(5)),
+            (b"g", None),
+        ];
+        for (key, expected) in test_cases {
+            assert_eq!(page.ordered_index(key), *expected, "key: {key:?}");
+        }
     }
 
     #[test]
