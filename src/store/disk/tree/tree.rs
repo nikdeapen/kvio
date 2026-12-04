@@ -677,9 +677,14 @@ impl Tree {
     ///
     /// # Note
     /// - The run of a dropped value is retired, since the checkpoint on disk names it.
-    /// - A leaf that is yet to be read names the run in the file already.
+    ///
+    /// # Panics
+    /// - If the leaf of the value's key is yet to be read. A changed page stays until it's saved.
     fn save_run(&mut self, value: ValueImage) {
-        let Ok((_, id)) = self.path(&value.key) else {
+        let path: Result<(Vec<Step>, PageId), MissingPage> = self.path(&value.key);
+        debug_assert!(path.is_ok());
+
+        let Ok((_, id)) = path else {
             return;
         };
         let is_saved: bool = match self.pages.page_mut(id) {
