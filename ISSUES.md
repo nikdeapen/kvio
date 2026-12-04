@@ -7,7 +7,6 @@
 - Fill leaves past half when keys are written in reverse order, since each split leaves two half-full pages.
 - Copy and write less of the free-block map at each checkpoint, since the whole map grows with the free runs.
 - Write changed inner pages early too, since an early write of a leaf changes the pages above it and they stay until a checkpoint.
-- Check a transaction's reads in pieces, since a check that loads pages holds each page it reads until it's done.
 - Keep the pages that a replay at open changes within the cache, since they stay in memory until the open's checkpoint.
 - Count the slots of a loaded inner page's unread children toward the cache, since only pages count now.
 - Pick the pages to drop or write early without a pass over every slot, since each pick sorts the pages in memory.

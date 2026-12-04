@@ -1,3 +1,4 @@
+use crate::store::index::RecentWrites;
 use crate::transact::Isolation;
 use crate::{Direction, Error, HeldUses, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
 use std::collections::BTreeMap;
@@ -10,6 +11,7 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[derive(Debug, Default)]
 pub(crate) struct IndexStore<I> {
     index: RwLock<I>,
+    recent: RecentWrites,
     savepoints: AtomicU64,
 }
 
@@ -23,6 +25,7 @@ impl<I: Index> IndexStore<I> {
     pub(crate) fn new(index: I) -> Self {
         Self {
             index: RwLock::new(index),
+            recent: RecentWrites::default(),
             savepoints: AtomicU64::default(),
         }
     }
@@ -44,6 +47,11 @@ impl<I: Index> IndexStore<I> {
 
 impl<I: Index> IndexStore<I> {
     //! Properties
+
+    /// Gets the keys that the recent commits wrote.
+    pub(super) fn recent(&self) -> &RecentWrites {
+        &self.recent
+    }
 
     /// Gets the sequence number of the last commit.
     pub(crate) fn sequence(&self) -> u64 {

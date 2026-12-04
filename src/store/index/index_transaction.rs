@@ -1,4 +1,4 @@
-use crate::store::index::{Reads, Writes};
+use crate::store::index::{LaterWrites, Reads, Writes};
 use crate::transact::{Isolation, Savepoint};
 use crate::{
     Bounds, Buffers, Committed, CountRange, Delete, DeleteRange, Direction, Error, Exists, Get,
@@ -9,12 +9,12 @@ use std::convert::Infallible;
 use std::iter::Peekable;
 use std::mem;
 use std::ops::Bound;
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 /// A transaction on an [IndexStore].
 ///
 /// # Note
-/// - Each read checks that the earlier reads still match.
+/// - Each read checks that the earlier reads still match. See [IndexTransaction::validate].
 /// - A read that stops at a part of the index to load loads it, then reads on.
 /// - A scan or a read of many keys that stops reads on as of the version it stopped at.
 /// - A value in the index's file is read once the index is unlocked, under a pin.
@@ -31,6 +31,9 @@ pub(crate) struct IndexTransaction<'a, I: Index> {
 struct AccessSet {
     /// The store's version when the reads were last checked.
     version: u64,
+
+    /// The writes of the commits after the version, from the first read on.
+    later: Option<Arc<LaterWrites>>,
 
     reads: Reads,
     writes: Writes,
@@ -64,9 +67,6 @@ struct Merged<M> {
     /// The number of entries.
     count: usize,
 
-    /// The key and version of each committed entry that the merge passed, in its order.
-    seen: Vec<(Vec<u8>, u64)>,
-
     /// The last key the merge passed, if it stopped before the end of the range.
     last: Option<Vec<u8>>,
 
@@ -76,6 +76,9 @@ struct Merged<M> {
 
 /// A written key with what was written to it.
 type Written<'a> = (&'a Vec<u8>, &'a Option<Vec<u8>>);
+
+/// The bounds of a range of keys.
+type KeyBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
 
 impl<'a, I: Index> IndexTransaction<'a, I> {
     //! Construction
@@ -101,6 +104,31 @@ impl<I: Index> IndexTransaction<'_, I> {
     /// Locks the reads and writes.
     fn access(&self) -> MutexGuard<'_, AccessSet> {
         self.access.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<I: Index> IndexTransaction<'_, I> {
+    //! Validation
+
+    /// Checks that the reads of the `access` still match, and moves them to the current version.
+    ///
+    /// # Note
+    /// - The `index` is the one of the `store`, under a lock. Its version is the current one.
+    /// - The reads match if no commit since they were last checked wrote a key that was read.
+    /// - So a key that was written still conflicts if it holds what it held before.
+    /// - The writes of the later commits are held from here on, for the next check.
+    ///
+    /// # Errors
+    /// - [Error::Conflict] if the reads don't match.
+    fn validate(store: &IndexStore<I>, access: &mut AccessSet, index: &I) -> Result<(), Error> {
+        let current: u64 = index.version();
+        match &access.later {
+            Some(_) if access.version == current => {}
+            Some(later) => access.later = Some(later.check(&access.reads).ok_or(Error::Conflict)?),
+            None => access.later = Some(store.recent().later()),
+        }
+        access.version = current;
+        Ok(())
     }
 }
 
@@ -144,10 +172,9 @@ impl<I: Index> IndexTransaction<'_, I> {
             return Ok(ValueRead::new(value, buffer, |never| match never {}));
         }
         let index: RwLockReadGuard<I> = self.store.read();
-        access.reads.validate(access.version, &*index)?;
-        access.version = index.version();
+        Self::validate(self.store, &mut access, &*index)?;
         let entry: Option<IndexEntry<I::Stored>> = index.get(key).map_err(ReadStop::Missing)?;
-        access.reads.add_key(key, entry.map(|entry| entry.version));
+        access.reads.add_key(key);
         let value: Option<IndexValue<I::Stored>> = entry.map(|entry| entry.value);
         let pin = |stored: I::Stored| (stored, PinnedVersion::new(self.store, &index));
         Ok(ValueRead::new(value, buffer, pin))
@@ -232,7 +259,6 @@ impl<M> Merged<M> {
     fn new() -> Self {
         Self {
             count: 0,
-            seen: Vec::default(),
             last: None,
             missing: None,
         }
@@ -253,9 +279,6 @@ impl<M> Merged<M> {
         write: Option<&'v Option<Vec<u8>>>,
         writes: &Writes,
     ) -> Option<IndexValue<'v, S>> {
-        if let Some(entry) = entry {
-            self.seen.push((key.to_vec(), entry.version));
-        }
         let value: Option<IndexValue<S>> = match write {
             Some(write) => write.as_deref().map(IndexValue::Bytes),
             None if writes.is_range_deleted(key) => None,
@@ -270,18 +293,17 @@ impl<M> Merged<M> {
     /// # Note
     /// - It goes up to the last key the merge passed, in the `direction`.
     /// - It gives nothing if the merge stopped before it passed a key.
-    fn covered(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
+    fn covered<'k>(
+        &'k self,
+        start: Bound<&'k [u8]>,
+        end: Bound<&'k [u8]>,
         direction: Direction,
-    ) -> Option<KeyRange> {
-        let (start, end): KeyRange = (start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec));
+    ) -> Option<KeyBounds<'k>> {
         match (&self.last, direction) {
             (None, _) if self.missing.is_some() => None,
             (None, _) => Some((start, end)),
-            (Some(last), Direction::Forward) => Some((start, Bound::Included(last.clone()))),
-            (Some(last), Direction::Reverse) => Some((Bound::Included(last.clone()), end)),
+            (Some(last), Direction::Forward) => Some((start, Bound::Included(last))),
+            (Some(last), Direction::Reverse) => Some((Bound::Included(last), end)),
         }
     }
 }
@@ -387,6 +409,7 @@ impl<I: Index> IndexTransaction<'_, I> {
     ///
     /// # Note
     /// - The part of the range it covered is added to the reads, and the scan moves past it.
+    /// - A scan that hit its limit only depends on the keys up to the last one it gave.
     /// - It reads as of the version that [IndexTransaction::validate_for] leaves the reads at.
     /// - It pins that version if it stops or finds a value in the file, unless the scan pinned it.
     ///
@@ -404,16 +427,18 @@ impl<I: Index> IndexTransaction<'_, I> {
         let mut guard: MutexGuard<AccessSet> = self.access();
         let access: &mut AccessSet = &mut guard;
         let index: RwLockReadGuard<I> = self.store.read();
-        let is_pinned: bool = Self::validate_for(access, &*index, scan)?;
+        let is_pinned: bool = self.validate_for(access, &*index, scan)?;
         let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = scan.position.rest(start, end, direction);
         let committed = index.range_at(start, end, direction, access.version);
         let offset: usize = scan.position.count();
         let mut stored: Vec<(usize, I::Stored)> = Vec::default();
         let visit = Self::visit_from(offset, visit, &mut stored);
         let (writes, rest): (&Writes, usize) = (&access.writes, limit - offset);
-        let mut merged: Merged<I::Missing> =
+        let merged: Merged<I::Missing> =
             Self::merge_range(committed, writes, (start, end), direction, rest, visit);
-        Self::add_read(&mut access.reads, &mut merged, start, end, direction);
+        if let Some((start, end)) = merged.covered(start, end, direction) {
+            access.reads.add_range(start, end);
+        }
         scan.position.advance(merged.count, merged.last.as_deref());
         let is_read_later: bool = scan.add(stored) || merged.missing.is_some();
         if is_read_later && !is_pinned {
@@ -432,16 +457,16 @@ impl<I: Index> IndexTransaction<'_, I> {
     /// - It gives whether the part reads as of the read's pin.
     ///
     /// # Errors
-    /// - What [Reads::validate] fails with.
+    /// - [Error::Conflict] if the reads don't match.
     fn validate_for(
+        &self,
         access: &mut AccessSet,
         index: &I,
         read: &ReadState<'_, I>,
-    ) -> Result<bool, ReadStop<I::Missing>> {
+    ) -> Result<bool, Error> {
         let is_pinned: bool = read.is_pinned_at(access.version);
         if !is_pinned {
-            access.reads.validate(access.version, index)?;
-            access.version = index.version();
+            Self::validate(self.store, access, index)?;
         }
         Ok(is_pinned)
     }
@@ -485,27 +510,6 @@ impl<I: Index> IndexTransaction<'_, I> {
             }
         }
     }
-
-    /// Adds the part of the range between the `start` and the `end` that the `merged` covered.
-    ///
-    /// # Note
-    /// - A scan that hit its limit only depends on the keys up to the last one it returned.
-    fn add_read(
-        reads: &mut Reads,
-        merged: &mut Merged<I::Missing>,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        direction: Direction,
-    ) {
-        let Some((start, end)) = merged.covered(start, end, direction) else {
-            return;
-        };
-        let mut seen: Vec<(Vec<u8>, u64)> = mem::take(&mut merged.seen);
-        if direction == Direction::Reverse {
-            seen.reverse();
-        }
-        reads.add_range(start, end, seen);
-    }
 }
 
 impl<I: Index> IndexTransaction<'_, I> {
@@ -528,7 +532,7 @@ impl<I: Index> IndexTransaction<'_, I> {
         let mut guard: MutexGuard<AccessSet> = self.access();
         let access: &mut AccessSet = &mut guard;
         let index: RwLockReadGuard<I> = self.store.read();
-        let is_pinned: bool = Self::validate_for(access, &*index, read)?;
+        let is_pinned: bool = self.validate_for(access, &*index, read)?;
         let start: usize = read.position.count();
         let mut stored: Vec<(usize, I::Stored)> = Vec::default();
         let stop: Option<(usize, I::Missing)> =
@@ -584,7 +588,7 @@ impl<I: Index> IndexTransaction<'_, I> {
             return Ok(written.map(|written| IndexValue::Bytes(written)));
         }
         let entry: Option<IndexEntry<I::Stored>> = index.get_at(key, access.version)?;
-        access.reads.add_key(key, entry.map(|entry| entry.version));
+        access.reads.add_key(key);
         Ok(entry.map(|entry| entry.value))
     }
 
@@ -641,6 +645,11 @@ impl<I: Index> IndexTransaction<'_, I> {
 
     /// Commits the writes of the `access` to the `store`, and hands them to the `log` first.
     ///
+    /// # Note
+    /// - A transaction that read nothing has nothing to check.
+    /// - The keys it writes are kept for the other transactions that read, to check against.
+    /// - Its own hold on the writes of the later commits is dropped, so it keeps no keys itself.
+    ///
     /// # Errors
     /// - [ReadStop::Missing] with a part of the index that the commit needs, to load first.
     fn try_commit(
@@ -649,7 +658,9 @@ impl<I: Index> IndexTransaction<'_, I> {
         log: &mut impl FnMut(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
     ) -> Result<u64, ReadStop<I::Missing>> {
         let mut index: RwLockWriteGuard<I> = store.write();
-        access.reads.validate(access.version, &*index)?;
+        if access.later.is_some() {
+            Self::validate(store, access, &*index)?;
+        }
         let sequence: u64 = index.version() + 1;
         if let Some(missing) = access.writes.missing(&*index, sequence) {
             return Err(ReadStop::Missing(missing));
@@ -657,8 +668,35 @@ impl<I: Index> IndexTransaction<'_, I> {
         let writes: Writes = mem::take(&mut access.writes);
         let (ranges, keys): (Vec<KeyRange>, KeyWrites) = writes.into_parts(sequence);
         log(sequence, &ranges, &keys)?;
+        access.later = None;
+        let written = || Self::written(&*index, &ranges, &keys);
+        store.recent().add(written);
         index.apply(sequence, ranges, keys);
         Ok(sequence)
+    }
+
+    /// Gets the keys that a commit to the `index` changes, in key order.
+    ///
+    /// # Note
+    /// - The commit deletes the `ranges`, then writes the `keys`.
+    /// - They are the keys in the ranges, the keys that are set, and the deleted keys with a value.
+    /// - The index has the parts that the commit needs. See [Index::missing].
+    /// - A deleted key in a part that is yet to be loaded would count as changed.
+    fn written(index: &I, ranges: &[KeyRange], keys: &KeyWrites) -> Vec<Vec<u8>> {
+        let in_ranges = ranges.iter().flat_map(|(start, end)| {
+            let start: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
+            let end: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
+            let entries = index.range(start, end, Direction::Forward);
+            entries.map_while(Result::ok).map(|(key, _)| key.to_vec())
+        });
+        let is_changed = |(key, value): &(&Vec<u8>, &Option<Vec<u8>>)| {
+            value.is_some() || !matches!(index.get(key), Ok(None))
+        };
+        let changed = keys.iter().filter(is_changed).map(|(key, _)| key.clone());
+        let mut written: Vec<Vec<u8>> = in_ranges.chain(changed).collect();
+        written.sort();
+        written.dedup();
+        written
     }
 }
 
@@ -816,5 +854,139 @@ impl<I: Index> IndexTransaction<'_, I> {
         access.savepoints.truncate(index + 1);
         access.writes = access.savepoints[index].1.clone();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryIndex;
+    use crate::store::suite::block_on;
+    use std::sync::Weak;
+
+    /// Begins a transaction on the `store`.
+    fn begin(store: &IndexStore<MemoryIndex>) -> IndexTransaction<'_, MemoryIndex> {
+        store.begin(Isolation::Serializable, &())
+    }
+
+    /// Commits the `transaction`.
+    fn commit(transaction: IndexTransaction<MemoryIndex>) -> Result<u64, Error> {
+        block_on(transaction.commit_logged(|_, _, _| Ok(())))
+    }
+
+    /// Commits a transaction on the `store` that sets the `key`, or deletes it without a `value`.
+    fn write(store: &IndexStore<MemoryIndex>, key: &[u8], value: Option<&[u8]>) {
+        let transaction: IndexTransaction<MemoryIndex> = begin(store);
+        let written: Result<(), Error> = match value {
+            Some(value) => block_on(transaction.set(key, value)),
+            None => block_on(transaction.delete(key)),
+        };
+        assert_eq!(written, Ok(()));
+        assert!(commit(transaction).is_ok());
+    }
+
+    /// Begins a transaction on the `store` that reads the key `a` and scans from `m` to `p`.
+    fn begin_with_reads(store: &IndexStore<MemoryIndex>) -> IndexTransaction<'_, MemoryIndex> {
+        let transaction: IndexTransaction<MemoryIndex> = begin(store);
+        let (start, end): (Bound<&[u8]>, Bound<&[u8]>) =
+            (Bound::Included(b"m"), Bound::Included(b"p"));
+        assert_eq!(block_on(transaction.get(b"a")), Ok(None));
+        assert_eq!(block_on(transaction.count_range(start, end)), Ok(1));
+        transaction
+    }
+
+    #[test]
+    fn a_commit_that_changes_no_key_that_was_read_isnt_a_conflict() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        write(&store, b"n", Some(b"1"));
+        let transaction: IndexTransaction<MemoryIndex> = begin_with_reads(&store);
+        let other: IndexTransaction<MemoryIndex> = begin(&store);
+        assert_eq!(block_on(other.delete(b"a")), Ok(()));
+        assert_eq!(block_on(other.delete(b"o")), Ok(()));
+        let empty: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Included(b"b"), Bound::Excluded(b"n"));
+        assert_eq!(block_on(other.delete_range(empty.0, empty.1)), Ok(()));
+        assert_eq!(block_on(other.set(b"q", b"1")), Ok(()));
+        assert!(commit(other).is_ok());
+        assert_eq!(block_on(transaction.get(b"q")), Ok(Some(b"1".to_vec())));
+        write(&store, b"r", Some(b"1"));
+        assert_eq!(block_on(transaction.get(b"r")), Ok(Some(b"1".to_vec())));
+        assert_eq!(block_on(transaction.set(b"z", b"1")), Ok(()));
+        assert!(commit(transaction).is_ok());
+    }
+
+    #[test]
+    fn a_commit_that_wrote_a_key_that_was_read_is_a_conflict() {
+        let all: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+        let test_cases: &[&str] = &[
+            "set a",
+            "set and delete a",
+            "set n again",
+            "set o",
+            "delete n",
+            "delete all",
+        ];
+        for name in test_cases {
+            let store: IndexStore<MemoryIndex> = IndexStore::default();
+            write(&store, b"n", Some(b"1"));
+            let transaction: IndexTransaction<MemoryIndex> = begin_with_reads(&store);
+            match *name {
+                "set a" => write(&store, b"a", Some(b"1")),
+                "set and delete a" => {
+                    write(&store, b"a", Some(b"1"));
+                    write(&store, b"a", None);
+                }
+                "set n again" => write(&store, b"n", Some(b"1")),
+                "set o" => write(&store, b"o", Some(b"1")),
+                "delete n" => write(&store, b"n", None),
+                _ => {
+                    let other: IndexTransaction<MemoryIndex> = begin(&store);
+                    assert_eq!(block_on(other.delete_range(all.0, all.1)), Ok(()));
+                    assert!(commit(other).is_ok());
+                }
+            }
+            assert_eq!(
+                block_on(transaction.get(b"z")),
+                Err(Error::Conflict),
+                "commit: {name}"
+            );
+            assert_eq!(block_on(transaction.set(b"z", b"1")), Ok(()));
+            assert_eq!(commit(transaction), Err(Error::Conflict), "commit: {name}");
+        }
+    }
+
+    /// Gets the number of commits whose keys are kept after the `point`, if it's still held.
+    fn kept_after(point: &Weak<LaterWrites>) -> Option<usize> {
+        point.upgrade().map(|later| later.commits())
+    }
+
+    #[test]
+    fn a_commits_keys_are_kept_while_a_transaction_that_read_is_yet_to_check_them() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        let transaction: IndexTransaction<MemoryIndex> = begin(&store);
+        let point: Weak<LaterWrites> = Arc::downgrade(&store.recent().later());
+        write(&store, b"a", Some(b"1"));
+        assert_eq!(kept_after(&point), Some(0));
+        assert_eq!(block_on(transaction.get(b"a")), Ok(Some(b"1".to_vec())));
+        write(&store, b"b", Some(b"1"));
+        write(&store, b"c", Some(b"1"));
+        assert_eq!(kept_after(&point), Some(2));
+        assert_eq!(block_on(transaction.get(b"b")), Ok(Some(b"1".to_vec())));
+        assert_eq!(kept_after(&point), None);
+        let point: Weak<LaterWrites> = Arc::downgrade(&store.recent().later());
+        write(&store, b"d", Some(b"1"));
+        assert_eq!(kept_after(&point), Some(1));
+        drop(transaction);
+        assert_eq!(kept_after(&point), None);
+    }
+
+    #[test]
+    fn a_commit_keeps_no_keys_for_its_own_transaction() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        let point: Weak<LaterWrites> = Arc::downgrade(&store.recent().later());
+        let transaction: IndexTransaction<MemoryIndex> = begin(&store);
+        assert_eq!(block_on(transaction.get(b"a")), Ok(None));
+        assert_eq!(block_on(transaction.set(b"a", b"1")), Ok(()));
+        assert!(commit(transaction).is_ok());
+        assert_eq!(kept_after(&point), Some(0));
     }
 }

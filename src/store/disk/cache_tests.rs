@@ -1,5 +1,5 @@
 use crate::disk::{
-    BlockFile, DiskOptions, DiskSnapshot, DiskStore, DiskTransaction, FaultFile, StoreFile,
+    BlockFile, BlockId, DiskOptions, DiskSnapshot, DiskStore, DiskTransaction, FaultFile, StoreFile,
 };
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
@@ -110,7 +110,7 @@ fn pages_stay_within_the_cache() {
 }
 
 #[test]
-fn a_transaction_checks_more_reads_than_fit_in_memory() {
+fn a_transaction_checks_its_reads_without_reading_their_pages() {
     let file: FaultFile = FaultFile::new();
     let store: DiskStore = create(&file);
     let model: Model = set_keys(&store, 0..1000, 1, Durability::Immediate);
@@ -121,9 +121,14 @@ fn a_transaction_checks_more_reads_than_fit_in_memory() {
     let scan = transaction.scan(start, end, Direction::Forward, usize::MAX);
     assert_eq!(block_on(scan).map(|entries| entries.len()), Ok(model.len()));
     assert_eq!(block_on(store.set(b"other", b"1")), Ok(()));
+    let _: Vec<BlockId> = file.take_reads();
     assert_eq!(block_on(transaction.get(&key(5))), Ok(Some(vec![1; 100])));
     assert_within_cache(&store, "check");
+    assert_eq!(block_on(store.set(b"other", b"2")), Ok(()));
+    assert_eq!(block_on(transaction.set(b"mine", b"1")), Ok(()));
     assert!(block_on(transaction.commit()).is_ok());
+    let reads: usize = file.take_reads().len();
+    assert!(reads < 5, "reads: {reads}");
 }
 
 #[test]
