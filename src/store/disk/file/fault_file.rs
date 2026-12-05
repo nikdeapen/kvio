@@ -9,7 +9,8 @@ use std::task::{Context, Poll};
 /// A block file in memory for tests, with faults that a test stages.
 ///
 /// # Note
-/// - Writes, truncates and syncs can be made to fail. Writes can be made to never finish.
+/// - Writes, truncates and syncs can be made to fail.
+/// - Writes can be made to never finish, all of them or the ones to one block.
 /// - A write that never finishes can be made to happen once its future is dropped.
 /// - Reads from one block can be made to wait, until the test lets them go on.
 /// - A crash can be staged before any write, truncate or sync.
@@ -39,6 +40,9 @@ struct Faults {
 
     /// Whether writes never finish.
     stalling: bool,
+
+    /// The block that writes to it never finish.
+    stalled_write: Option<BlockId>,
 
     /// Whether a write that never finishes happens once its future is dropped.
     finishing_dropped: bool,
@@ -122,9 +126,10 @@ impl FaultFile {
         mem::take(&mut self.faults().reads)
     }
 
-    /// Checks if writes never finish.
-    fn is_stalling(&self) -> bool {
-        self.faults().stalling
+    /// Checks if writes to the `first` block never finish.
+    fn is_stalling(&self, first: BlockId) -> bool {
+        let faults: MutexGuard<Faults> = self.faults();
+        faults.stalling || faults.stalled_write == Some(first)
     }
 
     /// Checks if reads from the `first` block wait.
@@ -144,6 +149,11 @@ impl FaultFile {
     /// Sets whether writes never finish.
     pub(crate) fn stall_writes(&self, stalling: bool) {
         self.faults().stalling = stalling;
+    }
+
+    /// Sets the block that writes to it never finish. Without a block, the later ones finish.
+    pub(crate) fn stall_writes_at(&self, block: Option<BlockId>) {
+        self.faults().stalled_write = block;
     }
 
     /// Sets whether a write that never finishes happens once its future is dropped.
@@ -232,7 +242,7 @@ impl BlockFile for FaultFile {
     }
 
     async fn write(&self, first: BlockId, buffer: BlockBuf) -> Result<BlockBuf, Error> {
-        if self.is_stalling() {
+        if self.is_stalling(first) {
             let _stalled: StalledWrite<'_> = StalledWrite {
                 file: self,
                 first,
@@ -383,6 +393,18 @@ mod tests {
         let mut context: Context = Context::from_waker(Waker::noop());
         let mut stalled = pin!(file.write(BlockId::new(block), buffer));
         assert!(stalled.as_mut().poll(&mut context).is_pending());
+    }
+
+    #[test]
+    fn writes_stall_at_a_block() {
+        let file: FaultFile = FaultFile::new();
+        file.stall_writes_at(Some(BlockId::new(1)));
+        write(&file, 0, 1);
+        drop_write(&file, 1, 2);
+        file.stall_writes_at(None);
+        write(&file, 1, 3);
+        assert_eq!(file.ops(), 2);
+        assert_eq!(first_bytes(&file, 2), [Some(1), Some(3)]);
     }
 
     #[test]

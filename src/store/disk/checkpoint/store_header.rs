@@ -7,6 +7,8 @@ use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding, LogPosition};
 /// - A file has two places for its header, in its first two blocks. A header's number picks one.
 /// - So a new header never overwrites the one before it, and a crash can only tear the new one.
 /// - The file's header is the whole one with the greater number.
+/// - A dropped checkpoint can still write its header. The next one's header has the same place.
+/// - The next one syncs its pages first, so the dropped one's header isn't written after its own.
 #[must_use]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) struct StoreHeader {

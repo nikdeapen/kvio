@@ -1,4 +1,4 @@
-use crate::disk::{BlockFile, DiskStore, DiskTransaction, FaultFile, StoreFile};
+use crate::disk::{BlockFile, DiskStore, DiskTransaction, FaultFile, StoreFile, StoreHeader};
 use crate::store::suite::{WakeFlag, block_on};
 use crate::transact::{Durability, Transaction};
 use crate::{Direction, Get, KeyValue, Scan, Set, Snapshot, Store};
@@ -244,4 +244,55 @@ fn late_writes_of_a_dropped_flush_keep_the_next_flush() {
         entries(&open(&crashed)),
         [entry(b"a", b"1"), entry(b"b", b"2")]
     );
+}
+
+/// Starts a checkpoint of the `store` in the `file` whose header's write never finishes.
+///
+/// # Note
+/// - The checkpoint is dropped. Its header's write still happens, right before the next sync.
+fn drop_checkpoint_at_its_header(file: &FaultFile, store: &DiskStore) {
+    let latest: StoreHeader = store.latest();
+    let next: StoreHeader = StoreHeader {
+        number: latest.number + 1,
+        ..latest
+    };
+    file.finish_dropped_writes(true);
+    file.stall_writes_at(Some(next.place()));
+    poll_pending(pin!(store.checkpoint()));
+    file.stall_writes_at(None);
+}
+
+/// Reads the header of the `file` as a crash now would leave it.
+fn durable_header(file: &FaultFile) -> StoreHeader {
+    block_on(StoreHeader::read(&file.crash(0))).unwrap()
+}
+
+#[test]
+fn late_header_of_a_dropped_checkpoint_keeps_the_next_checkpoint() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    drop_checkpoint_at_its_header(&file, &store);
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_eq!(durable_header(&file), store.latest());
+    assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
+    drop(store);
+    let crashed: FaultFile = FaultFile::over(file.crash(0));
+    assert_eq!(
+        entries(&open(&crashed)),
+        [entry(b"a", b"1"), entry(b"b", b"2")]
+    );
+}
+
+#[test]
+fn late_header_of_a_dropped_checkpoint_keeps_the_close() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    let salt: u64 = store.latest().salt;
+    drop_checkpoint_at_its_header(&file, &store);
+    assert_eq!(block_on(store.close()), Ok(()));
+    assert_ne!(durable_header(&file).salt, salt);
+    let crashed: FaultFile = FaultFile::over(file.crash(0));
+    assert_eq!(entries(&open(&crashed)), [entry(b"a", b"1")]);
 }
