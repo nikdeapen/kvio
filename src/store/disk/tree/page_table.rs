@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// - The table keeps those apart from the changed ones, so a pick looks at no other page.
 /// - A pick looks at some of them, from where the last pick ended, and not at each one.
 /// - It takes the least recently used of those. So a drop of a few pages takes a short time.
+/// - A pick that finds no page to drop isn't made again until a page may be one to drop.
 #[derive(Debug, Default)]
 pub(crate) struct PageTable {
     slots: Vec<Slot>,
@@ -58,6 +59,9 @@ pub(crate) struct PageTable {
 
     /// The index of the id that the next pick of the pages to drop starts at.
     hand: usize,
+
+    /// Whether the last pick found no page to drop, and no page became one to drop since.
+    stuck: bool,
 }
 
 /// A page of a [PageTable], with its copy in the file.
@@ -402,6 +406,8 @@ impl PageTable {
         let is_changed: Option<bool> = memory.map(InMemory::is_changed);
         self.unchanged.set(id, is_changed == Some(false));
         self.changed.set(id, is_changed == Some(true));
+        // Only a page that leaves memory, or is as its copy now, lets a page be dropped.
+        self.stuck &= is_changed == Some(true);
     }
 
     /// Marks the page with the `id` as changed.
@@ -528,6 +534,7 @@ impl PageTable {
                 self.holds.remove(&uses);
             }
         }
+        self.stuck = false;
     }
 
     /// Drops pages from memory until they count for the `target` number of bytes or fewer.
@@ -537,6 +544,7 @@ impl PageTable {
     /// - It leaves the held pages, and inner pages with children in memory.
     /// - A dropped inner page's children leave the table, so their slots count no more.
     /// - It drops the picked pages, and picks more once they run out. See [PageTable::pick].
+    /// - It looks at no page while none can be dropped, once a pick found none.
     pub(crate) fn drop_pages(&mut self, target: usize) {
         self.drop_picks(target, Self::PICK_WINDOW);
     }
@@ -548,14 +556,11 @@ impl PageTable {
     fn drop_picks(&mut self, target: usize, window: usize) {
         debug_assert!(window > 0);
 
-        while self.memory_len > target {
-            if self.picks.is_empty() {
-                self.pick(window);
-            }
+        while self.memory_len > target && !self.stuck {
             match self.picks.pop() {
                 Some((used, id)) if self.is_droppable(id, used) => self.drop_page(id),
                 Some(_) => {}
-                None => return,
+                None => self.pick(window),
             }
         }
     }
@@ -573,6 +578,7 @@ impl PageTable {
         let count: usize = picks.len().div_ceil(Self::PICK_PART);
         self.picks = picks.split_off(picks.len() - count);
         self.hand = hand;
+        self.stuck = self.picks.is_empty();
     }
 
     /// Gets the next pages that can be dropped, each with the number of uses at its last use.
@@ -914,6 +920,100 @@ mod tests {
         assert!(table.is_placed());
     }
 
+    /// Makes a table where no page can be dropped, with its leaves, inner page and unread page.
+    ///
+    /// # Note
+    /// - The first leaf is the inner page's child, and has changed. The pages are held.
+    /// - A drop found no page to drop.
+    fn stuck_table() -> (PageTable, [PageId; 3], MissingPage) {
+        let mut table: PageTable = PageTable::default();
+        let child: MissingPage = table.add_unread(BlockId::new(1), 0);
+        let inner: Page = Page::Inner(InnerPage::new(child.id, 1));
+        let inner: PageId = add_read_page(&mut table, inner, 0);
+        table.add_read(&child, leaf(b"a"), blocks(&[1]));
+        table.touch(child.id);
+        let unread: MissingPage = table.add_unread(BlockId::new(2), 0);
+        let other: PageId = add_read_page(&mut table, leaf(b"c"), 3);
+        table.hold(0);
+        table.drop_pages(0);
+        assert!(table.stuck);
+        (table, [child.id, inner, other], unread)
+    }
+
+    #[test]
+    fn a_pick_that_finds_no_page_is_made_again_once_a_page_may_be_dropped() {
+        type Change = fn(&mut PageTable, [PageId; 3], MissingPage);
+        let test_cases: &[(&str, Change, bool)] = &[
+            ("none", |_, _, _| {}, true),
+            ("touch", |table, [_, inner, _], _| table.touch(inner), true),
+            (
+                "add",
+                |table, _, _| assert!(table.add(leaf(b"b")).index() > 0),
+                true,
+            ),
+            ("hold", |table, _, _| table.hold(5), true),
+            ("release", |table, _, _| table.release(0), false),
+            (
+                "remove",
+                |table, [child, _, _], _| assert!(table.remove(child).is_some()),
+                false,
+            ),
+            (
+                "read",
+                |table, _, unread| table.add_read(&unread, leaf(b"b"), blocks(&[2])),
+                false,
+            ),
+            (
+                "save",
+                |table, [child, _, _], _| {
+                    assert_eq!(table.save(child, table.clock(), blocks(&[4])), blocks(&[1]));
+                },
+                false,
+            ),
+            (
+                "save early",
+                |table, [child, _, _], _| table.save_early(child, table.clock(), blocks(&[4])),
+                false,
+            ),
+        ];
+        for (name, change, is_stuck) in test_cases {
+            let (mut table, pages, unread): (PageTable, [PageId; 3], MissingPage) = stuck_table();
+            change(&mut table, pages, unread);
+            assert_eq!(table.stuck, *is_stuck, "change: {name}");
+        }
+    }
+
+    #[test]
+    fn a_drop_looks_at_no_page_while_none_can_be_dropped() {
+        let (mut table, [_, _, other], _): (PageTable, [PageId; 3], MissingPage) = stuck_table();
+        let hand: usize = table.hand;
+        assert_eq!(hand, other.index() + 1);
+        // A pick from the hand around would end at the inner page, the one that is as its copy.
+        table.touch(other);
+        table.drop_pages(0);
+        assert_eq!((table.stuck, table.hand), (true, hand));
+    }
+
+    #[test]
+    fn a_drop_after_a_pick_that_found_no_page_drops_the_pages_that_can_be_since() {
+        let (mut table, [child, inner, other], unread): (PageTable, [PageId; 3], MissingPage) =
+            stuck_table();
+        table.release(0);
+        table.drop_pages(0);
+        assert_eq!(
+            in_memory(&table, &[child, inner, other]),
+            [true, true, false]
+        );
+        assert!(table.stuck);
+        table.save_early(child, table.clock(), blocks(&[4]));
+        table.drop_pages(0);
+        assert_eq!(is_each_in_memory(&table), [false; 4]);
+        assert_eq!(table.free, [child]);
+        assert_eq!(table.memory_len(), 3 * Slot::LEN);
+        assert!(table.stuck && table.page(inner).is_err() && table.is_missing(&unread));
+        assert!(table.is_placed());
+    }
+
     #[test]
     fn held_and_changed_pages_stay() {
         let mut table: PageTable = PageTable::default();
@@ -1230,6 +1330,14 @@ mod tests {
     fn kept_by_pass(table: &PageTable, target: usize, window: usize) -> (Vec<bool>, usize) {
         let mut kept: Vec<bool> = is_each_in_memory(table);
         let (mut picks, mut hand): (Vec<(u64, PageId)>, usize) = (table.picks.clone(), table.hand);
+        if table.stuck {
+            let ids = (0..kept.len()).map(PageId::new);
+            let droppable: Vec<PageId> = ids
+                .filter(|id| is_droppable_by_pass(table, &kept, *id))
+                .collect();
+            assert_eq!(droppable, [], "the table is stuck");
+            return (kept, hand);
+        }
         let mut len: usize = table.memory_len;
         while len > target {
             if picks.is_empty() {
