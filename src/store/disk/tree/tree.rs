@@ -287,7 +287,7 @@ impl Tree {
     /// Sets the number of bytes that the pages in memory can count for. See [Page::memory_len].
     ///
     /// # Note
-    /// - Past it, pages that are as their copy in the file are dropped, least recently used first.
+    /// - Past it, pages that are as their copy in the file are dropped, those used long ago first.
     /// - Changed pages stay until they're written. See [Tree::early_image].
     /// - A page stays while a page below it is in memory.
     /// - The held pages stay. A read or commit that loads a page holds the others it used.

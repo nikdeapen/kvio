@@ -6,7 +6,7 @@ pub struct DiskOptions {
     /// # Note
     /// - A page counts for its encoded length, and the bytes of its large values in memory.
     /// - Each page right below a page in memory counts for some bytes too, even if it isn't read.
-    /// - Past it, pages that are as their copy in the file are dropped, least recently used first.
+    /// - Past it, pages that are as their copy in the file are dropped, those used long ago first.
     /// - Past it, changed pages are written to the file before the next checkpoint, then dropped.
     /// - A page stays while a page below it is in memory.
     /// - A read or commit keeps the pages it uses while it loads missing ones, even past it.
