@@ -6,6 +6,7 @@ use crate::disk::{BlockBuf, BlockId};
 /// # Contract
 /// - A write or truncate isn't durable until a sync that starts after it finishes.
 /// - A crash during a write can leave each of its blocks old, new, or a mix of both.
+/// - A write can still happen after its future is dropped, until a sync that starts later ends.
 /// - A block that was never written reads as unspecified bytes, or as an error past the end.
 ///
 /// # Note

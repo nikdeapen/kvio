@@ -17,6 +17,8 @@ use std::task::{Poll, Waker};
 /// - The log holds the allocator of its file's blocks, since its flushes reserve segments.
 /// - A checkpoint trims the segments before its position off the log.
 /// - One task flushes at a time. The tasks that wait meanwhile share the next flush.
+/// - A dropped flush's writes can go on. So the next flush writes the same bytes to its blocks.
+/// - The records after those of a dropped flush start at the next block, as if it had ended.
 /// - A failed flush fails the log for good.
 /// - A task can wait for the log to grow long, to write the next checkpoint then.
 #[derive(Debug)]
@@ -85,6 +87,9 @@ enum Turn<'a, F: BlockFile> {
 /// - Dropping it lets another task flush, even if its flush didn't end.
 struct Flush<'a, F: BlockFile> {
     log: &'a Log<F>,
+
+    /// The number of pending bytes that its writes have, or zero once they end.
+    writing: usize,
 }
 
 /// The records that a flush writes.
@@ -255,7 +260,11 @@ impl<F: BlockFile> Log<F> {
             self.check()?;
             if !state.flushing {
                 state.flushing = true;
-                return Poll::Ready(Ok(Turn::Flush(Flush { log: self })));
+                let flush: Flush<'_, F> = Flush {
+                    log: self,
+                    writing: 0,
+                };
+                return Poll::Ready(Ok(Turn::Flush(flush)));
             }
             state.waiters.add_waker(context.waker());
             Poll::Pending
@@ -390,10 +399,12 @@ impl<F: BlockFile> Flush<'_, F> {
     ///
     /// # Errors
     /// - The error that failed the log.
-    async fn run(self) -> Result<(), Error> {
+    async fn run(mut self) -> Result<(), Error> {
         let (batch, runs): (Batch, Vec<(BlockId, BlockBuf)>) =
             self.log.state().batch(self.log.salt);
+        self.writing = batch.len;
         let written: Result<(), Error> = self.log.write(runs).await;
+        self.writing = 0;
         self.log.end_flush(batch, written)
     }
 }
@@ -401,6 +412,7 @@ impl<F: BlockFile> Flush<'_, F> {
 impl<F: BlockFile> Drop for Flush<'_, F> {
     fn drop(&mut self) {
         let mut state: MutexGuard<LogState> = self.log.state();
+        state.pad_pending(self.writing);
         state.flushing = false;
         state.waiters.wake_all();
     }
@@ -515,13 +527,30 @@ impl LogState {
         self.segments.push(segment);
         segment
     }
+
+    /// Pads the first `len` pending bytes with zeros, to the end of their last block.
+    ///
+    /// # Note
+    /// - It's for a dropped flush of those bytes, whose writes can go on.
+    /// - Then the next flush writes the same bytes to its blocks, and the later records after them.
+    ///
+    /// # Panics
+    /// - If there are fewer pending bytes than the `len`.
+    fn pad_pending(&mut self, len: usize) {
+        debug_assert!(len <= self.pending.len());
+
+        let padding: usize = len.next_multiple_of(BlockBuf::BLOCK_SIZE) - len;
+        self.pending
+            .splice(len..len, std::iter::repeat_n(0, padding));
+        self.wake_grown();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::disk::LogReader;
-    use crate::disk::{FaultFile, StdFile, TempPath};
+    use crate::disk::{FaultFile, MemoryFile, StdFile, TempPath};
     use crate::store::suite::{WakeFlag, block_on};
     use std::pin::pin;
     use std::sync::Arc;
@@ -597,7 +626,12 @@ mod tests {
     /// Replays the log in the file at the `path` from the `start` on, as [replay] does.
     fn replay_from(path: &TempPath, start: LogPosition) -> Vec<u64> {
         let file: StdFile = StdFile::open(path.path()).unwrap();
-        let mut reader: LogReader<StdFile> = block_on(LogReader::new(&file, start, SALT)).unwrap();
+        replay_file(&file, start)
+    }
+
+    /// Replays the log in the `file` from the `start` on, as [replay] does.
+    fn replay_file<F: BlockFile>(file: &F, start: LogPosition) -> Vec<u64> {
+        let mut reader: LogReader<F> = block_on(LogReader::new(file, start, SALT)).unwrap();
         let mut sequences: Vec<u64> = Vec::default();
         while let Some(record) = block_on(reader.next_record()).unwrap() {
             sequences.push(record.sequence());
@@ -889,5 +923,119 @@ mod tests {
         assert_eq!(block_on(grown), Err(FaultFile::FAILED));
         let later = log.grown(log.position(), 0, BLOCK as u64);
         assert_eq!(block_on(later), Err(FaultFile::FAILED));
+    }
+
+    /// Creates a log in the `file` in memory, as [new_log] does.
+    fn new_fault_log(file: &FaultFile) -> Log<FaultFile> {
+        let allocator: BlockAllocator = BlockAllocator::new(1 + LogSegment::BLOCKS);
+        Log::new(file.clone(), allocator, BlockId::new(1), SALT, 0)
+    }
+
+    /// Starts a flush of the `log` in the `file` whose writes never finish, and drops it.
+    fn drop_flush(file: &FaultFile, log: &Log<FaultFile>) {
+        file.stall_writes(true);
+        {
+            let mut context: Context = Context::from_waker(Waker::noop());
+            let mut flush = pin!(log.sync());
+            assert!(flush.as_mut().poll(&mut context).is_pending());
+        }
+        file.stall_writes(false);
+    }
+
+    /// Reads the bytes of the `file` that are durable.
+    fn read_durable(file: &FaultFile) -> Vec<u8> {
+        let durable: MemoryFile = file.crash(0);
+        let blocks: usize = block_on(durable.blocks()).unwrap() as usize;
+        let buffer: BlockBuf = BlockBuf::new(blocks);
+        let buffer: BlockBuf = block_on(durable.read(BlockId::new(0), buffer)).unwrap();
+        buffer.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn flush_after_a_dropped_flush_writes_its_blocks_the_same() {
+        let test_cases: &[(usize, usize)] = &[
+            (1, 1),
+            (filling(1), 1),
+            (filling(1) + 1, 2),
+            (filling(2) - 1, 2),
+        ];
+        for finishing in [false, true] {
+            for (len, blocks) in test_cases {
+                let case: String = format!("len: {len}, finishing: {finishing}");
+                let file: FaultFile = FaultFile::new();
+                file.finish_dropped_writes(finishing);
+                let log: Log<FaultFile> = new_fault_log(&file);
+                let value: Vec<u8> = vec![7; *len];
+                log.append(1, &[], &set(b"a", &value)).unwrap();
+                drop_flush(&file, &log);
+                log.append(2, &[], &set(b"b", b"2")).unwrap();
+                assert_eq!(block_on(log.sync()), Ok(()), "{case}");
+                let bytes: Vec<u8> = read_durable(&file);
+                let next: usize = 2 + blocks;
+                assert_records(&bytes[..next * BLOCK], 2, &[record(1, b"a", &value)]);
+                assert_records(&bytes, next, &[record(2, b"b", b"2")]);
+                let end: LogPosition = position(1, *blocks as u64 + 1, 2);
+                assert_eq!(log.position(), end, "{case}");
+                let replayed: Vec<u64> = replay_file(&file.crash(0), position(1, 0, 0));
+                assert_eq!(replayed, [1, 2], "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn flush_after_dropped_flushes() {
+        for finishing in [false, true] {
+            let file: FaultFile = FaultFile::new();
+            file.finish_dropped_writes(finishing);
+            let log: Log<FaultFile> = new_fault_log(&file);
+            log.append(1, &[], &set(b"a", b"1")).unwrap();
+            drop_flush(&file, &log);
+            drop_flush(&file, &log);
+            log.append(2, &[], &set(b"b", &vec![7; BLOCK])).unwrap();
+            drop_flush(&file, &log);
+            log.append(3, &[], &set(b"c", b"3")).unwrap();
+            assert_eq!(block_on(log.sync()), Ok(()), "finishing: {finishing}");
+            let bytes: Vec<u8> = read_durable(&file);
+            assert_records(&bytes[..3 * BLOCK], 2, &[record(1, b"a", b"1")]);
+            assert_records(&bytes[..5 * BLOCK], 3, &[record(2, b"b", &vec![7; BLOCK])]);
+            assert_records(&bytes, 5, &[record(3, b"c", b"3")]);
+            assert_eq!(log.position(), position(1, 4, 3), "finishing: {finishing}");
+            let replayed: Vec<u64> = replay_file(&file.crash(0), position(1, 0, 0));
+            assert_eq!(replayed, [1, 2, 3], "finishing: {finishing}");
+        }
+    }
+
+    #[test]
+    fn dropped_flush_across_segments() {
+        for finishing in [false, true] {
+            let file: FaultFile = FaultFile::new();
+            file.finish_dropped_writes(finishing);
+            let log: Log<FaultFile> = new_fault_log(&file);
+            let value: Vec<u8> = vec![7; filling(LogSegment::RECORD_BLOCKS) + 1];
+            log.append(1, &[], &set(b"a", &value)).unwrap();
+            drop_flush(&file, &log);
+            log.append(2, &[], &set(b"b", b"2")).unwrap();
+            assert_eq!(block_on(log.sync()), Ok(()), "finishing: {finishing}");
+            let end: LogPosition = position(257, LogSegment::RECORD_BLOCKS + 2, 2);
+            assert_eq!(log.position(), end, "finishing: {finishing}");
+            let bytes: Vec<u8> = read_durable(&file);
+            assert_records(&bytes, 259, &[record(2, b"b", b"2")]);
+            let replayed: Vec<u64> = replay_file(&file.crash(0), position(1, 0, 0));
+            assert_eq!(replayed, [1, 2], "finishing: {finishing}");
+        }
+    }
+
+    #[test]
+    fn dropped_flush_wakes_the_tasks_that_wait_for_its_blocks() {
+        let file: FaultFile = FaultFile::new();
+        let log: Log<FaultFile> = new_fault_log(&file);
+        let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
+        let mut context: Context = Context::from_waker(&waker);
+        let mut grown = pin!(log.grown(log.position(), 0, BLOCK as u64));
+        log.append(1, &[], &set(b"a", b"1")).unwrap();
+        assert!(grown.as_mut().poll(&mut context).is_pending());
+        drop_flush(&file, &log);
+        assert!(flag.is_woken());
+        assert_eq!(block_on(grown), Ok(()));
     }
 }

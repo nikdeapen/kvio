@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 ///
 /// # Note
 /// - Writes, truncates and syncs can be made to fail. Writes can be made to never finish.
+/// - A write that never finishes can be made to happen once its future is dropped.
 /// - Reads from one block can be made to wait, until the test lets them go on.
 /// - A crash can be staged before any write, truncate or sync.
 /// - The test gets the file as the staged crash left it, and the file itself goes on.
@@ -39,6 +40,12 @@ struct Faults {
     /// Whether writes never finish.
     stalling: bool,
 
+    /// Whether a write that never finishes happens once its future is dropped.
+    finishing_dropped: bool,
+
+    /// The dropped writes that are yet to happen, which the next sync writes first.
+    dropped: Vec<(BlockId, BlockBuf)>,
+
     /// The block that reads from it wait at.
     stalled_read: Option<BlockId>,
 
@@ -50,6 +57,16 @@ struct Faults {
 
     /// The first block of each read since the reads were last taken.
     reads: Vec<BlockId>,
+}
+
+/// A write to a [FaultFile] that never finishes.
+///
+/// # Note
+/// - Dropping it leaves the write to the file, if the file's dropped writes happen.
+struct StalledWrite<'a> {
+    file: &'a FaultFile,
+    first: BlockId,
+    buffer: BlockBuf,
 }
 
 impl FaultFile {
@@ -127,6 +144,14 @@ impl FaultFile {
     /// Sets whether writes never finish.
     pub(crate) fn stall_writes(&self, stalling: bool) {
         self.faults().stalling = stalling;
+    }
+
+    /// Sets whether a write that never finishes happens once its future is dropped.
+    ///
+    /// # Note
+    /// - It happens right before the next sync, which is as late as a [BlockFile] has it.
+    pub(crate) fn finish_dropped_writes(&self, finishing: bool) {
+        self.faults().finishing_dropped = finishing;
     }
 
     /// Sets the block that reads from it wait at. Without a block, the waiting reads go on.
@@ -208,7 +233,12 @@ impl BlockFile for FaultFile {
 
     async fn write(&self, first: BlockId, buffer: BlockBuf) -> Result<BlockBuf, Error> {
         if self.is_stalling() {
-            std::future::pending::<()>().await;
+            let _stalled: StalledWrite<'_> = StalledWrite {
+                file: self,
+                first,
+                buffer,
+            };
+            return future::pending().await;
         }
         self.add_op()?;
         self.shared.file.write(first, buffer).await
@@ -221,7 +251,21 @@ impl BlockFile for FaultFile {
 
     async fn sync(&self) -> Result<(), Error> {
         self.add_op()?;
+        let dropped: Vec<(BlockId, BlockBuf)> = mem::take(&mut self.faults().dropped);
+        for (first, buffer) in dropped {
+            self.shared.file.write(first, buffer).await?;
+        }
         self.shared.file.sync().await
+    }
+}
+
+impl Drop for StalledWrite<'_> {
+    fn drop(&mut self) {
+        let mut faults: MutexGuard<Faults> = self.file.faults();
+        if faults.finishing_dropped {
+            let write: (BlockId, BlockBuf) = (self.first, self.buffer.clone());
+            faults.dropped.push(write);
+        }
     }
 }
 
@@ -330,6 +374,50 @@ mod tests {
         write(&file, 0, 1);
         assert_eq!(file.ops(), 2);
         assert_eq!(first_bytes(&file, 1), [Some(1)]);
+    }
+
+    /// Starts a write of a block of the `byte` to the `block` that never finishes, and drops it.
+    fn drop_write(file: &FaultFile, block: u64, byte: u8) {
+        let mut buffer: BlockBuf = BlockBuf::new(1);
+        buffer.as_bytes_mut().fill(byte);
+        let mut context: Context = Context::from_waker(Waker::noop());
+        let mut stalled = pin!(file.write(BlockId::new(block), buffer));
+        assert!(stalled.as_mut().poll(&mut context).is_pending());
+    }
+
+    #[test]
+    fn dropped_writes_happen_before_the_next_sync() {
+        let test_cases: &[(bool, [Option<u8>; 2])] =
+            &[(false, [Some(3), None]), (true, [Some(1), Some(2)])];
+        for (finishing, synced) in test_cases {
+            let file: FaultFile = FaultFile::new();
+            file.finish_dropped_writes(*finishing);
+            file.stall_writes(true);
+            drop_write(&file, 0, 1);
+            drop_write(&file, 1, 2);
+            file.stall_writes(false);
+            write(&file, 0, 3);
+            assert_eq!(
+                first_bytes(&file, 2),
+                [Some(3), None],
+                "finishing: {finishing}"
+            );
+            block_on(file.sync()).unwrap();
+            assert_eq!(file.ops(), 2, "finishing: {finishing}");
+            assert_eq!(
+                first_bytes(&file.crash(0), 2),
+                *synced,
+                "finishing: {finishing}"
+            );
+            block_on(file.sync()).unwrap();
+            write(&file, 1, 4);
+            block_on(file.sync()).unwrap();
+            assert_eq!(
+                first_bytes(&file.crash(0), 2)[1],
+                Some(4),
+                "finishing: {finishing}"
+            );
+        }
     }
 
     #[test]

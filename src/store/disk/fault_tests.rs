@@ -228,3 +228,20 @@ fn next_task_takes_over_a_dropped_flush() {
         [entry(b"a", b"1"), entry(b"b", b"1")]
     );
 }
+
+#[test]
+fn late_writes_of_a_dropped_flush_keep_the_next_flush() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    file.finish_dropped_writes(true);
+    file.stall_writes(true);
+    poll_pending(pin!(begin_set(&store, b"a").commit()));
+    file.stall_writes(false);
+    assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
+    drop(store);
+    let crashed: FaultFile = FaultFile::over(file.crash(0));
+    assert_eq!(
+        entries(&open(&crashed)),
+        [entry(b"a", b"1"), entry(b"b", b"2")]
+    );
+}
