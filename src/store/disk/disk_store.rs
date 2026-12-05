@@ -145,8 +145,8 @@ impl DiskStore {
     ///
     /// # Note
     /// - It reads the pages that the commits change from the `file`.
-    /// - It writes changed leaves early, so the pages stay within the bytes that the tree keeps.
-    /// - The leaves take free blocks of the `allocator`, which holds the log's segments.
+    /// - It writes changed pages early, so the pages stay within the bytes that the tree keeps.
+    /// - They take free blocks of the `allocator`, which holds the log's segments.
     async fn replay(
         file: &StoreFile,
         allocator: &mut BlockAllocator,
@@ -165,11 +165,11 @@ impl DiskStore {
         Ok(())
     }
 
-    /// Writes changed leaves of the `store` early, if its pages count for more than its tree keeps.
+    /// Writes changed pages of the `store` early, if its pages count for more than its tree keeps.
     ///
     /// # Note
     /// - It's for a replay, which has no log of its own yet. See [DiskStore::write_early].
-    /// - The leaves take free blocks of the `allocator`. The open's checkpoint syncs them.
+    /// - The pages take free blocks of the `allocator`. The open's checkpoint syncs them.
     async fn write_replayed(
         file: &StoreFile,
         allocator: &mut BlockAllocator,
@@ -438,10 +438,10 @@ impl DiskStore {
 impl DiskStore {
     //! Early Writes
 
-    /// Writes changed leaves early, if the tree's pages count for more bytes than it keeps.
+    /// Writes changed pages early, if the tree's pages count for more bytes than it keeps.
     ///
     /// # Note
-    /// - It waits for no checkpoint. A checkpoint that is being written writes the leaves.
+    /// - It waits for no checkpoint. A checkpoint that is being written writes the pages.
     /// - Once they're written, they can be dropped from memory. A crash leaves them unnamed.
     /// - A failed write leaves them in memory, for the next checkpoint to write.
     pub(super) async fn write_early(&self) {

@@ -799,10 +799,11 @@ impl Tree {
 impl Tree {
     //! Early Writes
 
-    /// Encodes changed leaves into new blocks of the `alloc`, if pages are over the bytes it keeps.
+    /// Encodes changed pages into new blocks of the `alloc`, if pages are over the bytes it keeps.
     ///
     /// # Note
-    /// - It takes the least recently used leaves first, until the rest are down to the low mark.
+    /// - It takes the least recently used ones first, until the rest are down to the low mark.
+    /// - It takes leaves, and inner pages with no child in memory. Each can be dropped once saved.
     /// - A leaf without entries isn't written early.
     /// - The image has no map. Save it with [Tree::save_early] once its pages are written.
     pub(crate) fn early_image(&self, mut alloc: impl FnMut(u64) -> BlockId) -> Option<TreeImage> {
@@ -810,24 +811,24 @@ impl Tree {
             return None;
         }
         let excess: usize = self.pages.memory_len() - self.low_mark();
-        let leaves: Vec<PageId> = self.pages.changed_leaves(excess);
-        if leaves.is_empty() {
+        let pages: Vec<PageId> = self.pages.changed_pages(excess);
+        if pages.is_empty() {
             return None;
         }
         let mut image: TreeImage = TreeImage::new(self.version, self.pages.clock(), 0);
-        for id in leaves {
+        for id in pages {
             let _: BlockId = self.encode(id, &mut alloc, &mut image);
         }
         Some(image)
     }
 
-    /// Gives each leaf of the early `image` its new blocks, once they're written.
+    /// Gives each page of the early `image` its new blocks, once they're written.
     ///
     /// # Note
-    /// - A leaf that changed since the image keeps its old blocks. The new ones are retired.
+    /// - A page that changed since the image keeps its old blocks. The new ones are retired.
     /// - Else its old blocks are retired, and the next checkpoint names its new ones.
-    /// - The pages above a changed leaf changed with it, so that checkpoint writes them.
-    /// - Then the leaves can be dropped from memory.
+    /// - The pages above a changed page changed with it, so that checkpoint writes them.
+    /// - Then the pages can be dropped from memory.
     pub(crate) fn save_early(&mut self, image: TreeImage) {
         let time: u64 = image.clock();
         let (pages, values, _): (Vec<PageImage>, Vec<ValueImage>, Vec<BlockId>) =

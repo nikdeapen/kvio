@@ -63,6 +63,27 @@ fn set_keys(store: &DiskStore, numbers: Range<u64>, byte: u8, durability: Durabi
     model
 }
 
+/// Makes a long key of the `number`, so that an inner page has few children.
+fn long_key(number: u64) -> Vec<u8> {
+    [vec![7; 190], key(number)].concat()
+}
+
+/// Sets the long keys of the `numbers` in one commit of the `store`, each to a value of the `byte`.
+///
+/// # Note
+/// - It gives the entries.
+fn set_long_keys(store: &DiskStore, numbers: Range<u64>, byte: u8) -> Model {
+    let transaction: DiskTransaction<'_> = store.begin();
+    let model: Model = numbers
+        .map(|number| (long_key(number), vec![byte; 100]))
+        .collect();
+    for (key, value) in &model {
+        assert_eq!(block_on(transaction.set(key, value)), Ok(()));
+    }
+    assert!(block_on(transaction.commit()).is_ok());
+    model
+}
+
 /// Checks that the pages of the `store` in memory count for no more bytes than its cache.
 fn assert_within_cache(store: &DiskStore, case: &str) {
     assert!(store.tree().is_counted(), "{case}");
@@ -262,6 +283,30 @@ fn an_open_writes_pages_early_off_the_segments_of_a_long_log() {
     let store: DiskStore = open(&file);
     assert_eq!(all_entries(&store), model);
     assert_within_cache(&store, "open");
+    assert_eq!(block_on(store.close()), Ok(()));
+    assert_eq!(all_entries(&open(&file)), model);
+}
+
+#[test]
+fn changed_inner_pages_are_written_early() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let mut model: Model = Model::default();
+    for round in 0..30 {
+        model.extend(set_long_keys(&store, round * 100..(round + 1) * 100, 1));
+    }
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_within_cache(&store, "checkpoint");
+    for number in (0..3000).step_by(60) {
+        model.extend(set_long_keys(&store, number..number + 1, 2));
+        assert_within_cache(&store, &format!("number: {number}"));
+    }
+    assert_eq!(all_entries(&store), model);
+    for seed in SEEDS {
+        let crashed: FaultFile = FaultFile::over(file.crash(seed));
+        assert_eq!(all_entries(&open(&crashed)), model, "seed: {seed}");
+    }
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
     assert_eq!(block_on(store.close()), Ok(()));
     assert_eq!(all_entries(&open(&file)), model);
 }
