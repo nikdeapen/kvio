@@ -1,5 +1,5 @@
 use crate::disk::{
-    BlockAllocator, BlockBuf, BlockFile, BlockId, FreeMap, LogPosition, LogRecord, LogSegment,
+    BlockAllocator, BlockBuf, BlockFile, BlockId, LogPosition, LogRecord, LogSegment, MapImage,
     Waiters,
 };
 use crate::{Error, KeyRange, KeyWrites};
@@ -358,21 +358,32 @@ impl<F: BlockFile> Log<F> {
         }
     }
 
-    /// Makes the map of the file's blocks that are free once the `freed` ones are.
+    /// Makes the image of the map of the file's blocks that are free once the `freed` ones are.
     ///
     /// # Note
     /// - The blocks of the log's segments are free in it.
+    /// - Its blocks are free blocks of the file.
+    /// - Save it once its checkpoint is on disk. See [Log::save_map].
     ///
     /// # Panics
     /// - If one of the `freed` blocks isn't in use.
-    pub(crate) fn free_map(&self, freed: &[BlockId]) -> FreeMap {
-        let state: MutexGuard<LogState> = self.state();
+    pub(crate) fn map_image(&self, freed: &[BlockId]) -> MapImage {
+        let mut state: MutexGuard<LogState> = self.state();
+        let state: &mut LogState = &mut state;
         let segments = state
             .segments
             .iter()
             .map(|segment| LogSegment::run(*segment));
         let freed = freed.iter().map(|block| block.index()..block.index() + 1);
-        state.allocator.free_map(freed.chain(segments))
+        state.allocator.map_image(freed.chain(segments))
+    }
+
+    /// Saves the map of the last image made, once its checkpoint is on disk.
+    ///
+    /// # Note
+    /// - If the image is of a new base, it frees the blocks of the map that was saved before.
+    pub(crate) fn save_map(&self) {
+        self.state().allocator.save_map();
     }
 
     /// Trims the segments before the one of the `start` off the log, and frees them.
@@ -550,7 +561,7 @@ impl LogState {
 mod tests {
     use super::*;
     use crate::disk::LogReader;
-    use crate::disk::{FaultFile, MemoryFile, StdFile, TempPath};
+    use crate::disk::{BlockChain, FaultFile, MemoryFile, StdFile, TempPath};
     use crate::store::suite::{WakeFlag, block_on};
     use std::pin::pin;
     use std::sync::Arc;
@@ -742,15 +753,23 @@ mod tests {
     }
 
     #[test]
-    fn free_map_frees_the_segments() {
-        let path: TempPath = TempPath::new("free_map_frees_the_segments");
+    fn map_image_frees_the_segments() {
+        let path: TempPath = TempPath::new("map_image_frees_the_segments");
         let log: Log<StdFile> = new_log(&path);
         assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
         assert_eq!(block_on(log.sync()), Ok(()));
         let first: BlockId = log.alloc_run(2);
-        let map: FreeMap = log.free_map(&[first]);
-        assert_eq!(map.len(), 515);
-        assert_eq!(map.blocks(), BlockId::new(1).run(513));
+        let image: MapImage = log.map_image(&[first]);
+        assert_eq!(image.first(), BlockId::new(515));
+        block_on(image.write(log.file())).unwrap();
+        let (part, _): (Vec<u8>, Vec<BlockId>) =
+            block_on(BlockChain::read(log.file(), image.first())).unwrap();
+        // No part before it, the length, no changes, then one freed run.
+        let numbers: [u64; 5] = [u64::MAX, 515, 0, 1, 514];
+        assert_eq!(part, numbers.map(u64::to_le_bytes).concat());
+        log.save_map();
+        let (_, allocator, _) = log.into_parts();
+        assert_eq!(allocator.map(), image.parts());
     }
 
     #[test]

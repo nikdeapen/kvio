@@ -21,7 +21,7 @@ pub(crate) struct StoreHeader {
     /// The first block of the tree's root page.
     pub(crate) root: BlockId,
 
-    /// The first block of the map of the free blocks.
+    /// The first block of the last part of the map of the free blocks.
     pub(crate) map: BlockId,
 
     /// The position in the log where a replay starts.

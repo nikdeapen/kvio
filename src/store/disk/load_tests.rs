@@ -1,6 +1,6 @@
 use crate::disk::{
     BlockBuf, BlockChain, BlockFile, BlockId, DiskOptions, DiskStore, DiskTransaction, FaultFile,
-    LogSegment, Page, StoreFile, StoreHeader,
+    FreeMap, LogSegment, Page, StoreFile, StoreHeader,
 };
 use crate::store::suite::{Random, block_on};
 use crate::transact::Transaction;
@@ -87,13 +87,15 @@ fn open_reads_the_header_the_map_the_root_and_the_log() {
     let file: FaultFile = FaultFile::new();
     let _: Model = create_closed(&file, 0..3000);
     let header: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+    let map: FreeMap = block_on(FreeMap::read(&file, header.map)).unwrap();
     let _: Vec<BlockId> = file.take_reads();
     let store: DiskStore = open(&file);
     let log: Range<u64> = LogSegment::run(header.log.segment);
     let is_known = |block: &BlockId| {
         let index: u64 = block.index();
         index < StoreHeader::END
-            || [header.map, header.root].contains(block)
+            || map.parts().blocks().any(|known| known == *block)
+            || header.root == *block
             || log.contains(&index)
     };
     let reads: Vec<BlockId> = file.take_reads();

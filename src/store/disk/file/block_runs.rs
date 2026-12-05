@@ -20,7 +20,7 @@ impl BlockRuns {
     }
 
     /// Gets the runs in rising order.
-    pub(crate) fn runs(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+    pub(crate) fn runs(&self) -> impl ExactSizeIterator<Item = Range<u64>> + '_ {
         self.runs.iter().map(|(start, end)| *start..*end)
     }
 
@@ -52,6 +52,14 @@ impl BlockRuns {
         };
         let end: u64 = self.runs.remove(&run.end).unwrap_or(run.end);
         self.runs.insert(start, end);
+    }
+
+    /// Adds the blocks of the `run` that the set doesn't have.
+    pub(crate) fn add(&mut self, run: Range<u64>) {
+        if run.start < run.end {
+            self.remove(run.clone());
+            self.insert(run);
+        }
     }
 
     /// Removes the blocks of the `run` that the set has.
@@ -114,6 +122,24 @@ mod tests {
         set.insert(6..9);
         assert_eq!(runs(&set), [(3, 12)]);
         assert_eq!(set.last(), Some(3..12));
+    }
+
+    #[test]
+    fn add_joins_runs() {
+        let test_cases: &[(Range<u64>, &[Run])] = &[
+            (0..2, &[(0, 2), (3, 6), (9, 12)]),
+            (0..3, &[(0, 6), (9, 12)]),
+            (4..5, &[(3, 6), (9, 12)]),
+            (5..10, &[(3, 12)]),
+            (6..9, &[(3, 12)]),
+            (1..20, &[(1, 20)]),
+            (7..7, &[(3, 6), (9, 12)]),
+        ];
+        for (run, expected) in test_cases {
+            let mut set: BlockRuns = set(&[3..6, 9..12]);
+            set.add(run.clone());
+            assert_eq!(runs(&set), *expected, "run: {run:?}");
+        }
     }
 
     #[test]

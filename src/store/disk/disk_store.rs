@@ -1,12 +1,11 @@
 use crate::disk::{
     BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions, DiskSnapshot,
-    DiskTransaction, FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment, PendingImage,
-    StdFile, StoreFile, StoreHeader, Tree, TreeImage,
+    DiskTransaction, FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment, MapImage,
+    PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexStore, KeyRange, KeyWrites, Store};
 use std::convert::Infallible;
-use std::ops::Range;
 use std::path::Path;
 use std::sync::RwLockReadGuard;
 
@@ -126,14 +125,13 @@ impl DiskStore {
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub(crate) async fn open_in_with(file: StoreFile, options: DiskOptions) -> Result<Self, Error> {
         let opened: StoreHeader = StoreHeader::read(&file).await?;
-        let (map, map_blocks): (FreeMap, Vec<BlockId>) = FreeMap::read(&file, opened.map).await?;
-        let mut tree: Tree =
-            Tree::read(&file, opened.root, opened.sequence, map_blocks.clone()).await?;
+        let map: FreeMap = FreeMap::read(&file, opened.map).await?;
+        let mut tree: Tree = Tree::read(&file, opened.root, opened.sequence).await?;
         tree.set_cache_bytes(options.cache_bytes);
         let store: IndexStore<Tree> = IndexStore::new(tree);
         let segments: Vec<BlockId> =
             LogReader::read_segments(&file, opened.log, opened.salt).await?;
-        let held: Vec<Range<u64>> = Self::held(&map_blocks, &segments);
+        let held = segments.iter().map(|segment| LogSegment::run(*segment));
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
         Self::replay(&file, &mut allocator, opened, &store).await?;
         let header: StoreHeader =
@@ -210,13 +208,6 @@ impl DiskStore {
             options,
         }
     }
-
-    /// Gets the runs of blocks that the `map` of the free blocks and the log's `segments` hold.
-    fn held(map: &[BlockId], segments: &[BlockId]) -> Vec<Range<u64>> {
-        let map = map.iter().map(|block| block.index()..block.index() + 1);
-        let log = segments.iter().map(|segment| LogSegment::run(*segment));
-        map.chain(log).collect()
-    }
 }
 
 impl DiskStore {
@@ -263,6 +254,7 @@ impl DiskStore {
         self.log.flush_to(image.version()).await?;
         let header: StoreHeader = self.write_next(latest, start, &image).await?;
         self.log.free(&pending.save(image));
+        self.log.save_map();
         turn.replace(header);
         self.log.trim(start);
         Ok(())
@@ -298,8 +290,8 @@ impl DiskStore {
             return None;
         }
         let mut image: TreeImage = tree.image(|count| self.log.alloc_run(count));
-        let map: FreeMap = self.log.free_map(image.freed());
-        image.add_map(&map, |count| self.log.alloc_run(count));
+        let map: MapImage = self.log.map_image(image.freed());
+        image.add_map(map);
         Some(image)
     }
 
@@ -348,6 +340,7 @@ impl DiskStore {
         for block in free {
             allocator.free_run(block.index()..block.index() + 1);
         }
+        allocator.save_map();
         Ok(header)
     }
 
@@ -367,8 +360,8 @@ impl DiskStore {
             .iter()
             .map(|block| block.index()..block.index() + 1);
         let log = segments.iter().map(|segment| LogSegment::run(*segment));
-        let map: FreeMap = allocator.free_map(freed.chain(log));
-        image.add_map(&map, |count| allocator.alloc_run(count));
+        let map: MapImage = allocator.map_image(freed.chain(log));
+        image.add_map(map);
         image
     }
 
@@ -924,15 +917,14 @@ mod tests {
         drop(store);
         let file: StoreFile = StoreFile::Fault(fault);
         let opened: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
-        let (map, map_blocks): (FreeMap, Vec<BlockId>) =
-            block_on(FreeMap::read(&file, opened.map)).unwrap();
-        let read = Tree::read(&file, opened.root, opened.sequence, map_blocks.clone());
+        let map: FreeMap = block_on(FreeMap::read(&file, opened.map)).unwrap();
+        let read = Tree::read(&file, opened.root, opened.sequence);
         let mut tree: Tree = block_on(read).unwrap();
         tree.set_cache_bytes(options.cache_bytes);
         let store: IndexStore<Tree> = IndexStore::new(tree);
         let segments = LogReader::read_segments(&file, opened.log, opened.salt);
         let segments: Vec<BlockId> = block_on(segments).unwrap();
-        let held: Vec<Range<u64>> = DiskStore::held(&map_blocks, &segments);
+        let held = segments.iter().map(|segment| LogSegment::run(*segment));
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
         let replay = DiskStore::replay(&file, &mut allocator, opened, &store);
         assert_eq!(block_on(replay), Ok(()));

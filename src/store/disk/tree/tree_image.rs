@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::disk::{BlockChain, BlockFile, BlockId, FreeMap, PageImage, ValueImage};
+use crate::disk::{BlockChain, BlockFile, BlockId, MapImage, PageImage, ValueImage};
 
 /// What a checkpoint of a [Tree](crate::disk::Tree) writes.
 ///
@@ -8,7 +8,7 @@ use crate::disk::{BlockChain, BlockFile, BlockId, FreeMap, PageImage, ValueImage
 /// - Its pages are the ones that changed since they were saved, each in new blocks.
 /// - An inner page names the new blocks of its children that changed, and the old ones of the rest.
 /// - Its values are the large values of its pages that no checkpoint wrote, each in a new run.
-/// - Its map is of the blocks that are free once it's on disk, in new blocks. It's added last.
+/// - Its map is of the blocks that are free once it's on disk. It's added last.
 #[derive(Debug)]
 pub(crate) struct TreeImage {
     version: u64,
@@ -19,11 +19,8 @@ pub(crate) struct TreeImage {
     /// The blocks that the tree holds and the checkpoint doesn't name.
     freed: Vec<BlockId>,
 
-    /// The blocks of the map of the free blocks.
-    map: Vec<BlockId>,
-
-    /// The encoded map of the free blocks.
-    map_bytes: Vec<u8>,
+    /// The image of the map of the free blocks.
+    map: MapImage,
 
     /// The tree's clock when the pages were encoded.
     clock: u64,
@@ -47,8 +44,7 @@ impl TreeImage {
             pages: Vec::default(),
             values: Vec::default(),
             freed: Vec::default(),
-            map: Vec::default(),
-            map_bytes: Vec::default(),
+            map: MapImage::default(),
             clock,
             retired,
         }
@@ -88,12 +84,12 @@ impl TreeImage {
         &self.freed
     }
 
-    /// Gets the first block of the map of the free blocks.
+    /// Gets the first block of the last part of the map of the free blocks.
     ///
     /// # Panics
     /// - If the map wasn't added.
     pub(crate) fn map(&self) -> BlockId {
-        self.map[0]
+        self.map.first()
     }
 
     /// Gets the tree's clock when the pages were encoded.
@@ -113,10 +109,8 @@ impl TreeImage {
             .iter()
             .flat_map(|page| page.blocks.iter().copied());
         let values = self.values.iter().flat_map(|value| value.run.blocks());
-        pages
-            .chain(values)
-            .chain(self.map.iter().copied())
-            .collect()
+        let map = self.map.blocks().iter().copied();
+        pages.chain(values).chain(map).collect()
     }
 }
 
@@ -143,25 +137,18 @@ impl TreeImage {
         self.freed.extend_from_slice(blocks);
     }
 
-    /// Adds the `map` of the free blocks, in new blocks of the `alloc`.
-    ///
-    /// # Note
-    /// - The `alloc` gets a number of blocks, and gives the first of that many free ones in a row.
-    /// - The map's own blocks are free in it, since an open reads them from the header.
-    pub(crate) fn add_map(&mut self, map: &FreeMap, alloc: impl FnOnce(u64) -> BlockId) {
-        let bytes: Vec<u8> = map.encode();
-        let count: u64 = BlockChain::blocks_for(bytes.len()) as u64;
-        self.map = alloc(count).run(count);
-        self.map_bytes = bytes;
+    /// Adds the image of the `map` of the free blocks.
+    pub(crate) fn add_map(&mut self, map: MapImage) {
+        self.map = map;
     }
 }
 
 impl TreeImage {
     //! Conversion
 
-    /// Converts the image into its pages, its large values and the blocks of its map.
-    pub(crate) fn into_parts(self) -> (Vec<PageImage>, Vec<ValueImage>, Vec<BlockId>) {
-        (self.pages, self.values, self.map)
+    /// Converts the image into its pages and its large values.
+    pub(crate) fn into_parts(self) -> (Vec<PageImage>, Vec<ValueImage>) {
+        (self.pages, self.values)
     }
 }
 
@@ -174,7 +161,7 @@ impl TreeImage {
     /// - If the map wasn't added.
     pub(crate) async fn write(&self, file: &impl BlockFile) -> Result<(), Error> {
         self.write_pages(file).await?;
-        BlockChain::write(file, &self.map, &self.map_bytes).await?;
+        self.map.write(file).await?;
         file.sync().await
     }
 

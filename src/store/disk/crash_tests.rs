@@ -1,6 +1,6 @@
 use crate::disk::{
     BlockBuf, BlockChain, BlockFile, BlockId, DiskOptions, DiskStore, DiskTransaction, FaultFile,
-    FreeMap, LogRecord, LogSegment, MemoryFile, Page, StoreFile, StoreHeader, Tree,
+    FreeMap, LogRecord, LogSegment, MapParts, MemoryFile, Page, StoreFile, StoreHeader, Tree,
 };
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
@@ -47,6 +47,12 @@ const TREE_KEYS: u64 = 300;
 /// The number of commits of a run of [run_tree].
 const TREE_COMMITS: u64 = 6;
 
+/// The number of keys with a large value that the store of a [fragmented] file starts with.
+const PARTS_KEYS: u64 = 1000;
+
+/// The number of commits of a run of [run_parts].
+const PARTS_COMMITS: u64 = 4;
+
 /// Gets every entry of the `store`.
 fn entries(store: &DiskStore) -> Vec<KeyValue> {
     let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
@@ -75,8 +81,8 @@ fn check_map(file: &FaultFile) {
     let Ok(header) = block_on(StoreHeader::read(file)) else {
         return;
     };
-    let (map, _): (FreeMap, Vec<BlockId>) = block_on(FreeMap::read(file, header.map)).unwrap();
-    let read = Tree::read_all(file, header.root, header.sequence, Vec::default());
+    let map: FreeMap = block_on(FreeMap::read(file, header.map)).unwrap();
+    let read = Tree::read_all(file, header.root, header.sequence);
     let tree: Tree = block_on(read).unwrap();
     map.assert_partition(tree.held_blocks());
 }
@@ -474,6 +480,103 @@ fn across_segments_starts_and_crosses_segments() {
     let len: u64 = LogRecord::record_len(records.as_bytes()).unwrap();
     let record: LogRecord = LogRecord::decode(&records.as_bytes()[..len as usize], salt).unwrap();
     assert_eq!(record.sequence(), 3);
+}
+
+/// Makes a file whose store has free blocks in many runs, so that its map takes a few blocks.
+///
+/// # Note
+/// - Each key gets a large value, which is in a block of its own.
+/// - Then every other key is deleted, so every other one of the blocks is free.
+fn fragmented() -> MemoryFile {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+    for round in 0..3 {
+        let transaction: DiskTransaction<'_> = store.begin();
+        for number in (0..PARTS_KEYS).filter(|number| round == 1 && number % 2 == 1) {
+            assert_eq!(block_on(transaction.delete(&number.to_be_bytes())), Ok(()));
+        }
+        for number in (0..PARTS_KEYS).filter(|_| round == 0) {
+            let value: [u8; 2000] = [number as u8; 2000];
+            assert_eq!(
+                block_on(transaction.set(&number.to_be_bytes(), &value)),
+                Ok(())
+            );
+        }
+        assert_eq!(block_on(transaction.set(b"parts", &[round])), Ok(()));
+        assert!(block_on(transaction.commit()).is_ok());
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+    }
+    assert_eq!(block_on(store.close()), Ok(()));
+    file.crash(0)
+}
+
+/// Makes the commit with the `number` of a run of [run_parts] in the `store`.
+///
+/// # Note
+/// - It deletes a key with a large value, so the checkpoint after it frees the value's block.
+fn commit_parts(store: &DiskStore, number: u64) {
+    let transaction: DiskTransaction<'_> = store.begin();
+    let key: [u8; 8] = (4 * number + 2).to_be_bytes();
+    assert_eq!(block_on(transaction.delete(&key)), Ok(()));
+    assert_eq!(block_on(transaction.set(b"parts", &[number as u8])), Ok(()));
+    assert!(block_on(transaction.commit()).is_ok());
+}
+
+/// Gets the number of blocks of the map of the free blocks of the `file`, and of its last part.
+fn map_blocks(file: &FaultFile) -> (usize, usize) {
+    let header: StoreHeader = block_on(StoreHeader::read(file)).unwrap();
+    let map: FreeMap = block_on(FreeMap::read(file, header.map)).unwrap();
+    let parts: &MapParts = map.parts();
+    (parts.blocks().count(), parts.last_blocks().len())
+}
+
+/// Runs the commits of a store in the `file`, which is a copy of a [fragmented] one.
+///
+/// # Note
+/// - A checkpoint comes after each commit.
+/// - The `check` gets the store before the commits, and after each checkpoint.
+/// - It gives the number of the commits that were durable before the `crash` op.
+fn run_parts(file: &FaultFile, crash: u64, mut check: impl FnMut(&DiskStore)) -> u64 {
+    let store: DiskStore = open(file).unwrap();
+    check(&store);
+    let mut durable: u64 = 0;
+    for number in 0..PARTS_COMMITS {
+        commit_parts(&store, number);
+        if file.ops() <= crash {
+            durable = number + 1;
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        check(&store);
+    }
+    durable
+}
+
+#[test]
+fn crash_while_the_map_is_in_parts() {
+    let fragmented: FaultFile = FaultFile::over(fragmented());
+    let file: FaultFile = FaultFile::over(fragmented.crash(0));
+    let mut states: Vec<(u64, Vec<KeyValue>)> = Vec::default();
+    let mut maps: Vec<(usize, usize)> = Vec::default();
+    run_parts(&file, u64::MAX, |store| {
+        states.push((store.sequence(), entries(store)));
+        maps.push(map_blocks(&file));
+    });
+    // A part after the base, then two parts. Then a new base, a part after it, then two parts.
+    assert_eq!(maps, [(4, 1), (5, 1), (3, 3), (4, 1), (5, 1)]);
+    for crash in 0..file.ops() {
+        for seed in 0..4 {
+            let file: FaultFile = FaultFile::over(fragmented.crash(0));
+            file.crash_before(crash, seed);
+            let durable: u64 = run_parts(&file, crash, |_| {});
+            let crashed: FaultFile = FaultFile::over(file.take_crashed().unwrap());
+            let case: String = format!("crash: {crash}, seed: {seed}");
+            let store: DiskStore = open(&crashed).unwrap();
+            let commits: u64 = store.sequence() - states[0].0;
+            assert!(commits >= durable, "{case}, commits: {commits}");
+            assert_eq!(entries(&store), states[commits as usize].1, "{case}");
+            check_goes_on(store, &crashed, DiskOptions::default(), &case);
+        }
+    }
 }
 
 #[test]

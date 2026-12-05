@@ -1,68 +1,90 @@
 use crate::Error;
-use crate::disk::{BlockChain, BlockFile, BlockId, BlockRuns, Encoding, StoreHeader};
+use crate::disk::{
+    BlockChain, BlockChange, BlockFile, BlockId, BlockRuns, Encoding, MapParts, StoreHeader,
+};
+use std::ops::Range;
 
 /// The free blocks of a store's file once a checkpoint is on disk.
 ///
 /// # Note
-/// - The blocks from its length on are free as well. No free run ends at the length.
-/// - The blocks of the log, and of the map itself, are free in it. An open takes them back.
-/// - It's stored in a block chain, which the checkpoint's header names.
+/// - It's stored in parts, each in a block chain. The checkpoint's header names the last part.
+/// - The first part is the base, which has every free run as of its checkpoint.
+/// - A part after the base has the changes of the free blocks since the part before it.
+/// - A checkpoint writes one part. So it writes as much as changed, and not the whole map.
+/// - Its part is a new base once the parts after the base would be as long as the base.
+/// - Each part has the file's length as well, and the blocks that its checkpoint frees.
+/// - The blocks from the length on are free as well.
+/// - A block of the log, or of the map itself, can be free in it. An open takes them back.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) struct FreeMap {
-    /// The block after the last block in use.
+    /// The block after the last block in use, as of the last part.
     len: u64,
 
+    /// The free blocks as of the last part. No run of theirs ends at the length.
     free: BlockRuns,
+
+    /// The blocks that the checkpoint frees.
+    freed: BlockRuns,
+
+    parts: MapParts,
 }
 
 impl FreeMap {
-    //! Construction
+    //! Constants
 
-    /// Creates the [FreeMap] of a file whose blocks before the `len` are in use, but the `free`.
-    ///
-    /// # Note
-    /// - The free blocks right before the length are cut off it.
-    ///
-    /// # Panics
-    /// - If a free block is past the length.
-    pub(crate) fn new(len: u64, mut free: BlockRuns) -> Self {
-        debug_assert!(free.last().is_none_or(|last| last.end <= len));
+    /// The index that a base names as the first block of the part before it.
+    const NO_PART: u64 = u64::MAX;
 
-        let mut len: u64 = len;
-        if let Some(last) = free.last()
-            && last.end == len
-        {
-            free.remove(last.clone());
-            len = last.start;
-        }
-        Self { len, free }
-    }
+    /// The length of an encoded part before its changes.
+    const HEADER_LEN: usize = 3 * size_of::<u64>();
+
+    /// The length of an encoded freed run.
+    const RUN_LEN: usize = 2 * size_of::<u64>();
 }
 
 impl FreeMap {
     //! Properties
 
-    /// Gets the block after the last block in use.
+    /// Gets where the map is.
     #[cfg(test)]
-    pub(crate) fn len(&self) -> u64 {
-        self.len
+    pub(crate) fn parts(&self) -> &MapParts {
+        &self.parts
     }
 
-    /// Gets every free block before the length.
-    #[cfg(test)]
-    pub(crate) fn blocks(&self) -> Vec<BlockId> {
-        self.free.runs().flatten().map(BlockId::new).collect()
+    /// Checks if a file can have the map.
+    ///
+    /// # Note
+    /// - Its free blocks and its freed ones must be apart, between the header and the length.
+    /// - No free run can end at the length.
+    fn is_whole(&self) -> bool {
+        let is_within = |runs: &BlockRuns, end: u64| {
+            let first: Option<Range<u64>> = runs.runs().next();
+            first.is_none_or(|first| first.start >= StoreHeader::END)
+                && runs.last().is_none_or(|last| last.end <= end)
+        };
+        self.len <= BlockId::MAX_INDEX + 1
+            && is_within(&self.free, self.len.saturating_sub(1))
+            && is_within(&self.freed, self.len)
+            && self.freed.runs().all(|run| !self.free.is_overlapping(&run))
     }
 
-    /// Asserts that each block from the header's end to the length is free or `held`, not both.
+    /// Asserts that each block from the header's end to the file's end is free or `held`, not both.
+    ///
+    /// # Note
+    /// - The file is as an open finds it, so the map's own blocks are held as well.
     #[cfg(test)]
     pub(crate) fn assert_partition(&self, held: Vec<BlockId>) {
+        use crate::disk::BlockAllocator;
+
+        let allocator: BlockAllocator = BlockAllocator::from_map(self.clone(), Vec::default());
         let mut blocks: Vec<u64> = held.iter().map(|block| block.index()).collect();
-        blocks.extend(self.free.runs().flatten());
+        blocks.extend(self.parts.blocks().map(BlockId::index));
+        let free = allocator.free().into_iter();
+        blocks.extend(free.flat_map(|(start, end)| start..end));
         blocks.sort();
         let doubled = blocks.windows(2).filter(|pair| pair[0] == pair[1]);
         let doubled: Vec<u64> = doubled.map(|pair| pair[0]).collect();
-        let range = StoreHeader::END..self.len;
+        let range = StoreHeader::END..allocator.len();
         let missing = range
             .clone()
             .filter(|block| blocks.binary_search(block).is_err());
@@ -82,69 +104,132 @@ impl FreeMap {
 impl FreeMap {
     //! Conversion
 
-    /// Converts the map into its length and its free blocks.
-    pub(crate) fn into_parts(self) -> (u64, BlockRuns) {
-        (self.len, self.free)
+    /// Converts the map into its length, its free blocks, its freed blocks and its parts.
+    pub(crate) fn into_parts(self) -> (u64, BlockRuns, BlockRuns, MapParts) {
+        (self.len, self.free, self.freed, self.parts)
     }
 }
 
 impl FreeMap {
     //! Read
 
-    /// Reads the map that starts at the `first` block of the `file`, and gives it with its blocks.
+    /// Reads the map whose last part starts at the `last` block of the `file`.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if the map isn't whole.
-    pub(crate) async fn read(
+    /// - [BlockChain::CORRUPT] if a part isn't whole, or a file can't have the map.
+    pub(crate) async fn read(file: &impl BlockFile, last: BlockId) -> Result<Self, Error> {
+        let parts: Vec<(Vec<u8>, Vec<BlockId>)> = Self::read_parts(file, last).await?;
+        let mut free: BlockRuns = BlockRuns::default();
+        let (mut len, mut freed): (u64, BlockRuns) = (0, BlockRuns::default());
+        for (bytes, _) in &parts {
+            (len, freed) = Self::apply(bytes, &mut free).ok_or(BlockChain::CORRUPT)?;
+        }
+        let parts = parts.into_iter().map(|(_, blocks)| blocks);
+        let map: Self = Self {
+            len,
+            free,
+            freed,
+            parts: MapParts::new(parts.collect()),
+        };
+        map.is_whole().then_some(map).ok_or(BlockChain::CORRUPT)
+    }
+
+    /// Reads the parts of the map from the base on, each as its bytes and its blocks.
+    ///
+    /// # Note
+    /// - The last part starts at the `last` block of the `file`.
+    ///
+    /// # Errors
+    /// - [BlockChain::CORRUPT] if a part isn't whole, or the parts loop.
+    async fn read_parts(
         file: &impl BlockFile,
-        first: BlockId,
-    ) -> Result<(Self, Vec<BlockId>), Error> {
-        let (bytes, blocks): (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
-        let map: Self = Self::decode(&bytes).ok_or(BlockChain::CORRUPT)?;
-        Ok((map, blocks))
+        last: BlockId,
+    ) -> Result<Vec<(Vec<u8>, Vec<BlockId>)>, Error> {
+        let blocks: u64 = file.blocks().await?;
+        let mut parts: Vec<(Vec<u8>, Vec<BlockId>)> = Vec::default();
+        let mut next: u64 = last.index();
+        while next != Self::NO_PART {
+            if parts.len() as u64 >= blocks {
+                return Err(BlockChain::CORRUPT);
+            }
+            let part: (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, BlockId::new(next)).await?;
+            next = Self::before(&part.0).ok_or(BlockChain::CORRUPT)?;
+            parts.push(part);
+        }
+        parts.reverse();
+        Ok(parts)
     }
 }
 
 impl FreeMap {
     //! Encoding
 
-    /// Encodes the map.
+    /// Gets the length of an encoded part with a number of `changes` and of `freed` runs.
+    pub(crate) fn encoded_len(changes: usize, freed: usize) -> usize {
+        Self::HEADER_LEN + changes * BlockChange::ENCODED_LEN + freed * Self::RUN_LEN
+    }
+
+    /// Encodes the part after the one that starts at the `before` block.
     ///
     /// # Note
-    /// - It's the length, the number of free runs, then each run's first block and the one after.
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes: Vec<u8> = Vec::default();
-        Encoding::put_number(&mut bytes, self.len);
-        Encoding::put_number(&mut bytes, self.free.len() as u64);
-        for run in self.free.runs() {
+    /// - The part has the `len`, the `changes` since the part before it, and the `freed` blocks.
+    /// - A base has no part before it. Its changes free each of its free runs.
+    /// - It's the block of the part before it, the length, the number of changes, then each change.
+    /// - Then it's each freed run, as its first block and the one after.
+    pub(crate) fn encode(
+        before: Option<BlockId>,
+        len: u64,
+        changes: impl ExactSizeIterator<Item = BlockChange>,
+        freed: &BlockRuns,
+    ) -> Vec<u8> {
+        let capacity: usize = Self::encoded_len(changes.len(), freed.len());
+        let mut bytes: Vec<u8> = Vec::with_capacity(capacity);
+        Encoding::put_number(&mut bytes, before.map_or(Self::NO_PART, BlockId::index));
+        Encoding::put_number(&mut bytes, len);
+        Encoding::put_number(&mut bytes, changes.len() as u64);
+        for change in changes {
+            change.encode(&mut bytes);
+        }
+        for run in freed.runs() {
             Encoding::put_number(&mut bytes, run.start);
             Encoding::put_number(&mut bytes, run.end);
         }
         bytes
     }
 
-    /// Decodes the map in the `bytes`.
+    /// Gets the index of the first block of the part before the part in the `bytes`.
     ///
     /// # Note
-    /// - It gives `None` unless the bytes are a whole map that a file can have.
-    /// - Its runs must rise, not touch, and be between the header and the length.
-    fn decode(mut bytes: &[u8]) -> Option<Self> {
+    /// - It gives [FreeMap::NO_PART] for a base.
+    /// - It gives `None` unless the bytes start with that, or with the index of a block.
+    fn before(mut bytes: &[u8]) -> Option<u64> {
+        let before: u64 = Encoding::take_number(&mut bytes)?;
+        (before == Self::NO_PART || before <= BlockId::MAX_INDEX).then_some(before)
+    }
+
+    /// Applies the changes of the part in the `bytes` to the `free` blocks.
+    ///
+    /// # Note
+    /// - It gives the part's length and its freed blocks.
+    /// - It gives `None` unless the bytes are a whole part, whose freed runs rise.
+    fn apply(mut bytes: &[u8], free: &mut BlockRuns) -> Option<(u64, BlockRuns)> {
         let bytes: &mut &[u8] = &mut bytes;
+        let _: u64 = Encoding::take_number(bytes)?;
         let len: u64 = Encoding::take_number(bytes)?;
         let count: u64 = Encoding::take_number(bytes)?;
-        let mut free: BlockRuns = BlockRuns::default();
-        let mut low: u64 = StoreHeader::END;
         for _ in 0..count {
-            let (start, end): (u64, u64) =
-                (Encoding::take_number(bytes)?, Encoding::take_number(bytes)?);
-            if start < low || start >= end || end >= len {
+            BlockChange::decode(bytes)?.apply(free);
+        }
+        let mut freed: BlockRuns = BlockRuns::default();
+        while !bytes.is_empty() {
+            let run: Range<u64> = Encoding::take_number(bytes)?..Encoding::take_number(bytes)?;
+            let low: u64 = freed.last().map_or(0, |last| last.end);
+            if run.start < low || run.start >= run.end {
                 return None;
             }
-            free.insert(start..end);
-            low = end + 1;
+            freed.insert(run);
         }
-        let is_whole: bool = bytes.is_empty() && len <= BlockId::MAX_INDEX + 1;
-        is_whole.then_some(Self { len, free })
+        Some((len, freed))
     }
 }
 
@@ -157,50 +242,30 @@ mod tests {
     /// A run, as its first block and the block after it.
     type Run = (u64, u64);
 
-    /// Makes the map of the file with the `len` and the `free` runs.
-    fn map(len: u64, free: &[Run]) -> FreeMap {
-        let mut runs: BlockRuns = BlockRuns::default();
-        for (start, end) in free {
-            runs.insert(*start..*end);
-        }
-        FreeMap::new(len, runs)
-    }
-
-    #[test]
-    fn new_cuts_the_free_end_off() {
-        let test_cases: &[(&[Run], u64, &[u64])] = &[
-            (&[], 10, &[]),
-            (&[(3, 5)], 10, &[3, 4]),
-            (&[(3, 5), (7, 10)], 7, &[3, 4]),
-            (&[(2, 10)], 2, &[]),
-        ];
-        for (free, len, blocks) in test_cases {
-            let map: FreeMap = map(10, free);
-            let found: Vec<u64> = map.blocks().into_iter().map(BlockId::index).collect();
-            assert_eq!(
-                (map.len(), found.as_slice()),
-                (*len, *blocks),
-                "free: {free:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn encode_then_decode() {
-        let map: FreeMap = map(40, &[(2, 4), (9, 10), (20, 33)]);
-        let bytes: Vec<u8> = map.encode();
-        assert_eq!(bytes.len(), 8 + 8 + 3 * 16);
-        assert_eq!(FreeMap::decode(&bytes), Some(map));
-        let empty: FreeMap = FreeMap::new(2, BlockRuns::default());
-        assert_eq!(FreeMap::decode(&empty.encode()), Some(empty));
-    }
-
-    /// Encodes a map with the `len` and the `runs`, which can be any numbers.
-    fn encode(len: u64, runs: &[(u64, u64)]) -> Vec<u8> {
-        let mut bytes: Vec<u8> = Vec::default();
-        Encoding::put_number(&mut bytes, len);
-        Encoding::put_number(&mut bytes, runs.len() as u64);
+    /// Makes the set of the `runs`.
+    fn set(runs: &[Run]) -> BlockRuns {
+        let mut set: BlockRuns = BlockRuns::default();
         for (start, end) in runs {
+            set.insert(*start..*end);
+        }
+        set
+    }
+
+    /// Encodes a part after the `before` one with the `len`, the `changes` and the `freed` runs.
+    ///
+    /// # Note
+    /// - A change is whether it frees, with its run. The numbers can be any.
+    fn part(before: u64, len: u64, changes: &[(bool, Run)], freed: &[Run]) -> Vec<u8> {
+        let mut bytes: Vec<u8> = Vec::default();
+        for number in [before, len, changes.len() as u64] {
+            Encoding::put_number(&mut bytes, number);
+        }
+        for (is_freed, (start, end)) in changes {
+            bytes.push(u8::from(*is_freed));
+            Encoding::put_number(&mut bytes, *start);
+            Encoding::put_number(&mut bytes, *end);
+        }
+        for (start, end) in freed {
             Encoding::put_number(&mut bytes, *start);
             Encoding::put_number(&mut bytes, *end);
         }
@@ -208,41 +273,167 @@ mod tests {
     }
 
     #[test]
-    fn decode_cases() {
-        let valid: Vec<u8> = encode(20, &[(2, 4), (5, 9)]);
+    fn encode_then_apply() {
+        let free: BlockRuns = set(&[(2, 4), (9, 10), (20, 33)]);
+        let freed: BlockRuns = set(&[(5, 6), (35, 40)]);
+        let changes = free.runs().map(BlockChange::Freed);
+        let bytes: Vec<u8> = FreeMap::encode(None, 40, changes, &freed);
+        assert_eq!(bytes.len(), FreeMap::encoded_len(3, 2));
+        assert_eq!(bytes.len(), 3 * 8 + 3 * 17 + 2 * 16);
+        assert_eq!(FreeMap::before(&bytes), Some(FreeMap::NO_PART));
+        let mut applied: BlockRuns = BlockRuns::default();
+        let end: Option<(u64, BlockRuns)> = FreeMap::apply(&bytes, &mut applied);
+        assert_eq!((end, &applied), (Some((40, freed)), &free));
+        let changes: [BlockChange; 2] = [BlockChange::Taken(3..10), BlockChange::Freed(5..7)];
+        let none: BlockRuns = BlockRuns::default();
+        let before: Option<BlockId> = Some(BlockId::new(6));
+        let bytes: Vec<u8> = FreeMap::encode(before, 50, changes.into_iter(), &none);
+        assert_eq!(FreeMap::before(&bytes), Some(6));
+        let end: Option<(u64, BlockRuns)> = FreeMap::apply(&bytes, &mut applied);
+        let expected: BlockRuns = set(&[(2, 3), (5, 7), (20, 33)]);
+        assert_eq!((end, applied), (Some((50, none)), expected));
+    }
+
+    #[test]
+    fn apply_cases() {
+        let changes: [(bool, Run); 2] = [(true, (2, 4)), (false, (3, 9))];
+        let valid: Vec<u8> = part(7, 20, &changes, &[(5, 6), (6, 9)]);
         let test_cases: &[(&str, Vec<u8>, bool)] = &[
             ("valid", valid.clone(), true),
+            (
+                "no changes or freed runs",
+                part(u64::MAX, 2, &[], &[]),
+                true,
+            ),
             ("short", valid[..valid.len() - 1].to_vec(), false),
             ("long", [valid.as_slice(), &[0]].concat(), false),
-            ("a run in the header", encode(20, &[(1, 4)]), false),
-            ("an empty run", encode(20, &[(4, 4)]), false),
-            ("runs that touch", encode(20, &[(2, 4), (4, 9)]), false),
-            ("runs out of order", encode(20, &[(5, 9), (2, 4)]), false),
-            ("a run at the length", encode(20, &[(5, 20)]), false),
-            ("a length past the last block", encode(u64::MAX, &[]), false),
             (
-                "a count past the runs",
-                encode(20, &[(2, 4)])[..16].to_vec(),
+                "an empty change",
+                part(7, 20, &[(true, (4, 4))], &[]),
+                false,
+            ),
+            (
+                "a count past the changes",
+                valid[..3 * 8 + 17].to_vec(),
+                false,
+            ),
+            ("an empty freed run", part(7, 20, &[], &[(4, 4)]), false),
+            (
+                "freed runs that fall",
+                part(7, 20, &[], &[(5, 9), (2, 4)]),
+                false,
+            ),
+            (
+                "a block freed twice",
+                part(7, 20, &[], &[(2, 5), (4, 9)]),
                 false,
             ),
         ];
         for (name, bytes, whole) in test_cases {
-            let decoded: Option<FreeMap> = FreeMap::decode(bytes);
-            assert_eq!(decoded.is_some(), *whole, "case: {name}");
+            let end: Option<(u64, BlockRuns)> = FreeMap::apply(bytes, &mut BlockRuns::default());
+            assert_eq!(end.is_some(), *whole, "case: {name}");
         }
+        let past: Vec<u8> = part(BlockId::MAX_INDEX + 1, 20, &[], &[]);
+        assert_eq!(FreeMap::before(&past), None);
+        assert_eq!(FreeMap::before(&[1, 2, 3]), None);
+    }
+
+    /// Writes the `bytes` of a part to a chain of the `file` that starts at the `first` block.
+    fn write(file: &MemoryFile, first: u64, bytes: &[u8]) {
+        let count: u64 = BlockChain::blocks_for(bytes.len()) as u64;
+        let blocks: Vec<BlockId> = BlockId::new(first).run(count);
+        block_on(BlockChain::write(file, &blocks, bytes)).unwrap();
     }
 
     #[test]
-    fn read_a_written_map() {
+    fn read_the_parts_from_the_base_on() {
         let file: MemoryFile = MemoryFile::new();
-        let map: FreeMap = map(300, &[(2, 4), (9, 10)]);
-        let blocks: Vec<BlockId> = BlockId::new(5).run(1);
-        block_on(BlockChain::write(&file, &blocks, &map.encode())).unwrap();
-        assert_eq!(block_on(FreeMap::read(&file, blocks[0])), Ok((map, blocks)));
-        let broken: Vec<BlockId> = BlockId::new(6).run(1);
-        block_on(BlockChain::write(&file, &broken, b"not a map")).unwrap();
-        let read: Result<(FreeMap, Vec<BlockId>), Error> =
-            block_on(FreeMap::read(&file, broken[0]));
-        assert_eq!(read, Err(BlockChain::CORRUPT));
+        let free = (0..300).map(|run| (true, (10 + 2 * run, 11 + 2 * run)));
+        let free: Vec<(bool, Run)> = free.collect();
+        write(&file, 2, &part(u64::MAX, 700, &free, &[(650, 700)]));
+        let changes: [(bool, Run); 2] = [(false, (10, 500)), (true, (20, 21))];
+        write(&file, 5, &part(2, 800, &changes, &[]));
+        let freed: [Run; 2] = [(7, 9), (890, 900)];
+        write(&file, 4, &part(5, 900, &[(false, (600, 608))], &freed));
+        let map: FreeMap = block_on(FreeMap::read(&file, BlockId::new(4))).unwrap();
+        let parts = [(2, 2), (5, 1), (4, 1)].map(|(first, count)| BlockId::new(first).run(count));
+        assert_eq!(map.parts, MapParts::new(parts.to_vec()));
+        let mut expected: BlockRuns = set(&[(20, 21)]);
+        for run in 245..300 {
+            expected.insert(10 + 2 * run..11 + 2 * run);
+        }
+        expected.remove(600..608);
+        let (len, free, freed, _): (u64, BlockRuns, BlockRuns, MapParts) = map.into_parts();
+        assert_eq!((len, free), (900, expected));
+        assert_eq!(freed, set(&[(7, 9), (890, 900)]));
+        let base: FreeMap = block_on(FreeMap::read(&file, BlockId::new(2))).unwrap();
+        assert_eq!(base.len, 700);
+        assert_eq!(base.parts, MapParts::new(vec![BlockId::new(2).run(2)]));
+        assert_eq!(base.freed, set(&[(650, 700)]));
+    }
+
+    #[test]
+    fn read_a_broken_map() {
+        let free: (bool, Run) = (true, (10, 15));
+        let valid: Vec<u8> = part(2, 20, &[(true, (3, 5))], &[(8, 10), (19, 20)]);
+        let test_cases: &[(&str, Vec<u8>, bool)] = &[
+            ("valid", valid, true),
+            ("bytes that are no part", b"not a part".to_vec(), false),
+            (
+                "a part before that is no part",
+                part(6, 20, &[], &[]),
+                false,
+            ),
+            (
+                "a part before past the file",
+                part(900, 20, &[], &[]),
+                false,
+            ),
+            (
+                "a part before past each block",
+                part(u64::MAX - 1, 20, &[], &[]),
+                false,
+            ),
+            ("parts that loop", part(4, 20, &[], &[]), false),
+            (
+                "a length past the last block",
+                part(2, u64::MAX, &[], &[]),
+                false,
+            ),
+            (
+                "a free run in the header",
+                part(2, 20, &[(true, (1, 3))], &[]),
+                false,
+            ),
+            ("a free run at the length", part(2, 15, &[], &[]), false),
+            ("a free run past the length", part(2, 12, &[], &[]), false),
+            (
+                "a freed run in the header",
+                part(2, 20, &[], &[(0, 1)]),
+                false,
+            ),
+            (
+                "a freed run past the length",
+                part(2, 20, &[], &[(19, 21)]),
+                false,
+            ),
+            (
+                "a freed run that is free",
+                part(2, 20, &[], &[(14, 16)]),
+                false,
+            ),
+        ];
+        for (name, bytes, whole) in test_cases {
+            let file: MemoryFile = MemoryFile::new();
+            write(&file, 2, &part(u64::MAX, 20, &[free], &[]));
+            write(&file, 6, b"not a part");
+            write(&file, 4, bytes);
+            let read: Result<FreeMap, Error> = block_on(FreeMap::read(&file, BlockId::new(4)));
+            assert_eq!(read.is_ok(), *whole, "case: {name}");
+            assert!(
+                read.is_ok() || read == Err(BlockChain::CORRUPT),
+                "case: {name}"
+            );
+        }
     }
 }

@@ -44,9 +44,6 @@ pub(crate) struct Tree {
     /// - Each is a key and a level. It's the page at the level on the way down to the key.
     shrunk: Vec<(Vec<u8>, u8)>,
 
-    /// The blocks of the map of the free blocks of the checkpoint that the tree was last saved in.
-    map: Vec<BlockId>,
-
     /// The number of bytes that the pages in memory can count for.
     cache_bytes: usize,
 }
@@ -89,7 +86,6 @@ impl Tree {
             pins: Mutex::default(),
             stale: VecDeque::default(),
             shrunk: Vec::default(),
-            map: Vec::default(),
             cache_bytes: usize::MAX,
         }
     }
@@ -635,7 +631,6 @@ impl Tree {
         let retired: &[BlockId] = self.pages.retired();
         let mut image: TreeImage = TreeImage::new(self.version, clock, retired.len());
         image.add_freed(retired);
-        image.add_freed(&self.map);
         let root: BlockId = self.encode(self.root, &mut alloc, &mut image);
         image.set_root(root);
         image
@@ -713,16 +708,13 @@ impl Tree {
     ///
     /// # Note
     /// - It gives the blocks that no checkpoint on disk names now, which are free.
-    /// - The old map's blocks are among them. The image's map takes its place.
     ///
     /// # Panics
     /// - If another image was saved since this one was made.
     pub(crate) fn save(&mut self, image: TreeImage) -> Vec<BlockId> {
         let time: u64 = image.clock();
         let mut free: Vec<BlockId> = self.pages.take_retired(image.retired());
-        let (pages, values, map): (Vec<PageImage>, Vec<ValueImage>, Vec<BlockId>) =
-            image.into_parts();
-        free.extend(mem::replace(&mut self.map, map));
+        let (pages, values): (Vec<PageImage>, Vec<ValueImage>) = image.into_parts();
         for page in pages {
             free.extend(self.pages.save(page.id, time, page.blocks));
         }
@@ -779,14 +771,13 @@ impl Tree {
         len
     }
 
-    /// Gets the blocks that the tree holds: its pages', its runs', the retired ones and its map's.
+    /// Gets the blocks that the tree holds: its pages', its runs' and the retired ones.
     ///
     /// # Panics
     /// - If a page is yet to be read.
     #[cfg(test)]
     pub(crate) fn held_blocks(&self) -> Vec<BlockId> {
         let mut blocks: Vec<BlockId> = self.pages.held_blocks();
-        blocks.extend(&self.map);
         let mut ids: Vec<PageId> = vec![self.root];
         while let Some(id) = ids.pop() {
             match self.pages.page(id) {
@@ -834,8 +825,7 @@ impl Tree {
     /// - Then the pages can be dropped from memory.
     pub(crate) fn save_early(&mut self, image: TreeImage) {
         let time: u64 = image.clock();
-        let (pages, values, _): (Vec<PageImage>, Vec<ValueImage>, Vec<BlockId>) =
-            image.into_parts();
+        let (pages, values): (Vec<PageImage>, Vec<ValueImage>) = image.into_parts();
         for page in pages {
             self.pages.save_early(page.id, time, page.blocks);
         }
@@ -855,7 +845,6 @@ impl Tree {
     /// - The other pages are read once a read or commit needs them. See [Tree::load_page].
     /// - The pages are saved, in the blocks they're read from.
     /// - Their old values are dropped at the next commit, since no read can see them.
-    /// - The `map` has the blocks of the map of the free blocks of the tree's checkpoint.
     ///
     /// # Errors
     /// - [BlockChain::CORRUPT] if the root page isn't whole.
@@ -863,10 +852,8 @@ impl Tree {
         file: &impl BlockFile,
         root: BlockId,
         version: u64,
-        map: Vec<BlockId>,
     ) -> Result<Self, Error> {
         let mut tree: Self = Self::without_pages(version);
-        tree.map = map;
         let (page, children, blocks): ReadPage = Self::read_page(file, root).await?;
         let missing: MissingPage = tree.pages.add_unread(root, page.level());
         tree.root = missing.id;
@@ -885,9 +872,8 @@ impl Tree {
         file: &impl BlockFile,
         root: BlockId,
         version: u64,
-        map: Vec<BlockId>,
     ) -> Result<Self, Error> {
-        let mut tree: Self = Self::read(file, root, version, map).await?;
+        let mut tree: Self = Self::read(file, root, version).await?;
         while let Some(missing) = tree.pages.unread() {
             let loaded: LoadedPage = Self::load_page(file, missing).await?;
             tree.add_loaded(loaded);
@@ -947,7 +933,7 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{BlockAllocator, FreeMap, LeafEntry, MemoryFile, StoreHeader};
+    use crate::disk::{BlockAllocator, FreeMap, LeafEntry, MapImage, MemoryFile, StoreHeader};
     use crate::store::suite::{Random, block_on};
     use crate::{Bounds, Committed, IndexValue};
 
@@ -1550,8 +1536,8 @@ mod tests {
                 .freed()
                 .iter()
                 .map(|block| block.index()..block.index() + 1);
-            let map: FreeMap = self.allocator.free_map(freed);
-            image.add_map(&map, |count| self.allocator.alloc_run(count));
+            let map: MapImage = self.allocator.map_image(freed);
+            image.add_map(map);
             self.pending = Some((image, model.clone()));
         }
 
@@ -1571,6 +1557,7 @@ mod tests {
             for block in tree.save(image) {
                 self.allocator.free_run(block.index()..block.index() + 1);
             }
+            self.allocator.save_map();
             self.check();
         }
 
@@ -1591,9 +1578,10 @@ mod tests {
             }
         }
 
-        /// Checks that each block is held by the `tree`, or the pending checkpoint, or is free.
+        /// Checks that each block is free, or held by the `tree`, the map or a pending checkpoint.
         fn check_blocks(&self, tree: &Tree) {
             let mut blocks: Vec<BlockId> = tree.held_blocks();
+            blocks.extend(self.allocator.map().blocks());
             blocks.extend(self.pending.iter().flat_map(|(image, _)| image.blocks()));
             let free = self
                 .allocator
@@ -1611,15 +1599,12 @@ mod tests {
 
     /// Reads the tree of the `file` from the first block of its `root` page, as of the `version`.
     fn read_tree(file: &MemoryFile, root: BlockId, version: u64) -> Tree {
-        block_on(Tree::read_all(file, root, version, Vec::default())).unwrap()
+        block_on(Tree::read_all(file, root, version)).unwrap()
     }
 
     /// Checks that the map of the `file` from its `first` block has each block the `tree` doesn't.
-    ///
-    /// # Note
-    /// - The tree is read from the file, without its map's blocks.
     fn check_map(file: &MemoryFile, tree: &Tree, first: BlockId) {
-        let (map, _): (FreeMap, Vec<BlockId>) = block_on(FreeMap::read(file, first)).unwrap();
+        let map: FreeMap = block_on(FreeMap::read(file, first)).unwrap();
         map.assert_partition(tree.held_blocks());
     }
 
@@ -1729,8 +1714,8 @@ mod tests {
         file.start(&tree, &model);
         assert_eq!(pending_len(&file), Some((1, 1)));
         file.finish(&mut tree);
-        // The root, the value's run, and the map.
-        assert_eq!(tree.held_blocks().len(), 1 + 5 + 1);
+        // The root and the value's run.
+        assert_eq!(tree.held_blocks().len(), 1 + 5);
         file.check_blocks(&tree);
     }
 
@@ -1799,13 +1784,12 @@ mod tests {
                 let blocks: [BlockId; 1] = [BlockId::new(index)];
                 block_on(BlockChain::write(&file, &blocks, bytes)).unwrap();
             }
-            let read: Result<Tree, Error> =
-                block_on(Tree::read_all(&file, BlockId::new(0), 1, Vec::default()));
+            let read: Result<Tree, Error> = block_on(Tree::read_all(&file, BlockId::new(0), 1));
             assert_eq!(read.err(), Some(BlockChain::CORRUPT), "case: {name}");
         }
         let file: MemoryFile = MemoryFile::new();
         block_on(BlockChain::write(&file, &[BlockId::new(0)], &leaf)).unwrap();
-        assert!(block_on(Tree::read_all(&file, BlockId::new(0), 1, Vec::default())).is_ok());
+        assert!(block_on(Tree::read_all(&file, BlockId::new(0), 1)).is_ok());
     }
 
     /// Writes the `tree`, which has the entries of the `model`, then reads its root back.
@@ -1828,9 +1812,7 @@ mod tests {
         let Some((saved, _)) = &file.saved else {
             panic!("no checkpoint");
         };
-        let (_, map): (FreeMap, Vec<BlockId>) =
-            block_on(FreeMap::read(&file.file, saved.map)).unwrap();
-        let read = Tree::read(&file.file, saved.root, saved.version, map);
+        let read = Tree::read(&file.file, saved.root, saved.version);
         (block_on(read).unwrap(), file)
     }
 

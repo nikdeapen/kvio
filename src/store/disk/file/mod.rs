@@ -1,5 +1,6 @@
 pub(crate) use block_allocator::*;
 pub(crate) use block_buf::*;
+pub(crate) use block_change::*;
 pub(crate) use block_file::*;
 pub(crate) use block_id::*;
 pub(crate) use block_runs::*;
@@ -17,6 +18,7 @@ pub(crate) use temp_path::*;
 
 mod block_allocator;
 mod block_buf;
+mod block_change;
 mod block_file;
 mod block_id;
 mod block_runs;
