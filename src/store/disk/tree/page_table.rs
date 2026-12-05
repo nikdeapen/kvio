@@ -1,4 +1,4 @@
-use crate::disk::{BlockId, MissingPage, Page, PageId};
+use crate::disk::{BlockId, MissingPage, Page, PageId, PageSet};
 use std::collections::BTreeMap;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// - A page that is as its copy can be dropped from memory. Then it's yet to be read again.
 /// - Each use of a page is counted, so the least recently used pages are dropped first.
 /// - The pages used after a count of uses can be held, so they aren't dropped while held.
+/// - The pages that can be dropped are picked from the ones in memory that are as their copy.
+/// - The table keeps those apart, and the changed leaves too, so a pick looks at no other page.
 #[derive(Debug, Default)]
 pub(crate) struct PageTable {
     slots: Vec<Slot>,
@@ -38,6 +40,12 @@ pub(crate) struct PageTable {
 
     /// The counts of uses after which the pages used are held, each with its number of holds.
     holds: BTreeMap<u64, usize>,
+
+    /// The pages in memory that are as their copy in the file.
+    unchanged: PageSet,
+
+    /// The changed leaves in memory.
+    changed: PageSet,
 }
 
 /// A page of a [PageTable], with its copy in the file.
@@ -224,6 +232,13 @@ impl PageTable {
             len,
             used: AtomicU64::new(self.uses.fetch_add(1, Ordering::Relaxed) + 1),
         };
+        let id: PageId = self.set_slot(slot);
+        self.place(id);
+        id
+    }
+
+    /// Puts the `slot` in the place of a removed page, or after the others, and gives its id.
+    fn set_slot(&mut self, slot: Slot) -> PageId {
         match self.free.pop() {
             Some(id) => {
                 self.slots[id.index()] = slot;
@@ -236,12 +251,29 @@ impl PageTable {
         }
     }
 
+    /// Places the page with the `id` among the pages that are as it is now.
+    ///
+    /// # Note
+    /// - A page in memory is among the unchanged pages, or among the changed leaves if it's one.
+    /// - A changed inner page is among neither, and neither is a page that isn't in memory.
+    fn place(&mut self, id: PageId) {
+        let slot: &Slot = &self.slots[id.index()];
+        let is_unchanged: bool = slot.page.is_some() && slot.changed <= slot.saved;
+        let is_changed_leaf: bool = !is_unchanged && matches!(slot.page, Some(Page::Leaf(_)));
+        self.unchanged.set(id, is_unchanged);
+        self.changed.set(id, is_changed_leaf);
+    }
+
     /// Marks the page with the `id` as changed.
     ///
     /// # Panics
     /// - If the table never had a page with the `id`.
     pub(crate) fn touch(&mut self, id: PageId) {
+        let was_changed: bool = self.is_changed(id);
         self.slots[id.index()].changed = self.tick();
+        if !was_changed {
+            self.place(id);
+        }
     }
 
     /// Removes the page with the `id`, and gives it.
@@ -260,6 +292,7 @@ impl PageTable {
         self.memory_len -= slot.len;
         self.retired.extend(slot.blocks);
         self.free.push(id);
+        self.place(id);
         slot.page
     }
 
@@ -280,6 +313,7 @@ impl PageTable {
         slot.page = Some(page);
         slot.blocks = blocks;
         slot.used.store(used, Ordering::Relaxed);
+        self.place(missing.id);
     }
 }
 
@@ -296,6 +330,21 @@ impl PageTable {
     pub(crate) fn pages_len(&self) -> usize {
         let pages = self.slots.iter().filter_map(|slot| slot.page.as_ref());
         pages.map(Page::memory_len).sum()
+    }
+
+    /// Checks whether each page is among the pages that are as it is, and no other page is.
+    #[cfg(test)]
+    pub(crate) fn is_placed(&self) -> bool {
+        let is_unchanged = |slot: &Slot| slot.page.is_some() && slot.changed <= slot.saved;
+        let is_changed_leaf =
+            |slot: &Slot| !is_unchanged(slot) && matches!(slot.page, Some(Page::Leaf(_)));
+        let ids_of = |is_member: &dyn Fn(&Slot) -> bool| -> Vec<PageId> {
+            let slots = self.slots.iter().enumerate();
+            let members = slots.filter(|(_, slot)| is_member(slot));
+            members.map(|(index, _)| PageId::new(index)).collect()
+        };
+        self.unchanged.ids().eq(ids_of(&is_unchanged))
+            && self.changed.ids().eq(ids_of(&is_changed_leaf))
     }
 
     /// Counts the lengths of the pages that may have changed since they were counted.
@@ -356,26 +405,24 @@ impl PageTable {
     }
 
     /// Gets the pages that can be dropped now, each with the number of uses at its last use.
+    ///
+    /// # Note
+    /// - It looks at the pages in memory that are as their copy, not at every page.
     fn droppable(&self) -> Vec<(u64, PageId)> {
         let held: u64 = self.holds.keys().next().copied().unwrap_or(u64::MAX);
-        let ids = (0..self.slots.len()).map(PageId::new);
-        let ids = ids.filter(|id| self.is_droppable(*id));
+        let ids = self.unchanged.ids();
+        let ids = ids.filter(|id| !self.has_child_in_memory(*id));
         let used = ids.map(|id| (self.slots[id.index()].used.load(Ordering::Relaxed), id));
         used.filter(|(used, _)| *used <= held).collect()
     }
 
-    /// Checks whether the page with the `id` can be dropped, unless it's held.
-    fn is_droppable(&self, id: PageId) -> bool {
-        let slot: &Slot = &self.slots[id.index()];
-        let has_children: bool = match &slot.page {
-            None => return false,
-            Some(Page::Leaf(_)) => false,
-            Some(Page::Inner(inner)) => inner
-                .children()
-                .iter()
-                .any(|child| self.slots[child.index()].page.is_some()),
-        };
-        !has_children && slot.changed <= slot.saved
+    /// Checks whether the page with the `id` is an inner page with a child in memory.
+    fn has_child_in_memory(&self, id: PageId) -> bool {
+        let is_in_memory = |child: &PageId| self.slots[child.index()].page.is_some();
+        match &self.slots[id.index()].page {
+            Some(Page::Inner(inner)) => inner.children().iter().any(is_in_memory),
+            _ => false,
+        }
     }
 
     /// Gets changed leaves that count for the `excess` number of bytes, least recently used first.
@@ -383,9 +430,10 @@ impl PageTable {
     /// # Note
     /// - It leaves out leaves without entries.
     /// - It gives fewer if the changed leaves count for fewer bytes.
+    /// - It looks at the changed leaves in memory, not at every page.
     pub(crate) fn changed_leaves(&self, excess: usize) -> Vec<PageId> {
-        let ids = (0..self.slots.len()).map(PageId::new);
-        let ids = ids.filter(|id| self.is_changed_leaf(*id));
+        let ids = self.changed.ids();
+        let ids = ids.filter(|id| self.has_entries(*id));
         let mut leaves: Vec<(u64, PageId)> = ids
             .map(|id| (self.slots[id.index()].used.load(Ordering::Relaxed), id))
             .collect();
@@ -399,12 +447,10 @@ impl PageTable {
         taken.map(|(_, id)| id).collect()
     }
 
-    /// Checks whether the page with the `id` is a changed leaf in memory, with entries.
-    fn is_changed_leaf(&self, id: PageId) -> bool {
-        let slot: &Slot = &self.slots[id.index()];
-        let has_entries: bool =
-            matches!(&slot.page, Some(Page::Leaf(leaf)) if !leaf.entries().is_empty());
-        has_entries && slot.changed > slot.saved
+    /// Checks whether the page with the `id` is a leaf in memory with entries.
+    fn has_entries(&self, id: PageId) -> bool {
+        let page: &Option<Page> = &self.slots[id.index()].page;
+        matches!(page, Some(Page::Leaf(leaf)) if !leaf.entries().is_empty())
     }
 
     /// Drops the page with the `id` from memory. Then it's yet to be read from its copy.
@@ -417,6 +463,7 @@ impl PageTable {
         let page: Option<Page> = slot.page.take();
         slot.added = time;
         self.memory_len -= mem::take(&mut slot.len);
+        self.place(id);
         if let Some(Page::Inner(inner)) = page {
             for child in inner.children() {
                 self.free_slot(*child);
@@ -456,7 +503,9 @@ impl PageTable {
             return Vec::default();
         }
         slot.saved = time;
-        mem::replace(&mut slot.blocks, blocks)
+        let old: Vec<BlockId> = mem::replace(&mut slot.blocks, blocks);
+        self.place(id);
+        old
     }
 
     /// Gives the page with the `id` the `blocks` of the copy that an early write made of it.
@@ -477,6 +526,7 @@ impl PageTable {
         slot.saved = time;
         let old: Vec<BlockId> = mem::replace(&mut slot.blocks, blocks);
         self.retired.extend(old);
+        self.place(id);
     }
 
     /// Retires the `blocks`.
@@ -497,6 +547,7 @@ impl PageTable {
 mod tests {
     use super::*;
     use crate::disk::{InnerPage, LeafPage};
+    use crate::store::suite::Random;
 
     #[test]
     fn add_reuses_removed_ids() {
@@ -710,5 +761,210 @@ mod tests {
         assert!(!table.is_missing(&missing));
         assert!(table.page(missing.id).is_ok() && table.unread().is_none());
         assert_eq!(table.blocks(missing.id), blocks(&[9, 10]));
+    }
+
+    #[test]
+    fn a_page_is_picked_as_it_is_once_it_changes_and_is_saved() {
+        let mut table: PageTable = PageTable::default();
+        let page: PageId = add_read_page(&mut table, leaf(b"a"), 0);
+        assert!(table.is_placed() && table.changed_leaves(1).is_empty());
+        table.touch(page);
+        assert!(table.is_placed());
+        assert_eq!(table.changed_leaves(1), [page]);
+        table.drop_pages(0);
+        assert_eq!(in_memory(&table, &[page]), [true]);
+        let time: u64 = table.clock();
+        table.save_early(page, time, blocks(&[1]));
+        assert!(table.is_placed() && table.changed_leaves(1).is_empty());
+        table.touch(page);
+        assert_eq!(table.save(page, time, blocks(&[2])), blocks(&[1]));
+        assert_eq!(table.changed_leaves(1), [page]);
+        let time: u64 = table.clock();
+        assert_eq!(table.save(page, time, blocks(&[3])), blocks(&[2]));
+        assert!(table.is_placed() && table.changed_leaves(1).is_empty());
+        table.drop_pages(0);
+        assert_eq!(in_memory(&table, &[page]), [false]);
+        assert!(table.is_placed());
+    }
+
+    #[test]
+    fn a_changed_inner_page_is_never_picked() {
+        let mut table: PageTable = PageTable::default();
+        let child: PageId = table.add(leaf(b"a"));
+        let inner: PageId = table.add(Page::Inner(InnerPage::new(child, 1)));
+        assert!(table.is_placed());
+        assert_eq!(table.changed_leaves(usize::MAX), [child]);
+        let time: u64 = table.clock();
+        assert_eq!(table.save(inner, time, blocks(&[1])), []);
+        assert_eq!(table.save(child, time, blocks(&[2])), []);
+        assert!(table.is_placed());
+        table.touch(inner);
+        assert!(table.is_placed());
+        table.drop_pages(0);
+        assert_eq!(in_memory(&table, &[inner, child]), [true, false]);
+    }
+
+    /// Gets the pages in memory that the `is_picked` function picks, least recently used first.
+    fn by_last_use(table: &PageTable, is_picked: impl Fn(&Slot) -> bool) -> Vec<PageId> {
+        let slots = table.slots.iter().enumerate();
+        let slots = slots.filter(|(_, slot)| slot.page.is_some() && is_picked(slot));
+        let mut used: Vec<(u64, PageId)> = slots
+            .map(|(index, slot)| (slot.used.load(Ordering::Relaxed), PageId::new(index)))
+            .collect();
+        used.sort_unstable_by_key(|(used, _)| *used);
+        used.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Gets the changed leaves for the `excess` by a pass over every page.
+    fn changed_leaves_by_pass(table: &PageTable, excess: usize) -> Vec<PageId> {
+        let is_changed_leaf = |slot: &Slot| {
+            let has_entries: bool =
+                matches!(&slot.page, Some(Page::Leaf(leaf)) if !leaf.entries().is_empty());
+            has_entries && slot.changed > slot.saved
+        };
+        let mut len: usize = 0;
+        let leaves = by_last_use(table, is_changed_leaf).into_iter();
+        let leaves = leaves.take_while(|id| {
+            let is_short: bool = len < excess;
+            len += table.slots[id.index()].len;
+            is_short
+        });
+        leaves.collect()
+    }
+
+    /// Checks which of the slots of the `table` have a page in memory, without a use of it.
+    fn is_each_in_memory(table: &PageTable) -> Vec<bool> {
+        table.slots.iter().map(|slot| slot.page.is_some()).collect()
+    }
+
+    /// Gets whether each page stays in memory at a drop to the `target`, by passes over every page.
+    ///
+    /// # Note
+    /// - Each pass drops pages that could be dropped as it began, least recently used first.
+    fn kept_by_pass(table: &PageTable, target: usize) -> Vec<bool> {
+        let held: u64 = table.holds.keys().next().copied().unwrap_or(u64::MAX);
+        let is_free =
+            |slot: &Slot| slot.changed <= slot.saved && slot.used.load(Ordering::Relaxed) <= held;
+        let unchanged: Vec<PageId> = by_last_use(table, is_free);
+        let mut kept: Vec<bool> = is_each_in_memory(table);
+        let mut len: usize = table.memory_len;
+        while len > target {
+            let has_child = |id: &PageId| match &table.slots[id.index()].page {
+                Some(Page::Inner(inner)) => inner.children().iter().any(|id| kept[id.index()]),
+                _ => false,
+            };
+            let droppable = unchanged
+                .iter()
+                .filter(|id| kept[id.index()] && !has_child(id));
+            let droppable: Vec<PageId> = droppable.copied().collect();
+            if droppable.is_empty() {
+                break;
+            }
+            for id in droppable {
+                if len > target {
+                    kept[id.index()] = false;
+                    len -= table.slots[id.index()].len;
+                }
+            }
+        }
+        kept
+    }
+
+    /// Makes a leaf with a key of a random length. One leaf in four has no entries.
+    fn random_leaf(random: &mut Random) -> Page {
+        match random.next_below(4) {
+            0 => Page::default(),
+            _ => leaf(&vec![7; 1 + random.next_below(40)]),
+        }
+    }
+
+    /// Makes an inner page of up to three new children of the `table`, which are yet to be read.
+    fn random_inner(random: &mut Random, table: &mut PageTable) -> Page {
+        let first: MissingPage = table.add_unread(BlockId::new(table.clock()), 0);
+        let mut inner: InnerPage = InnerPage::new(first.id, 1);
+        for _ in 0..random.next_below(3) {
+            let child: MissingPage = table.add_unread(BlockId::new(table.clock()), 0);
+            inner.insert(0, vec![(b"key".to_vec(), child.id)]);
+        }
+        Page::Inner(inner)
+    }
+
+    /// Makes a random change to the `table`, or to a random page of it.
+    ///
+    /// # Note
+    /// - It adds a page, reads one that is yet to be read, or uses, changes, saves or removes one.
+    /// - The `roots` are the leaves without a page above, which are the ones it removes.
+    fn random_change(random: &mut Random, table: &mut PageTable, roots: &mut Vec<PageId>) {
+        let id: PageId = PageId::new(random.next_below(table.slots.len().max(1)));
+        let is_page: bool = id.index() < table.slots.len() && !table.free.contains(&id);
+        let page: Option<Result<(), MissingPage>> = is_page.then(|| table.page(id).map(|_| ()));
+        let time: u64 = table.clock().saturating_sub(random.next_below(3) as u64);
+        match (random.next_below(8), page) {
+            (0, _) => roots.push(table.add(random_leaf(random))),
+            (1, _) => {
+                let inner: Page = random_inner(random, table);
+                let _: PageId = add_read_page(table, inner, time);
+            }
+            (_, Some(Err(missing))) if missing.level == 0 => {
+                table.add_read(&missing, random_leaf(random), vec![missing.block]);
+            }
+            (_, Some(Err(missing))) => {
+                let inner: Page = random_inner(random, table);
+                table.add_read(&missing, inner, vec![missing.block]);
+            }
+            (2, Some(Ok(()))) => table.touch(id),
+            (3, Some(Ok(()))) => {
+                let old: Vec<BlockId> = table.save(id, time, blocks(&[time]));
+                table.retire(old);
+            }
+            (4, Some(Ok(()))) => table.save_early(id, time, blocks(&[time])),
+            (5, Some(Ok(()))) if roots.contains(&id) => {
+                roots.retain(|root| *root != id);
+                assert!(table.remove(id).is_some());
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn picks_match_a_pass_over_every_page() {
+        let mut random: Random = Random::new(7);
+        let mut table: PageTable = PageTable::default();
+        let (mut roots, mut holds): (Vec<PageId>, Vec<u64>) = Default::default();
+        let (mut drops, mut leaves): (usize, usize) = (0, 0);
+        for round in 0..3000 {
+            random_change(&mut random, &mut table, &mut roots);
+            assert!(table.is_placed(), "round: {round}");
+            match random.next_below(12) {
+                0 => {
+                    holds.push(table.uses());
+                    table.hold(table.uses());
+                }
+                1 | 2 if !holds.is_empty() => {
+                    table.release(holds.swap_remove(random.next_below(holds.len())));
+                }
+                3 => {
+                    let excess: usize = random.next_below(table.memory_len() + 2);
+                    let picked: Vec<PageId> = table.changed_leaves(excess);
+                    assert_eq!(
+                        picked,
+                        changed_leaves_by_pass(&table, excess),
+                        "round: {round}"
+                    );
+                    leaves += picked.len();
+                }
+                4 => {
+                    let target: usize = random.next_below(table.memory_len() + 1);
+                    let before: Vec<bool> = is_each_in_memory(&table);
+                    let kept: Vec<bool> = kept_by_pass(&table, target);
+                    table.drop_pages(target);
+                    assert_eq!(is_each_in_memory(&table), kept, "round: {round}");
+                    drops += before.iter().zip(&kept).filter(|(a, b)| a != b).count();
+                }
+                _ => {}
+            }
+            assert!(table.is_placed(), "round: {round}");
+        }
+        assert!(drops > 1000 && leaves > 1000, "{drops} {leaves}");
     }
 }

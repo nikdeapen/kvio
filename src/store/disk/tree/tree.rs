@@ -316,6 +316,12 @@ impl Tree {
         self.pages.memory_len() == self.pages.pages_len()
     }
 
+    /// Checks whether each page is among the pages that are as it is, for the picks of pages.
+    #[cfg(test)]
+    pub(crate) fn is_placed(&self) -> bool {
+        self.pages.is_placed()
+    }
+
     /// Checks whether the root is a leaf, so the tree has one page.
     #[cfg(test)]
     pub(crate) fn is_root_leaf(&self) -> bool {

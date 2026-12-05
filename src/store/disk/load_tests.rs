@@ -63,6 +63,7 @@ fn open_with(file: &FaultFile, options: DiskOptions) -> DiskStore {
 /// Checks that the pages of the `store` in memory count for no more bytes than the `options` keep.
 fn assert_within_cache(store: &DiskStore, options: DiskOptions, case: &str) {
     assert!(store.tree().is_counted(), "{case}");
+    assert!(store.tree().is_placed(), "{case}");
     let len: usize = store.tree().memory_len();
     assert!(len <= options.cache_bytes, "{case}, len: {len}");
 }

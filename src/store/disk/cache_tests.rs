@@ -65,6 +65,7 @@ fn set_keys(store: &DiskStore, numbers: Range<u64>, byte: u8, durability: Durabi
 /// Checks that the pages of the `store` in memory count for no more bytes than its cache.
 fn assert_within_cache(store: &DiskStore, case: &str) {
     assert!(store.tree().is_counted(), "{case}");
+    assert!(store.tree().is_placed(), "{case}");
     let len: usize = store.tree().memory_len();
     assert!(
         len <= DiskOptions::SMALL_CACHE.cache_bytes,
