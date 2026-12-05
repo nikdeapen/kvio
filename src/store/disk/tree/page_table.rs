@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// - A clock counts the adds, changes and removes. Each page has the times of its own.
 /// - A removed page's blocks are retired, and freed once a checkpoint without them is on disk.
 /// - A page can be in the file and yet to be read. Then only its first block is known.
+/// - Each page counts for bytes of memory: its slot, and the page itself while it's in memory.
 /// - A page that is as its copy can be dropped from memory. Then it's yet to be read again.
 /// - Each use of a page is counted, so the least recently used pages are dropped first.
 /// - The pages used after a count of uses can be held, so they aren't dropped while held.
@@ -29,7 +30,7 @@ pub(crate) struct PageTable {
     /// The blocks that no page has, which the file's checkpoint may still name.
     retired: Vec<BlockId>,
 
-    /// The number of bytes that the pages in memory count for. See [Page::memory_len].
+    /// The number of bytes that the pages count for. See [PageTable::memory_len].
     memory_len: usize,
 
     /// The pages that may have changed in memory since their lengths were counted.
@@ -73,6 +74,13 @@ struct Slot {
 
     /// The number of uses of the table's pages when the page was last used.
     used: AtomicU64,
+}
+
+impl Slot {
+    //! Constants
+
+    /// The number of bytes that the slot of a page counts for, with the page's first block.
+    const LEN: usize = mem::size_of::<Self>() + mem::size_of::<BlockId>();
 }
 
 impl PageTable {
@@ -217,11 +225,12 @@ impl PageTable {
     ///
     /// # Note
     /// - A page with blocks is as its copy is. A page without them has changed.
+    /// - Its slot counts from now on, until the page leaves the table.
     fn add_slot(&mut self, page: Option<Page>, level: u8, blocks: Vec<BlockId>) -> PageId {
         let time: u64 = self.tick();
         let saved: u64 = if blocks.is_empty() { 0 } else { time };
         let len: usize = page.as_ref().map_or(0, Page::memory_len);
-        self.memory_len += len;
+        self.memory_len += len + Slot::LEN;
         let slot: Slot = Slot {
             page,
             level,
@@ -289,7 +298,7 @@ impl PageTable {
         let time: u64 = self.tick();
         let slot: Slot = mem::take(&mut self.slots[id.index()]);
         self.slots[id.index()].added = time;
-        self.memory_len -= slot.len;
+        self.memory_len -= slot.len + Slot::LEN;
         self.retired.extend(slot.blocks);
         self.free.push(id);
         self.place(id);
@@ -320,16 +329,20 @@ impl PageTable {
 impl PageTable {
     //! Memory
 
-    /// Gets the number of bytes that the pages in memory count for, as of the last count.
+    /// Gets the number of bytes that the pages count for, as of the last count.
+    ///
+    /// # Note
+    /// - A page in memory counts for its bytes. See [Page::memory_len].
+    /// - Each page counts for its slot too, even while it's yet to be read.
     pub(crate) fn memory_len(&self) -> usize {
         self.memory_len
     }
 
-    /// Gets the number of bytes that the pages in memory count for now, by counting each one.
+    /// Gets the number of bytes that the pages count for now, by counting each one.
     #[cfg(test)]
     pub(crate) fn pages_len(&self) -> usize {
         let pages = self.slots.iter().filter_map(|slot| slot.page.as_ref());
-        pages.map(Page::memory_len).sum()
+        pages.map(Page::memory_len).sum::<usize>() + self.len() * Slot::LEN
     }
 
     /// Checks whether each page is among the pages that are as it is, and no other page is.
@@ -386,6 +399,7 @@ impl PageTable {
     /// - It drops the least recently used pages first. Each one is yet to be read once dropped.
     /// - It drops only pages that are as their copy in the file is.
     /// - It leaves the held pages, and inner pages with children in memory.
+    /// - A dropped inner page's children leave the table, so their slots count no more.
     pub(crate) fn drop_pages(&mut self, target: usize) {
         while self.memory_len > target {
             let mut droppable: Vec<(u64, PageId)> = self.droppable();
@@ -485,6 +499,7 @@ impl PageTable {
             added,
             ..Slot::default()
         };
+        self.memory_len -= Slot::LEN;
         self.free.push(id);
     }
 }
@@ -635,12 +650,12 @@ mod tests {
         let ids: Vec<PageId> = (0..4)
             .map(|index| add_read_page(&mut table, leaf(b"a"), index))
             .collect();
-        let len: usize = leaf(b"a").memory_len();
-        assert_eq!(table.memory_len(), 4 * len);
+        let (len, slots): (usize, usize) = (leaf(b"a").memory_len(), 4 * Slot::LEN);
+        assert_eq!(table.memory_len(), slots + 4 * len);
         assert_eq!(in_memory(&table, &[ids[0], ids[2]]), [true, true]);
-        table.drop_pages(2 * len);
+        table.drop_pages(slots + 2 * len);
         assert_eq!(in_memory(&table, &ids), [true, false, true, false]);
-        assert_eq!(table.memory_len(), 2 * len);
+        assert_eq!(table.memory_len(), slots + 2 * len);
     }
 
     #[test]
@@ -680,6 +695,35 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_counts_until_its_page_leaves_the_table() {
+        let mut table: PageTable = PageTable::default();
+        let child: MissingPage = table.add_unread(BlockId::new(1), 0);
+        assert_eq!(table.memory_len(), Slot::LEN);
+        assert!(Slot::LEN > mem::size_of::<Slot>());
+        let inner: Page = Page::Inner(InnerPage::new(child.id, 1));
+        let with_inner: usize = 2 * Slot::LEN + inner.memory_len();
+        let inner: PageId = add_read_page(&mut table, inner, 0);
+        assert_eq!(table.memory_len(), with_inner);
+        table.add_read(&child, leaf(b"a"), blocks(&[1]));
+        assert_eq!(table.memory_len(), with_inner + leaf(b"a").memory_len());
+        table.drop_pages(with_inner);
+        assert_eq!(in_memory(&table, &[inner]), [true]);
+        assert_eq!(table.memory_len(), with_inner);
+        table.drop_pages(0);
+        assert_eq!((table.memory_len(), table.len()), (Slot::LEN, 1));
+        assert_eq!(table.memory_len(), table.pages_len());
+    }
+
+    #[test]
+    fn a_removed_page_counts_no_more() {
+        let mut table: PageTable = PageTable::default();
+        let page: PageId = table.add(leaf(b"a"));
+        assert_eq!(table.memory_len(), Slot::LEN + leaf(b"a").memory_len());
+        assert!(table.remove(page).is_some());
+        assert_eq!((table.memory_len(), table.pages_len()), (0, 0));
+    }
+
+    #[test]
     fn count_lens_counts_pages_that_changed_in_memory() {
         let mut table: PageTable = PageTable::default();
         let page: PageId = table.add(Page::default());
@@ -691,8 +735,8 @@ mod tests {
         assert_eq!(table.memory_len(), empty);
         table.count_lens();
         let len: usize = table.page(page).map(Page::memory_len).unwrap();
-        assert!(len > empty + 2000, "len: {len}");
-        assert_eq!(table.memory_len(), len);
+        assert!(len > 2000, "len: {len}");
+        assert_eq!(table.memory_len(), Slot::LEN + len);
     }
 
     #[test]
@@ -880,11 +924,19 @@ mod tests {
             for id in droppable {
                 if len > target {
                     kept[id.index()] = false;
-                    len -= table.slots[id.index()].len;
+                    len -= table.slots[id.index()].len + children_slots_len(table, id);
                 }
             }
         }
         kept
+    }
+
+    /// Gets the number of bytes that the slots of the children of the page with the `id` count for.
+    fn children_slots_len(table: &PageTable, id: PageId) -> usize {
+        match &table.slots[id.index()].page {
+            Some(Page::Inner(inner)) => inner.children().len() * Slot::LEN,
+            _ => 0,
+        }
     }
 
     /// Makes a leaf with a key of a random length. One leaf in four has no entries.
@@ -981,6 +1033,7 @@ mod tests {
                 _ => {}
             }
             assert!(table.is_placed(), "round: {round}");
+            assert_eq!(table.memory_len(), table.pages_len(), "round: {round}");
         }
         assert!(drops > 1000 && leaves > 1000, "{drops} {leaves}");
     }

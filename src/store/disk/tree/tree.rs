@@ -294,6 +294,7 @@ impl Tree {
     /// - Changed pages stay until they're written. See [Tree::early_image].
     /// - A page stays while a page below it is in memory.
     /// - The held pages stay. A read or commit that loads a page holds the others it used.
+    /// - Each child of a page in memory counts for some bytes too, even while it's yet to be read.
     pub(crate) fn set_cache_bytes(&mut self, bytes: usize) {
         self.cache_bytes = bytes;
         self.trim();

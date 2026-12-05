@@ -5,6 +5,7 @@ pub struct DiskOptions {
     ///
     /// # Note
     /// - A page counts for its encoded length, and the bytes of its large values in memory.
+    /// - Each page right below a page in memory counts for some bytes too, even if it isn't read.
     /// - Past it, pages that are as their copy in the file are dropped, least recently used first.
     /// - Past it, changed pages are written to the file before the next checkpoint, then dropped.
     /// - A page stays while a page below it is in memory.
@@ -33,6 +34,13 @@ impl DiskOptions {
     #[cfg(test)]
     pub(crate) const SMALL_CACHE: Self = Self {
         cache_bytes: 8 * 1024,
+        checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
+    };
+
+    /// Options with a small cache that still holds a page of each level, with its children's slots.
+    #[cfg(test)]
+    pub(crate) const PATH_CACHE: Self = Self {
+        cache_bytes: 4 * Self::SMALL_CACHE.cache_bytes,
         checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
     };
 }

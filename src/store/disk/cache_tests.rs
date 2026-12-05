@@ -23,9 +23,16 @@ fn key(number: u64) -> Vec<u8> {
 
 /// Creates a store with a small cache in the `file`.
 fn create(file: &FaultFile) -> DiskStore {
-    let created =
-        DiskStore::create_in_with(StoreFile::Fault(file.clone()), DiskOptions::SMALL_CACHE);
-    block_on(created).unwrap()
+    create_with(file, DiskOptions::SMALL_CACHE)
+}
+
+/// Creates a store with the `options` in the `file`.
+fn create_with(file: &FaultFile, options: DiskOptions) -> DiskStore {
+    block_on(DiskStore::create_in_with(
+        StoreFile::Fault(file.clone()),
+        options,
+    ))
+    .unwrap()
 }
 
 /// Opens the store in the `file` with a small cache.
@@ -86,13 +93,15 @@ fn set_long_keys(store: &DiskStore, numbers: Range<u64>, byte: u8) -> Model {
 
 /// Checks that the pages of the `store` in memory count for no more bytes than its cache.
 fn assert_within_cache(store: &DiskStore, case: &str) {
+    assert_within(store, DiskOptions::SMALL_CACHE, case);
+}
+
+/// Checks that the pages of the `store` count for no more bytes than the cache of the `options`.
+fn assert_within(store: &DiskStore, options: DiskOptions, case: &str) {
     assert!(store.tree().is_counted(), "{case}");
     assert!(store.tree().is_placed(), "{case}");
     let len: usize = store.tree().memory_len();
-    assert!(
-        len <= DiskOptions::SMALL_CACHE.cache_bytes,
-        "{case}, len: {len}"
-    );
+    assert!(len <= options.cache_bytes, "{case}, len: {len}");
 }
 
 /// Checks that the `snapshot` reads some of the entries of the `model`.
@@ -289,17 +298,18 @@ fn an_open_writes_pages_early_off_the_segments_of_a_long_log() {
 
 #[test]
 fn changed_inner_pages_are_written_early() {
+    let options: DiskOptions = DiskOptions::PATH_CACHE;
     let file: FaultFile = FaultFile::new();
-    let store: DiskStore = create(&file);
+    let store: DiskStore = create_with(&file, options);
     let mut model: Model = Model::default();
     for round in 0..30 {
         model.extend(set_long_keys(&store, round * 100..(round + 1) * 100, 1));
     }
     assert_eq!(block_on(store.checkpoint()), Ok(()));
-    assert_within_cache(&store, "checkpoint");
+    assert_within(&store, options, "checkpoint");
     for number in (0..3000).step_by(60) {
         model.extend(set_long_keys(&store, number..number + 1, 2));
-        assert_within_cache(&store, &format!("number: {number}"));
+        assert_within(&store, options, &format!("number: {number}"));
     }
     assert_eq!(all_entries(&store), model);
     for seed in SEEDS {
