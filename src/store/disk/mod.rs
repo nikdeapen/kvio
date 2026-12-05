@@ -18,6 +18,8 @@ use waiters::*;
 mod cache_tests;
 mod checkpoint;
 #[cfg(test)]
+mod checkpoint_tests;
+#[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
 mod fault_tests;

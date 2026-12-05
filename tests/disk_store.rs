@@ -1,4 +1,4 @@
-use kvio::disk::{DiskSnapshot, DiskStore, DiskTransaction};
+use kvio::disk::{DiskOptions, DiskSnapshot, DiskStore, DiskTransaction};
 use kvio::memory::MemoryStore;
 use kvio::transact::{Durability, Isolation, Transaction};
 use kvio::{Delete, Direction, Error, Get, KeyValue, Scan, Set, Store};
@@ -263,4 +263,33 @@ fn threads_share_a_store() {
     let store: DiskStore = block_on(sendable(DiskStore::open(temp.path()))).unwrap();
     assert_eq!(scan_all(&store), expected);
     block_on(sendable(store.close())).unwrap();
+}
+
+#[test]
+fn a_task_that_runs_the_checkpoints_keeps_the_file_short() {
+    const SETS: u64 = 24_000;
+    let temp: TempPath = TempPath::new("a_task_that_runs_the_checkpoints");
+    let options: DiskOptions = DiskOptions {
+        checkpoint_log_bytes: 1 << 20,
+        ..DiskOptions::default()
+    };
+    let store: DiskStore = block_on(DiskStore::create_with(temp.path(), options)).unwrap();
+    {
+        let mut task = pin!(sendable(store.run_checkpoints()));
+        let mut context: Context = Context::from_waker(Waker::noop());
+        for number in 0..SETS {
+            let transaction: DiskTransaction = store.begin();
+            block_on(transaction.set(&[(number % 16) as u8], &[1; 900])).unwrap();
+            block_on(transaction.commit_with_durability(Durability::Deferred)).unwrap();
+            if number % 100 == 0 {
+                block_on(store.sync()).unwrap();
+            }
+            assert!(task.as_mut().poll(&mut context).is_pending());
+        }
+    }
+    let len: u64 = std::fs::metadata(temp.path()).unwrap().len();
+    assert!(len < SETS * 900 / 2, "len: {len}");
+    block_on(store.close()).unwrap();
+    let store: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
+    assert_eq!(scan_all(&store).len(), 16);
 }

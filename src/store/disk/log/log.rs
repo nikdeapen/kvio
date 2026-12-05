@@ -5,7 +5,7 @@ use crate::disk::{
 use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 
 /// The write-ahead log of a store, in segments of its file.
 ///
@@ -18,6 +18,7 @@ use std::task::Poll;
 /// - A checkpoint trims the segments before its position off the log.
 /// - One task flushes at a time. The tasks that wait meanwhile share the next flush.
 /// - A failed flush fails the log for good.
+/// - A task can wait for the log to grow long, to write the next checkpoint then.
 #[derive(Debug)]
 pub(crate) struct Log<F: BlockFile> {
     file: F,
@@ -61,6 +62,12 @@ struct LogState {
 
     /// The tasks that wait for a flush to end.
     waiters: Waiters,
+
+    /// The least length that a task waits for the log to grow to, unless none waits.
+    grown_len: Option<u64>,
+
+    /// The tasks that wait for the log to grow.
+    grown: Waiters,
 }
 
 /// What a task does next to make records durable.
@@ -118,6 +125,8 @@ impl<F: BlockFile> Log<F> {
             allocator,
             flushing: false,
             waiters: Waiters::default(),
+            grown_len: None,
+            grown: Waiters::default(),
         };
         Self {
             file,
@@ -195,6 +204,7 @@ impl<F: BlockFile> Log<F> {
 
         LogRecord::encode(&mut state.pending, self.salt, sequence, ranges, keys);
         state.appended = sequence;
+        state.wake_grown();
         Ok(())
     }
 
@@ -269,15 +279,48 @@ impl<F: BlockFile> Log<F> {
     /// # Errors
     /// - The error that failed the log.
     fn end_flush(&self, batch: Batch, written: Result<(), Error>) -> Result<(), Error> {
+        let mut state: MutexGuard<LogState> = self.state();
         if let Err(error) = written {
             let _ = self.failure.set(error);
+            state.wake_waiting();
             return self.check();
         }
-        let mut state: MutexGuard<LogState> = self.state();
         state.pending.drain(..batch.len);
         state.end += batch.blocks;
         state.durable = batch.sequence;
+        state.wake_grown();
         Ok(())
+    }
+}
+
+impl<F: BlockFile> Log<F> {
+    //! Growth
+
+    /// Waits until the log is long after a checkpoint, with a record that the checkpoint lacks.
+    ///
+    /// # Note
+    /// - The checkpoint has the commits up to the `sequence` number, and the log from the `start`.
+    /// - The log is long once its records end `len` bytes after the start, or more.
+    /// - The records count for their blocks in the file, or for their bytes until they're written.
+    ///
+    /// # Errors
+    /// - The error that failed the log.
+    pub(crate) fn grown(
+        &self,
+        start: LogPosition,
+        sequence: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        let len: u64 = (start.block * BlockBuf::BLOCK_SIZE as u64).saturating_add(len);
+        poll_fn(move |context| {
+            let mut state: MutexGuard<LogState> = self.state();
+            self.check()?;
+            if state.appended > sequence && state.len() >= len {
+                return Poll::Ready(Ok(()));
+            }
+            state.add_grown(len, context.waker());
+            Poll::Pending
+        })
     }
 }
 
@@ -360,6 +403,37 @@ impl<F: BlockFile> Drop for Flush<'_, F> {
         let mut state: MutexGuard<LogState> = self.log.state();
         state.flushing = false;
         state.waiters.wake_all();
+    }
+}
+
+impl LogState {
+    //! Growth
+
+    /// Gets the number of bytes from the log's first block of records to the end of its records.
+    ///
+    /// # Note
+    /// - The pending records count for their bytes, and the ones before them for their blocks.
+    fn len(&self) -> u64 {
+        self.end * BlockBuf::BLOCK_SIZE as u64 + self.pending.len() as u64
+    }
+
+    /// Adds the `waker` of a task that waits for the log to grow to the `len`.
+    fn add_grown(&mut self, len: u64, waker: &Waker) {
+        self.grown_len = Some(self.grown_len.map_or(len, |least| least.min(len)));
+        self.grown.add_waker(waker);
+    }
+
+    /// Wakes the tasks that wait for the log to grow, if it grew to the least length they wait for.
+    fn wake_grown(&mut self) {
+        if self.grown_len.is_some_and(|len| self.len() >= len) {
+            self.wake_waiting();
+        }
+    }
+
+    /// Wakes every task that waits for the log to grow, so that each checks the log again.
+    fn wake_waiting(&mut self) {
+        self.grown_len = None;
+        self.grown.wake_all();
     }
 }
 
@@ -447,8 +521,11 @@ impl LogState {
 mod tests {
     use super::*;
     use crate::disk::LogReader;
-    use crate::disk::{StdFile, TempPath};
-    use crate::store::suite::block_on;
+    use crate::disk::{FaultFile, StdFile, TempPath};
+    use crate::store::suite::{WakeFlag, block_on};
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::Context;
 
     /// The salt of the log.
     const SALT: u64 = 0x5A17;
@@ -722,5 +799,95 @@ mod tests {
         log.free(&blocks[..1]);
         let (_, allocator, _) = log.into_parts();
         assert_eq!((allocator.len(), allocator.free()), (259, vec![(257, 258)]));
+    }
+
+    /// Makes a flag with a waker that sets it.
+    fn flagged() -> (Arc<WakeFlag>, Waker) {
+        let flag: Arc<WakeFlag> = Arc::default();
+        let waker: Waker = Waker::from(flag.clone());
+        (flag, waker)
+    }
+
+    #[test]
+    fn grown_waits_for_the_length_after_the_start() {
+        let path: TempPath = TempPath::new("log-grown-length");
+        let log: Log<StdFile> = new_log(&path);
+        log.append(1, &[], &set(b"a", b"1")).unwrap();
+        block_on(log.sync()).unwrap();
+        let start: LogPosition = log.position();
+        let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
+        let mut context: Context = Context::from_waker(&waker);
+        let mut grown = pin!(log.grown(start, 1, 2 * BLOCK as u64));
+        assert!(grown.as_mut().poll(&mut context).is_pending());
+        log.append(2, &[], &set(b"b", b"2")).unwrap();
+        block_on(log.sync()).unwrap();
+        log.append(3, &[], &set(b"c", &vec![0; filling(1) - 1]))
+            .unwrap();
+        assert!(grown.as_mut().poll(&mut context).is_pending());
+        assert!(!flag.is_woken());
+        block_on(log.sync()).unwrap();
+        assert!(flag.is_woken());
+        assert_eq!(block_on(grown), Ok(()));
+    }
+
+    #[test]
+    fn grown_waits_for_a_record_after_the_sequence() {
+        let path: TempPath = TempPath::new("log-grown-sequence");
+        let log: Log<StdFile> = new_log(&path);
+        let start: LogPosition = log.position();
+        log.append(1, &[], &set(b"a", &vec![0; filling(2)]))
+            .unwrap();
+        let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
+        let mut context: Context = Context::from_waker(&waker);
+        let mut grown = pin!(log.grown(start, 1, BLOCK as u64));
+        assert!(grown.as_mut().poll(&mut context).is_pending());
+        assert!(!flag.is_woken());
+        log.append(2, &[], &set(b"b", b"2")).unwrap();
+        assert!(flag.is_woken());
+        assert_eq!(block_on(grown), Ok(()));
+    }
+
+    #[test]
+    fn grown_wakes_each_task_at_its_length() {
+        let path: TempPath = TempPath::new("log-grown-each");
+        let log: Log<StdFile> = new_log(&path);
+        let start: LogPosition = log.position();
+        let (near_flag, near_waker): (Arc<WakeFlag>, Waker) = flagged();
+        let (_, far_waker): (Arc<WakeFlag>, Waker) = flagged();
+        let mut near = pin!(log.grown(start, 0, BLOCK as u64));
+        let mut far = pin!(log.grown(start, 0, 2 * BLOCK as u64));
+        let mut context: Context = Context::from_waker(&near_waker);
+        assert!(near.as_mut().poll(&mut context).is_pending());
+        let mut context: Context = Context::from_waker(&far_waker);
+        assert!(far.as_mut().poll(&mut context).is_pending());
+        log.append(1, &[], &set(b"a", &vec![0; filling(1)]))
+            .unwrap();
+        assert!(near_flag.is_woken());
+        assert_eq!(block_on(near), Ok(()));
+        let (far_flag, far_waker): (Arc<WakeFlag>, Waker) = flagged();
+        let mut context: Context = Context::from_waker(&far_waker);
+        assert!(far.as_mut().poll(&mut context).is_pending());
+        log.append(2, &[], &set(b"b", &vec![0; filling(1)]))
+            .unwrap();
+        assert!(far_flag.is_woken());
+        assert_eq!(block_on(far), Ok(()));
+    }
+
+    #[test]
+    fn grown_gives_the_error_that_failed_the_log() {
+        let file: FaultFile = FaultFile::new();
+        let allocator: BlockAllocator = BlockAllocator::new(1 + LogSegment::BLOCKS);
+        let log: Log<FaultFile> = Log::new(file.clone(), allocator, BlockId::new(1), SALT, 0);
+        let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
+        let mut context: Context = Context::from_waker(&waker);
+        let mut grown = pin!(log.grown(log.position(), 0, BLOCK as u64));
+        assert!(grown.as_mut().poll(&mut context).is_pending());
+        file.fail_from(0);
+        log.append(1, &[], &set(b"a", b"1")).unwrap();
+        assert_eq!(block_on(log.sync()), Err(FaultFile::FAILED));
+        assert!(flag.is_woken());
+        assert_eq!(block_on(grown), Err(FaultFile::FAILED));
+        let later = log.grown(log.position(), 0, BLOCK as u64);
+        assert_eq!(block_on(later), Err(FaultFile::FAILED));
     }
 }

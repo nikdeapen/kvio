@@ -5,6 +5,7 @@ use crate::disk::{
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexStore, KeyRange, KeyWrites, Store};
+use std::convert::Infallible;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::RwLockReadGuard;
@@ -18,6 +19,7 @@ use std::sync::RwLockReadGuard;
 /// - A commit appends its writes to the log.
 /// - A checkpoint writes the changed pages and a map of the free blocks while commits go on.
 /// - Then the log before the checkpoint is freed.
+/// - A task that runs [DiskStore::run_checkpoints] writes one each time the log is long.
 /// - Closing the store writes a checkpoint. So does opening it, if its log has commits.
 /// - The new pages and log take free blocks of the file. The old ones are freed after them.
 /// - The file grows when too few blocks are free, and shrinks when a close or open frees its end.
@@ -32,6 +34,7 @@ pub struct DiskStore {
     store: IndexStore<Tree>,
     log: Log<StoreFile>,
     checkpoints: Checkpoints,
+    options: DiskOptions,
 }
 
 impl DiskStore {
@@ -76,7 +79,7 @@ impl DiskStore {
         store.write().set_cache_bytes(options.cache_bytes);
         let header: StoreHeader =
             Self::write_checkpoint(&file, &mut allocator, &store, 0, &[]).await?;
-        Ok(Self::from_parts(store, file, allocator, header))
+        Ok(Self::from_parts(store, file, allocator, header, options))
     }
 
     /// Opens the [DiskStore] in the file at the `path`, with the default options.
@@ -133,7 +136,7 @@ impl DiskStore {
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
         let header: StoreHeader =
             Self::reopen(&file, &mut allocator, &store, opened, &segments).await?;
-        Ok(Self::from_parts(store, file, allocator, header))
+        Ok(Self::from_parts(store, file, allocator, header, options))
     }
 
     /// Applies the commits of the log that the `header` names to the `store`, after its tree.
@@ -166,6 +169,7 @@ impl DiskStore {
         file: StoreFile,
         allocator: BlockAllocator,
         header: StoreHeader,
+        options: DiskOptions,
     ) -> Self {
         debug_assert_eq!(header.log.block, 0);
 
@@ -180,6 +184,7 @@ impl DiskStore {
             store,
             log,
             checkpoints: Checkpoints::new(header),
+            options,
         }
     }
 
@@ -198,6 +203,12 @@ impl DiskStore {
     #[cfg(test)]
     pub(super) fn tree(&self) -> RwLockReadGuard<'_, Tree> {
         self.store.read()
+    }
+
+    /// Gets the header of the latest checkpoint.
+    #[cfg(test)]
+    pub(super) fn latest(&self) -> StoreHeader {
+        self.checkpoints.latest()
     }
 }
 
@@ -232,6 +243,26 @@ impl DiskStore {
         turn.replace(header);
         self.log.trim(start);
         Ok(())
+    }
+
+    /// Writes a checkpoint each time the log is long, until it gives an error or is dropped.
+    ///
+    /// # Note
+    /// - It's for a task of its own, beside the tasks that commit. It doesn't end by itself.
+    /// - It waits until the log after the latest checkpoint is as long as the options set.
+    /// - Then it writes a checkpoint as [DiskStore::checkpoint] does, and waits again.
+    /// - See [DiskOptions::checkpoint_log_bytes].
+    ///
+    /// # Errors
+    /// - The error that failed the store.
+    /// - An I/O error if a checkpoint can't be written.
+    pub async fn run_checkpoints(&self) -> Result<Infallible, Error> {
+        loop {
+            let latest: StoreHeader = self.checkpoints.latest();
+            let len: u64 = self.options.checkpoint_log_bytes;
+            self.log.grown(latest.log, latest.sequence, len).await?;
+            self.checkpoint().await?;
+        }
     }
 
     /// Makes an image of the changed pages, unless there were no commits after the `latest` one.

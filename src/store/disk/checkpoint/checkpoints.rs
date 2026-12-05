@@ -74,6 +74,15 @@ impl Checkpoints {
 }
 
 impl Checkpoints {
+    //! Properties
+
+    /// Gets the header of the latest checkpoint.
+    pub(crate) fn latest(&self) -> StoreHeader {
+        self.state().latest
+    }
+}
+
+impl Checkpoints {
     //! Turns
 
     /// Waits for the turn to write the next checkpoint.
