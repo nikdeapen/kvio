@@ -77,6 +77,28 @@ impl<F: BlockFile> LogReader<'_, F> {
     }
 }
 
+impl<'a, F: BlockFile> LogReader<'a, F> {
+    //! Segments
+
+    /// Reads the headers of the segments of the log with the `salt` in the `file`.
+    ///
+    /// # Note
+    /// - It gives what [LogReader::into_segments] gives, from the segment of the `start` on.
+    /// - It reads no records. A reader of the records finds no segment but these.
+    pub(crate) async fn read_segments(
+        file: &'a F,
+        start: LogPosition,
+        salt: u64,
+    ) -> Result<Vec<BlockId>, Error> {
+        let mut reader: Self = Self::new(file, start, salt).await?;
+        let mut number: u64 = reader.first;
+        while reader.segment(number).await?.is_some() {
+            number += 1;
+        }
+        Ok(reader.into_segments())
+    }
+}
+
 impl<F: BlockFile> LogReader<'_, F> {
     //! Records
 
@@ -484,5 +506,63 @@ mod tests {
     fn next_record_past_the_end_of_the_file() {
         let bytes: Vec<u8> = log_file(0, &flush(&[small(1)]));
         assert_eq!(read_file(&bytes, 2, 0), (Vec::default(), blocks(&[2])));
+    }
+
+    /// Reads the segments of the log of the file with the `bytes`, from the `start` on.
+    fn segments_from(bytes: &[u8], start: LogPosition) -> Vec<BlockId> {
+        let path: TempPath = TempPath::new("read_segments");
+        std::fs::write(path.path(), bytes).unwrap();
+        let file: StdFile = StdFile::open(path.path()).unwrap();
+        block_on(LogReader::read_segments(&file, start, SALT)).unwrap()
+    }
+
+    /// Makes a flush of a small record for each of the `sequences`.
+    fn small_flushes(sequences: Range<u64>) -> Vec<Vec<u8>> {
+        sequences
+            .map(|sequence| flush(&[small(sequence)]))
+            .collect()
+    }
+
+    #[test]
+    fn read_segments() {
+        let bytes: Vec<u8> = log_file(0, &small_flushes(1..601).concat());
+        let test_cases: &[(LogPosition, &[u64])] = &[
+            (position(0, 0, 0), &[0, 256, 512, 768]),
+            (position(0, 100, 100), &[0, 256, 512, 768]),
+            (position(256, 255, 255), &[256, 512, 768]),
+            (position(512, 600, 600), &[512, 768]),
+            (position(768, 765, 600), &[768]),
+            (position(4000, 0, 0), &[4000]),
+        ];
+        for (start, expected) in test_cases {
+            let segments: Vec<BlockId> = segments_from(&bytes, *start);
+            assert_eq!(segments, blocks(expected), "start: {start:?}");
+            let (_, read): (Vec<u64>, Vec<BlockId>) = read_from(&bytes, *start);
+            assert_eq!(segments, read, "start: {start:?}");
+        }
+    }
+
+    #[test]
+    fn read_segments_goes_on_past_a_record_that_isnt_whole() {
+        let mut records: Vec<Vec<u8>> = small_flushes(1..601);
+        records[9] = flush(&[corrupt(small(10))]);
+        let bytes: Vec<u8> = log_file(0, &records.concat());
+        let read: (Vec<u64>, Vec<BlockId>) = read_file(&bytes, 0, 0);
+        assert_eq!(read, ((1..=9).collect(), blocks(&[0, 256])));
+        let segments: Vec<BlockId> = segments_from(&bytes, position(0, 0, 0));
+        assert_eq!(segments, blocks(&[0, 256, 512, 768]));
+    }
+
+    #[test]
+    fn read_segments_up_to_a_bad_segment() {
+        let mut bytes: Vec<u8> = log_file(0, &small_flushes(1..601).concat());
+        let header: usize = LogSegment::BLOCKS as usize * BLOCK;
+        let test_cases: &[(&str, usize)] = &[("checksum", header + 30), ("salt", header + 4)];
+        for (name, at) in test_cases {
+            bytes[*at] ^= 1;
+            let segments: Vec<BlockId> = segments_from(&bytes, position(0, 0, 0));
+            assert_eq!(segments, blocks(&[0, 256]), "case: {name}");
+            bytes[*at] ^= 1;
+        }
     }
 }

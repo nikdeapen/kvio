@@ -322,9 +322,14 @@ fn check_goes_on(store: DiskStore, file: &FaultFile, options: DiskOptions, case:
 /// # Note
 /// - An open after a crash writes a checkpoint, so a crash can come in the middle of it.
 fn check_crashed_opens(crashed: MemoryFile, case: &str) {
+    check_crashed_opens_with(crashed, DiskOptions::default(), case);
+}
+
+/// Checks the `crashed` file as [check_crashed_opens] does, with stores opened with the `options`.
+fn check_crashed_opens_with(crashed: MemoryFile, options: DiskOptions, case: &str) {
     let file: FaultFile = FaultFile::over(crashed);
     let copy: FaultFile = FaultFile::over(file.crash(0));
-    let store: DiskStore = match open(&copy) {
+    let store: DiskStore = match open_with(&copy, options) {
         Err(Error::UnknownFormat) => return,
         opened => opened.unwrap(),
     };
@@ -333,9 +338,9 @@ fn check_crashed_opens(crashed: MemoryFile, case: &str) {
         for seed in SEEDS {
             let copy: FaultFile = FaultFile::over(file.crash(0));
             copy.crash_before(op, seed);
-            drop(open(&copy).unwrap());
+            drop(open_with(&copy, options).unwrap());
             let crashed: FaultFile = FaultFile::over(copy.take_crashed().unwrap());
-            let store: DiskStore = open(&crashed).unwrap();
+            let store: DiskStore = open_with(&crashed, options).unwrap();
             let opened: (u64, Vec<KeyValue>) = (store.sequence(), entries(&store));
             assert_eq!(opened, expected, "{case}, op: {op}, seed: {seed}");
         }
@@ -490,4 +495,21 @@ fn block_value_fills_a_block() {
     let blocks: u64 = block_on(file.blocks()).unwrap();
     // The root page and the map, the segment's header, then the records of each commit.
     assert_eq!(blocks, StoreHeader::END + 2 + 1 + 1 + 2);
+}
+
+#[test]
+fn crash_while_an_open_writes_pages_early() {
+    let options: DiskOptions = DiskOptions::SMALL_CACHE;
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+    for number in 0..3 {
+        let transaction: DiskTransaction<'_> = store.begin();
+        write_tree(&transaction, number);
+        assert!(block_on(transaction.commit()).is_ok());
+    }
+    let expected: Vec<KeyValue> = entries(&store);
+    drop(store);
+    let opened: DiskStore = open_with(&FaultFile::over(file.crash(1)), options).unwrap();
+    assert_eq!(entries(&opened), expected);
+    check_crashed_opens_with(file.crash(1), options, "early");
 }

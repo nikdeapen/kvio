@@ -1,5 +1,6 @@
 use crate::disk::{
-    BlockFile, BlockId, DiskOptions, DiskSnapshot, DiskStore, DiskTransaction, FaultFile, StoreFile,
+    BlockFile, BlockId, DiskOptions, DiskSnapshot, DiskStore, DiskTransaction, FaultFile,
+    LogReader, StoreFile, StoreHeader,
 };
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
@@ -236,6 +237,31 @@ fn large_values_of_a_root_leaf_are_written_early() {
     assert_within_cache(&store, "commit");
     assert_eq!(all_entries(&store), model);
     assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_eq!(block_on(store.close()), Ok(()));
+    assert_eq!(all_entries(&open(&file)), model);
+}
+
+#[test]
+fn an_open_writes_pages_early_off_the_segments_of_a_long_log() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+    let mut model: Model = Model::default();
+    for round in 0..60 {
+        let transaction: DiskTransaction<'_> = store.begin();
+        for number in round * 40..(round + 1) * 40 {
+            let (key, value): (Vec<u8>, Vec<u8>) = (key(number), vec![round as u8; 900]);
+            assert_eq!(block_on(transaction.set(&key, &value)), Ok(()));
+            model.insert(key, value);
+        }
+        assert!(block_on(transaction.commit()).is_ok());
+    }
+    drop(store);
+    let header: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+    let segments = LogReader::read_segments(&file, header.log, header.salt);
+    assert_eq!(block_on(segments).map(|segments| segments.len()), Ok(4));
+    let store: DiskStore = open(&file);
+    assert_eq!(all_entries(&store), model);
+    assert_within_cache(&store, "open");
     assert_eq!(block_on(store.close()), Ok(()));
     assert_eq!(all_entries(&open(&file)), model);
 }

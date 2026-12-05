@@ -131,9 +131,11 @@ impl DiskStore {
             Tree::read(&file, opened.root, opened.sequence, map_blocks.clone()).await?;
         tree.set_cache_bytes(options.cache_bytes);
         let store: IndexStore<Tree> = IndexStore::new(tree);
-        let segments: Vec<BlockId> = Self::replay(&file, opened, &store).await?;
+        let segments: Vec<BlockId> =
+            LogReader::read_segments(&file, opened.log, opened.salt).await?;
         let held: Vec<Range<u64>> = Self::held(&map_blocks, &segments);
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
+        Self::replay(&file, &mut allocator, opened, &store).await?;
         let header: StoreHeader =
             Self::reopen(&file, &mut allocator, &store, opened, &segments).await?;
         Ok(Self::from_parts(store, file, allocator, header, options))
@@ -142,22 +144,43 @@ impl DiskStore {
     /// Applies the commits of the log that the `header` names to the `store`, after its tree.
     ///
     /// # Note
-    /// - It gives the first block of each segment of the log it found.
     /// - It reads the pages that the commits change from the `file`.
+    /// - It writes changed leaves early, so the pages stay within the bytes that the tree keeps.
+    /// - The leaves take free blocks of the `allocator`, which holds the log's segments.
     async fn replay(
         file: &StoreFile,
+        allocator: &mut BlockAllocator,
         header: StoreHeader,
         store: &IndexStore<Tree>,
-    ) -> Result<Vec<BlockId>, Error> {
+    ) -> Result<(), Error> {
         let mut reader: LogReader<StoreFile> =
             LogReader::new(file, header.log, header.salt).await?;
         while let Some(record) = reader.next_record().await? {
             if record.sequence() > header.sequence {
                 let (sequence, ranges, keys): (u64, Vec<KeyRange>, KeyWrites) = record.into_parts();
                 store.replay(file, sequence, ranges, keys).await?;
+                Self::write_replayed(file, allocator, store).await?;
             }
         }
-        Ok(reader.into_segments())
+        Ok(())
+    }
+
+    /// Writes changed leaves of the `store` early, if its pages count for more than its tree keeps.
+    ///
+    /// # Note
+    /// - It's for a replay, which has no log of its own yet. See [DiskStore::write_early].
+    /// - The leaves take free blocks of the `allocator`. The open's checkpoint syncs them.
+    async fn write_replayed(
+        file: &StoreFile,
+        allocator: &mut BlockAllocator,
+        store: &IndexStore<Tree>,
+    ) -> Result<(), Error> {
+        let image: Option<TreeImage> = store.read().early_image(|count| allocator.alloc_run(count));
+        if let Some(image) = image {
+            image.write_pages(file).await?;
+            store.write().save_early(image);
+        }
+        Ok(())
     }
 
     /// Creates the [DiskStore] of the `store` in the `file`, with its latest checkpoint's `header`.
@@ -881,6 +904,45 @@ mod tests {
         assert!(after < before, "before: {before}, after: {after}");
         let store: DiskStore = open(&path).unwrap();
         assert_eq!(entries(&store), Vec::<KeyValue>::default());
+    }
+
+    #[test]
+    fn replay_keeps_the_pages_within_the_cache() {
+        let options: DiskOptions = DiskOptions::SMALL_CACHE;
+        let fault: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(fault.clone()))).unwrap();
+        for round in 0..10_u64 {
+            let transaction: DiskTransaction<'_> = store.begin();
+            for number in round * 100..(round + 1) * 100 {
+                let (key, value): ([u8; 8], [u8; 100]) = (number.to_be_bytes(), [round as u8; 100]);
+                assert_eq!(block_on(transaction.set(&key, &value)), Ok(()));
+            }
+            assert!(block_on(transaction.commit()).is_ok());
+        }
+        let expected: Vec<KeyValue> = entries(&store);
+        drop(store);
+        let file: StoreFile = StoreFile::Fault(fault);
+        let opened: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+        let (map, map_blocks): (FreeMap, Vec<BlockId>) =
+            block_on(FreeMap::read(&file, opened.map)).unwrap();
+        let read = Tree::read(&file, opened.root, opened.sequence, map_blocks.clone());
+        let mut tree: Tree = block_on(read).unwrap();
+        tree.set_cache_bytes(options.cache_bytes);
+        let store: IndexStore<Tree> = IndexStore::new(tree);
+        let segments = LogReader::read_segments(&file, opened.log, opened.salt);
+        let segments: Vec<BlockId> = block_on(segments).unwrap();
+        let held: Vec<Range<u64>> = DiskStore::held(&map_blocks, &segments);
+        let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
+        let replay = DiskStore::replay(&file, &mut allocator, opened, &store);
+        assert_eq!(block_on(replay), Ok(()));
+        let len: usize = store.read().memory_len();
+        assert!(store.read().is_counted() && store.read().is_placed());
+        assert!(len <= options.cache_bytes, "len: {len}");
+        assert_eq!(store.read().version(), 10);
+        drop(store);
+        let store: DiskStore = block_on(DiskStore::open_in_with(file, options)).unwrap();
+        assert_eq!(entries(&store), expected);
     }
 
     #[test]
