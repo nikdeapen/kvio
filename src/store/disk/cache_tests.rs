@@ -298,7 +298,7 @@ fn an_open_writes_pages_early_off_the_segments_of_a_long_log() {
 
 #[test]
 fn changed_inner_pages_are_written_early() {
-    let options: DiskOptions = DiskOptions::PATH_CACHE;
+    let options: DiskOptions = DiskOptions::SMALL_CACHE;
     let file: FaultFile = FaultFile::new();
     let store: DiskStore = create_with(&file, options);
     let mut model: Model = Model::default();

@@ -36,13 +36,6 @@ impl DiskOptions {
         cache_bytes: 8 * 1024,
         checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
     };
-
-    /// Options with a small cache that still holds a page of each level, with its children's slots.
-    #[cfg(test)]
-    pub(crate) const PATH_CACHE: Self = Self {
-        cache_bytes: 4 * Self::SMALL_CACHE.cache_bytes,
-        checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
-    };
 }
 
 impl Default for DiskOptions {

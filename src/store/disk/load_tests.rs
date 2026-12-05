@@ -255,7 +255,7 @@ fn random_rounds_across_reopens() {
 
 #[test]
 fn random_rounds_with_a_small_cache() {
-    random_rounds(DiskOptions::PATH_CACHE);
+    random_rounds(DiskOptions::SMALL_CACHE);
 }
 
 #[test]
