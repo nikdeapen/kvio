@@ -102,6 +102,22 @@ impl InnerPage {
             .count();
         right[..common + 1].to_vec()
     }
+
+    /// Gets the lowest of the shortest keys that are above the `left` key and at most the `right`.
+    ///
+    /// # Panics
+    /// - If the `left` key isn't below the `right` key.
+    pub(crate) fn low_separator(left: &[u8], right: &[u8]) -> Vec<u8> {
+        debug_assert!(left < right);
+
+        let common: usize = left
+            .iter()
+            .zip(right)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let last: u8 = left.get(common).map_or(0, |byte| byte + 1);
+        [&left[..common], &[last]].concat()
+    }
 }
 
 impl InnerPage {
@@ -289,6 +305,29 @@ mod tests {
         for (left, right, expected) in test_cases {
             let separator: Vec<u8> = InnerPage::separator(left, right);
             assert_eq!(separator, *expected, "left: {left:?}, right: {right:?}");
+        }
+    }
+
+    #[test]
+    fn low_separator() {
+        let test_cases: &[(&[u8], &[u8], &[u8])] = &[
+            (b"", b"a", b"\0"),
+            (b"a", b"b", b"b"),
+            (b"apple", b"banana", b"b"),
+            (b"apple", b"cherry", b"b"),
+            (b"abc", b"abx", b"abd"),
+            (b"abc", b"abcd", b"abc\0"),
+            (b"ab", b"ab\0", b"ab\0"),
+            (b"ab\xff", b"ac", b"ac"),
+        ];
+        for (left, right, expected) in test_cases {
+            let separator: Vec<u8> = InnerPage::low_separator(left, right);
+            assert_eq!(separator, *expected, "left: {left:?}, right: {right:?}");
+            assert_eq!(
+                separator.len(),
+                InnerPage::separator(left, right).len(),
+                "left: {left:?}, right: {right:?}"
+            );
         }
     }
 

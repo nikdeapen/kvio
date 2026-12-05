@@ -38,6 +38,21 @@ impl LeafPage {
         after.all(|entry| entry.newest() < before).then_some(index)
     }
 
+    /// Gets the index of the entry of the `key`, if the key was written in reverse key order.
+    ///
+    /// # Note
+    /// - It was if the entry after it is from a later commit than each entry before it.
+    /// - And if no entry after that one is from a later commit than that one.
+    /// - So the first entry can be, and the last one wasn't.
+    pub(crate) fn reverse_index(&self, key: &[u8]) -> Option<usize> {
+        let index: usize = self.search(key).ok()?;
+        let (before, after): (&[LeafEntry], &[LeafEntry]) = self.entries.split_at(index);
+        let next: Option<u64> = after.get(1)?.newest();
+        let is_above: bool = before.iter().all(|entry| entry.newest() < next);
+        let is_newest: bool = after[2..].iter().all(|entry| entry.newest() <= next);
+        (is_above && is_newest).then_some(index)
+    }
+
     /// Gets the length of the encoded page.
     pub(crate) fn encoded_len(&self) -> usize {
         let entries: usize = self.entries.iter().map(LeafEntry::encoded_len).sum();
@@ -143,16 +158,28 @@ impl LeafPage {
     /// # Note
     /// - A cut is the index of the first entry of a new page. The cuts rise.
     /// - Each new page comes with the key that its parent leads to it with.
+    /// - The `added` key is of the entry that a write just added, if one did.
+    /// - A new page that starts with an added entry written in reverse key order has a low key.
+    /// - So the keys written next, which come right before the entry, go to that page.
     ///
     /// # Panics
     /// - If a cut is zero or past the last entry, or the cuts don't rise.
-    pub(crate) fn split(&mut self, cuts: &[usize]) -> Vec<(Vec<u8>, LeafPage)> {
+    pub(crate) fn split(
+        &mut self,
+        cuts: &[usize],
+        added: Option<&[u8]>,
+    ) -> Vec<(Vec<u8>, LeafPage)> {
+        let reverse: Option<usize> = added.and_then(|key| self.reverse_index(key));
         let mut pages: Vec<(Vec<u8>, LeafPage)> = Vec::default();
         for cut in cuts.iter().rev() {
             debug_assert!(*cut > 0 && *cut < self.entries.len());
 
             let entries: Vec<LeafEntry> = self.entries.split_off(*cut);
-            let key: Vec<u8> = InnerPage::separator(&self.entries[cut - 1].key, &entries[0].key);
+            let (left, right): (&[u8], &[u8]) = (&self.entries[cut - 1].key, &entries[0].key);
+            let key: Vec<u8> = match reverse == Some(*cut) {
+                true => InnerPage::low_separator(left, right),
+                false => InnerPage::separator(left, right),
+            };
             pages.push((key, LeafPage { entries }));
         }
         pages.reverse();
@@ -281,6 +308,48 @@ mod tests {
     }
 
     #[test]
+    fn reverse_index() {
+        let mut page: LeafPage = LeafPage::default();
+        let written: [(&[u8], u64); 8] = [
+            (b"a", 1),
+            (b"b", 4),
+            (b"c", 2),
+            (b"d", 5),
+            (b"dd", 2),
+            (b"e", 5),
+            (b"f", 3),
+            (b"g", 6),
+        ];
+        for (key, version) in written {
+            assert!(page.write(key, version, Some(key.to_vec()), 0, &mut Vec::default()));
+        }
+        let test_cases: &[(&[u8], Option<usize>)] = &[
+            (b"a", None),
+            (b"b", None),
+            (b"c", None),
+            (b"d", None),
+            (b"dd", None),
+            (b"e", None),
+            (b"f", Some(6)),
+            (b"g", None),
+            (b"h", None),
+        ];
+        for (key, expected) in test_cases {
+            assert_eq!(page.reverse_index(key), *expected, "key: {key:?}");
+        }
+        assert!(page.write(b"g", 7, None, 7, &mut Vec::default()));
+        let test_cases: &[(&[u8], Option<usize>)] =
+            &[(b"a", None), (b"c", Some(2)), (b"dd", None), (b"f", None)];
+        for (key, expected) in test_cases {
+            assert_eq!(
+                page.reverse_index(key),
+                *expected,
+                "without g, key: {key:?}"
+            );
+        }
+    }
+
+    #[test]
     fn encoded_len() {
         let page: LeafPage = page(&[b"a", b"bcd"]);
         let entry: usize =
@@ -295,7 +364,7 @@ mod tests {
     #[test]
     fn split_then_merge() {
         let mut page: LeafPage = page(&[b"aa", b"ab", b"ba", b"bb", b"ca"]);
-        let pages: Vec<(Vec<u8>, LeafPage)> = page.split(&[2, 4]);
+        let pages: Vec<(Vec<u8>, LeafPage)> = page.split(&[2, 4], None);
         assert_eq!(keys(&page), [b"aa", b"ab"]);
         let split: Vec<(&[u8], Vec<&[u8]>)> = pages
             .iter()
@@ -308,5 +377,19 @@ mod tests {
             page.merge(right);
         }
         assert_eq!(keys(&page), [b"aa", b"ab", b"ba", b"bb", b"ca"]);
+    }
+    #[test]
+    fn split_at_a_key_written_in_reverse_order() {
+        let written: [(&[u8], u64); 4] = [(b"aa", 1), (b"ae", 1), (b"ah", 2), (b"ag", 3)];
+        let test_cases: &[(usize, &[u8], &[u8])] =
+            &[(2, b"ag", b"af"), (2, b"ah", b"ag"), (3, b"ag", b"ah")];
+        for (cut, added, expected) in test_cases {
+            let mut page: LeafPage = LeafPage::default();
+            for (key, version) in written {
+                assert!(page.write(key, version, Some(key.to_vec()), 0, &mut Vec::default()));
+            }
+            let pages: Vec<(Vec<u8>, LeafPage)> = page.split(&[*cut], Some(added));
+            assert_eq!(pages[0].0, *expected, "cut: {cut}, added: {added:?}");
+        }
     }
 }

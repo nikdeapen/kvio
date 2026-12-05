@@ -101,16 +101,26 @@ impl Page {
     /// - It gives no cuts if the page fits.
     /// - The `added` key is of the entry that a write just added to a leaf, if one did.
     /// - A leaf is cut at an added entry that was written in key order. See [Page::ordered_cuts].
+    /// - So is one with an added entry written in reverse key order. See [Page::reverse_cuts].
     pub(crate) fn cuts(&self, added: Option<&[u8]>) -> Vec<usize> {
         if self.encoded_len() <= Self::MAX_LEN {
             return Vec::default();
         }
         match self {
-            Self::Leaf(leaf) => match added.and_then(|key| leaf.ordered_index(key)) {
-                Some(index) => Self::ordered_cuts(&leaf.entry_lens(), index),
-                None => Self::cuts_of(&leaf.entry_lens(), 1),
-            },
+            Self::Leaf(leaf) => Self::leaf_cuts(leaf, added),
             Self::Inner(inner) => Self::cuts_of(&inner.child_lens(), 2),
+        }
+    }
+
+    /// Gets where to cut the `leaf`, which is too large, after a write added the `added` key.
+    fn leaf_cuts(leaf: &LeafPage, added: Option<&[u8]>) -> Vec<usize> {
+        let lens: Vec<usize> = leaf.entry_lens();
+        if let Some(index) = added.and_then(|key| leaf.ordered_index(key)) {
+            Self::ordered_cuts(&lens, index)
+        } else if let Some(index) = added.and_then(|key| leaf.reverse_index(key)) {
+            Self::reverse_cuts(&lens, index)
+        } else {
+            Self::cuts_of(&lens, 1)
         }
     }
 
@@ -127,6 +137,33 @@ impl Page {
     fn ordered_cuts(lens: &[usize], index: usize) -> Vec<usize> {
         let len: usize = Self::HEADER_LEN + lens[..=index].iter().sum::<usize>();
         let cut: usize = index + usize::from(len <= Self::MAX_LEN);
+        Self::cuts_with(lens, cut)
+    }
+
+    /// Gets where to cut entries of the `lens`. The one at the `index` was written in reverse.
+    ///
+    /// # Note
+    /// - The keys written next come right before the entry, so the cut makes room there.
+    /// - The cut is before the entry if the entries from it on fit in a block. They get a new page.
+    /// - Else the cut is after the entry, which leaves a full page after it.
+    /// - A part that still doesn't fit is cut into pages of about one length.
+    ///
+    /// # Panics
+    /// - If the `index` is of the last entry, or the entries fit in a block.
+    fn reverse_cuts(lens: &[usize], index: usize) -> Vec<usize> {
+        let len: usize = Self::HEADER_LEN + lens[index..].iter().sum::<usize>();
+        let cut: usize = index + usize::from(len > Self::MAX_LEN);
+        Self::cuts_with(lens, cut)
+    }
+
+    /// Gets where to cut entries of the `lens`, with the `cut` among the cuts.
+    ///
+    /// # Note
+    /// - A part on a side of the cut that doesn't fit is cut into pages of about one length.
+    ///
+    /// # Panics
+    /// - If the `cut` is zero or past the last entry.
+    fn cuts_with(lens: &[usize], cut: usize) -> Vec<usize> {
         debug_assert!(cut > 0 && cut < lens.len());
 
         let mut cuts: Vec<usize> = Self::cuts_of(&lens[..cut], 1);
@@ -160,12 +197,13 @@ impl Page {
     ///
     /// # Note
     /// - Each new page comes with the key that its parent leads to it with.
+    /// - The `added` key is of the entry that a write just added to a leaf, if one did.
     ///
     /// # Panics
     /// - If a cut is zero or past the last item, or the cuts don't rise.
-    pub(crate) fn split(&mut self, cuts: &[usize]) -> Vec<(Vec<u8>, Page)> {
+    pub(crate) fn split(&mut self, cuts: &[usize], added: Option<&[u8]>) -> Vec<(Vec<u8>, Page)> {
         match self {
-            Self::Leaf(leaf) => Self::wrap(leaf.split(cuts), Self::Leaf),
+            Self::Leaf(leaf) => Self::wrap(leaf.split(cuts, added), Self::Leaf),
             Self::Inner(inner) => Self::wrap(inner.split(cuts), Self::Inner),
         }
     }
@@ -346,6 +384,45 @@ mod tests {
     }
 
     #[test]
+    fn reverse_cuts() {
+        let max: usize = Page::MAX_LEN;
+        let test_cases: &[(&[usize], usize, &[usize])] = &[
+            (&[100; 41], 0, &[1]),
+            (&[100; 41], 20, &[20]),
+            (&[100; 41], 39, &[39]),
+            (&[100; 42], 1, &[2]),
+            (&[100, max], 0, &[1]),
+            (&[3000, 3900, 100], 1, &[1]),
+            (&[1000, 3900, 3000], 1, &[1, 2]),
+            (&[100, max, 100], 1, &[1, 2]),
+        ];
+        for (lens, index, expected) in test_cases {
+            let cuts: Vec<usize> = Page::reverse_cuts(lens, *index);
+            assert_eq!(cuts, *expected, "lens: {lens:?}, index: {index}");
+        }
+    }
+
+    #[test]
+    fn cuts_are_at_an_entry_added_in_reverse_key_order() {
+        let mut leaf: LeafPage = LeafPage::default();
+        for number in 0..34_u8 {
+            assert!(leaf.write(&[number], 1, Some(vec![0; 80]), 0, &mut Vec::default()));
+        }
+        assert!(leaf.write(&[7, 1], 2, Some(vec![0; 80]), 0, &mut Vec::default()));
+        assert!(leaf.write(&[7, 0], 3, Some(vec![0; 80]), 0, &mut Vec::default()));
+        let page: Page = Page::Leaf(leaf);
+        let test_cases: &[(Option<&[u8]>, &[usize])] = &[
+            (None, &[18]),
+            (Some(&[0]), &[18]),
+            (Some(&[5]), &[18]),
+            (Some(&[7, 0]), &[8]),
+        ];
+        for (added, expected) in test_cases {
+            assert_eq!(page.cuts(*added), *expected, "added: {added:?}");
+        }
+    }
+
+    #[test]
     fn cuts_are_at_an_entry_added_in_key_order() {
         let mut leaf: LeafPage = LeafPage::default();
         for number in 0..34_u8 {
@@ -356,7 +433,7 @@ mod tests {
         let page: Page = Page::Leaf(leaf);
         let test_cases: &[(Option<&[u8]>, &[usize])] = &[
             (None, &[18]),
-            (Some(&[7, 0]), &[18]),
+            (Some(&[5]), &[18]),
             (Some(&[7, 1]), &[10]),
             (Some(&[33]), &[35]),
         ];

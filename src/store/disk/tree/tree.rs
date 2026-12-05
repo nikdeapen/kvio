@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// - Every leaf is at the same depth.
 /// - A page that grows too large for a block splits into pages of about the same length.
 /// - A leaf splits at a key that was written in key order, so keys written in order fill it.
+/// - So does a leaf with a key written in reverse key order, so those keys fill it as well.
 /// - A page that shrinks to a quarter of a block merges with a sibling, if the two fit in one.
 /// - It keeps the old values that a read as of a pinned version can see.
 /// - Once the last pin of a version is gone, the next commit drops the values only it could see.
@@ -472,7 +473,7 @@ impl Tree {
         };
         let cuts: Vec<usize> = page.cuts(added.then_some(key));
         if !cuts.is_empty() {
-            self.split(steps, id, &cuts, key);
+            self.split(steps, id, &cuts, key, added);
         } else if steps.is_empty() {
             self.shrink_root();
         } else if page.encoded_len() < Page::MIN_LEN {
@@ -485,11 +486,12 @@ impl Tree {
     /// # Note
     /// - The new pages go after it in its parent. A new root is made for a root that splits.
     /// - The steps are on the way down to the `key`.
-    fn split(&mut self, mut steps: Vec<Step>, id: PageId, cuts: &[usize], key: &[u8]) {
+    /// - The key's entry was `added` if a write just added it to the page.
+    fn split(&mut self, mut steps: Vec<Step>, id: PageId, cuts: &[usize], key: &[u8], added: bool) {
         let Some(page) = self.pages.page_mut(id) else {
             return;
         };
-        let pages: Vec<(Vec<u8>, Page)> = page.split(cuts);
+        let pages: Vec<(Vec<u8>, Page)> = page.split(cuts, added.then_some(key));
         let children: Vec<(Vec<u8>, PageId)> = pages
             .into_iter()
             .map(|(key, page)| (key, self.pages.add(page)))
@@ -1372,6 +1374,47 @@ mod tests {
         let (mut tree, mut model): (Tree, Model) = tree_of((0..500).chain(9000..9500));
         for number in 1000..3000 {
             let version: u64 = number - 998;
+            let keys: KeyWrites = sets(number..number + 1);
+            apply_to_model(&mut model, version, &[], &keys);
+            tree.apply(version, Vec::default(), keys);
+        }
+        check(&tree, &model, 2001);
+        let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
+        let entry: usize = leaves[0].entries()[0].encoded_len();
+        let per_leaf: usize = (Page::MAX_LEN - Page::HEADER_LEN) / entry;
+        let fewest: usize = model.len().div_ceil(per_leaf);
+        assert!(
+            leaves.len() * 10 <= fewest * 11,
+            "leaves: {}, fewest: {fewest}",
+            leaves.len()
+        );
+    }
+
+    #[test]
+    fn keys_written_in_reverse_order_fill_their_leaves() {
+        for per_commit in [1, 7] {
+            let mut tree: Tree = Tree::default();
+            for (version, last) in (0..1000_u64).rev().step_by(per_commit).enumerate() {
+                let keys: KeyWrites = sets(last.saturating_sub(per_commit as u64 - 1)..last + 1);
+                tree.apply(version as u64 + 1, Vec::default(), keys);
+            }
+            assert!(audit(&tree, tree.root, None, None) >= 2);
+            let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
+            let entry: usize = leaves[0].entries()[0].encoded_len();
+            for (index, leaf) in leaves.iter().enumerate().skip(1) {
+                let len: usize = leaf.encoded_len();
+                assert!(
+                    len + per_commit * entry > Page::MAX_LEN,
+                    "per commit: {per_commit}, leaf: {index}, len: {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keys_written_in_reverse_order_between_others_fill_their_leaves() {
+        let (mut tree, mut model): (Tree, Model) = tree_of((0..500).chain(9000..9500));
+        for (version, number) in (2..).zip((1000..3000).rev()) {
             let keys: KeyWrites = sets(number..number + 1);
             apply_to_model(&mut model, version, &[], &keys);
             tree.apply(version, Vec::default(), keys);
