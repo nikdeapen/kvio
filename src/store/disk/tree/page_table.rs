@@ -1,4 +1,5 @@
 use crate::disk::{BlockId, MissingPage, Page, PageId, PageSet};
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::mem;
 use std::slice;
@@ -15,10 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// - Each page counts for bytes of memory: its slot, and the page itself while it's in memory.
 /// - The slot is small, and has no more than a page that is yet to be read needs.
 /// - A page that is as its copy can be dropped from memory. Then it's yet to be read again.
-/// - Each use of a page is counted, so the least recently used pages are dropped first.
+/// - Each use of a page is counted, so that pages used long ago are dropped before others.
 /// - The pages used after a count of uses can be held, so they aren't dropped while held.
-/// - The pages that can be dropped are picked from the ones in memory that are as their copy.
+/// - The pages to drop are picked from the ones in memory that are as their copy.
 /// - The table keeps those apart from the changed ones, so a pick looks at no other page.
+/// - A pick looks at some of them, from where the last pick ended, and not at each one.
+/// - It takes the least recently used of those. So a drop of a few pages takes a short time.
 #[derive(Debug, Default)]
 pub(crate) struct PageTable {
     slots: Vec<Slot>,
@@ -49,6 +52,12 @@ pub(crate) struct PageTable {
 
     /// The changed pages in memory.
     changed: PageSet,
+
+    /// The pages to drop next, most recently used first, each with its number of uses then.
+    picks: Vec<(u64, PageId)>,
+
+    /// The index of the id that the next pick of the pages to drop starts at.
+    hand: usize,
 }
 
 /// A page of a [PageTable], with its copy in the file.
@@ -204,6 +213,16 @@ impl InMemory {
     fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
+}
+
+impl PageTable {
+    //! Constants
+
+    /// The number of pages that a pick of the pages to drop looks at.
+    const PICK_WINDOW: usize = 1024;
+
+    /// The part of the pages that can be dropped that a pick takes: one of this many.
+    const PICK_PART: usize = 8;
 }
 
 impl PageTable {
@@ -514,36 +533,79 @@ impl PageTable {
     /// Drops pages from memory until they count for the `target` number of bytes or fewer.
     ///
     /// # Note
-    /// - It drops the least recently used pages first. Each one is yet to be read once dropped.
-    /// - It drops only pages that are as their copy in the file is.
+    /// - It drops only pages that are as their copy in the file is. Each is yet to be read then.
     /// - It leaves the held pages, and inner pages with children in memory.
     /// - A dropped inner page's children leave the table, so their slots count no more.
+    /// - It drops the picked pages, and picks more once they run out. See [PageTable::pick].
     pub(crate) fn drop_pages(&mut self, target: usize) {
+        self.drop_picks(target, Self::PICK_WINDOW);
+    }
+
+    /// Drops pages as [PageTable::drop_pages] does, with picks that look at `window` pages each.
+    ///
+    /// # Panics
+    /// - If the `window` is zero.
+    fn drop_picks(&mut self, target: usize, window: usize) {
+        debug_assert!(window > 0);
+
         while self.memory_len > target {
-            let mut droppable: Vec<(u64, PageId)> = self.droppable();
-            if droppable.is_empty() {
-                return;
+            if self.picks.is_empty() {
+                self.pick(window);
             }
-            droppable.sort_unstable_by_key(|(used, _)| *used);
-            for (_, id) in droppable {
-                if self.memory_len <= target {
-                    return;
-                }
-                self.drop_page(id);
+            match self.picks.pop() {
+                Some((used, id)) if self.is_droppable(id, used) => self.drop_page(id),
+                Some(_) => {}
+                None => return,
             }
         }
     }
 
-    /// Gets the pages that can be dropped now, each with the number of uses at its last use.
+    /// Picks the pages to drop next, if any page can be dropped.
     ///
     /// # Note
-    /// - It looks at the pages in memory that are as their copy, not at every page.
-    fn droppable(&self) -> Vec<(u64, PageId)> {
+    /// - It looks at `window` of the pages in memory that are as their copy.
+    /// - It starts where the last pick ended. After the last page it goes on from the first one.
+    /// - It takes the least recently used ones of those that can be dropped: one in a few of them.
+    /// - So a few pages are dropped least recently used first, and many are so by the window.
+    fn pick(&mut self, window: usize) {
+        let (mut picks, hand): (Vec<(u64, PageId)>, usize) = self.droppable(window);
+        picks.sort_unstable_by_key(|(used, _)| Reverse(*used));
+        let count: usize = picks.len().div_ceil(Self::PICK_PART);
+        self.picks = picks.split_off(picks.len() - count);
+        self.hand = hand;
+    }
+
+    /// Gets the next pages that can be dropped, each with the number of uses at its last use.
+    ///
+    /// # Note
+    /// - It looks at `window` of the pages in memory that are as their copy. See [PageTable::pick].
+    /// - It looks at as many again while none of them can be dropped, until it looked at each one.
+    /// - It also gives the index of the id after the last page it looked at.
+    fn droppable(&self, window: usize) -> (Vec<(u64, PageId)>, usize) {
+        let mut droppable: Vec<(u64, PageId)> = Vec::default();
+        let mut hand: usize = self.hand;
+        for (count, id) in self.unchanged.ids_around(self.hand).enumerate() {
+            if count % window == 0 && !droppable.is_empty() {
+                break;
+            }
+            hand = id.index() + 1;
+            let used: u64 = self.slots[id.index()].used();
+            if self.is_droppable(id, used) {
+                droppable.push((used, id));
+            }
+        }
+        (droppable, hand)
+    }
+
+    /// Checks whether the page with the `id` can be dropped, and was last used at the `used` count.
+    ///
+    /// # Note
+    /// - It can be if it's in memory as its copy is, with no child in memory, and it isn't held.
+    fn is_droppable(&self, id: PageId, used: u64) -> bool {
         let held: u64 = self.holds.keys().next().copied().unwrap_or(u64::MAX);
-        let ids = self.unchanged.ids();
-        let ids = ids.filter(|id| !self.has_child_in_memory(*id));
-        let used = ids.map(|id| (self.slots[id.index()].used(), id));
-        used.filter(|(used, _)| *used <= held).collect()
+        let memory: Option<&InMemory> = self.slots[id.index()].memory();
+        let is_unused = |memory: &InMemory| !memory.is_changed() && memory.used() == used;
+        memory.is_some_and(is_unused) && used <= held && !self.has_child_in_memory(id)
     }
 
     /// Checks whether the page with the `id` is an inner page with a child in memory.
@@ -790,6 +852,66 @@ mod tests {
         table.drop_pages(slots + 2 * len);
         assert_eq!(in_memory(&table, &ids), [true, false, true, false]);
         assert_eq!(table.memory_len(), slots + 2 * len);
+    }
+
+    #[test]
+    fn a_pick_looks_at_a_window_of_the_pages() {
+        let mut table: PageTable = PageTable::default();
+        let ids: Vec<PageId> = (0..12)
+            .map(|index| add_read_page(&mut table, leaf(b"a"), index))
+            .collect();
+        for index in [2, 0, 3, 1] {
+            assert!(table.page(ids[index]).is_ok());
+        }
+        // The first window has the first four pages, then each next one has the next four.
+        // The last one has the first four that are left: the pages 0, 1, 3 and 5.
+        let drops: [usize; 4] = [2, 4, 8, 5];
+        let mut expected: Vec<bool> = vec![true; 12];
+        for dropped in drops {
+            table.drop_picks(table.memory_len() - 1, 4);
+            expected[dropped] = false;
+            assert_eq!(is_each_in_memory(&table), expected, "dropped: {dropped}");
+        }
+        let len: usize = memory_len(&leaf(b"a"));
+        assert_eq!(table.memory_len(), 12 * Slot::LEN + 8 * len);
+    }
+
+    #[test]
+    fn a_pick_takes_a_part_of_the_pages_it_looks_at() {
+        let mut table: PageTable = PageTable::default();
+        let ids: Vec<PageId> = (0..20)
+            .map(|index| add_read_page(&mut table, leaf(b"a"), index))
+            .collect();
+        let len: usize = memory_len(&leaf(b"a"));
+        // The pick looks at the pages 0 to 15, and takes the pages 0 and 1.
+        table.drop_picks(table.memory_len() - 1, 16);
+        assert_eq!(table.picks.len(), 1);
+        assert!(table.page(ids[1]).is_ok());
+        // The page 1 is used since it was picked, so it stays.
+        // The next pick looks at the pages 16 to 19 and 1 to 12, and takes the pages 2 and 3.
+        table.drop_picks(table.memory_len() - 2 * len, 16);
+        let mut expected: Vec<bool> = vec![true; 20];
+        for dropped in [0, 2, 3] {
+            expected[dropped] = false;
+        }
+        assert_eq!(is_each_in_memory(&table), expected);
+        assert_eq!((table.picks.len(), table.hand), (0, 13));
+    }
+
+    #[test]
+    fn a_picked_page_stays_once_it_changes() {
+        let mut table: PageTable = PageTable::default();
+        let ids: Vec<PageId> = (0..16)
+            .map(|index| add_read_page(&mut table, leaf(b"a"), index))
+            .collect();
+        table.drop_picks(table.memory_len() - 1, 16);
+        assert_eq!(table.picks.len(), 1);
+        table.touch(ids[1]);
+        table.drop_picks(0, 16);
+        let mut expected: Vec<bool> = vec![false; 16];
+        expected[1] = true;
+        assert_eq!(is_each_in_memory(&table), expected);
+        assert!(table.is_placed());
     }
 
     #[test]
@@ -1057,37 +1179,72 @@ mod tests {
             .collect()
     }
 
+    /// Checks whether a pass over every page finds that the page with the `id` can be dropped.
+    ///
+    /// # Note
+    /// - The `kept` pages are the ones in memory.
+    fn is_droppable_by_pass(table: &PageTable, kept: &[bool], id: PageId) -> bool {
+        let held: u64 = table.holds.keys().next().copied().unwrap_or(u64::MAX);
+        let slot: &Slot = &table.slots[id.index()];
+        let has_child: bool = match slot.page() {
+            Some(Page::Inner(inner)) => inner.children().iter().any(|id| kept[id.index()]),
+            _ => false,
+        };
+        kept[id.index()] && !slot.is_changed() && slot.used() <= held && !has_child
+    }
+
+    /// Picks the pages to drop next as [PageTable::pick] does, by a pass over every page.
+    ///
+    /// # Note
+    /// - The `kept` pages are the ones in memory. The pick starts at the `hand`.
+    /// - It gives the picks, and where the next pick starts.
+    fn picks_by_pass(
+        table: &PageTable,
+        kept: &[bool],
+        hand: usize,
+        window: usize,
+    ) -> (Vec<(u64, PageId)>, usize) {
+        let start: usize = hand.min(kept.len());
+        let ids = (start..kept.len()).chain(0..start).map(PageId::new);
+        let is_as_copy = |id: &PageId| kept[id.index()] && !table.slots[id.index()].is_changed();
+        let (mut picks, mut end): (Vec<(u64, PageId)>, usize) = (Vec::default(), hand);
+        for (count, id) in ids.filter(is_as_copy).enumerate() {
+            if count % window == 0 && !picks.is_empty() {
+                break;
+            }
+            end = id.index() + 1;
+            if is_droppable_by_pass(table, kept, id) {
+                picks.push((table.slots[id.index()].used(), id));
+            }
+        }
+        picks.sort_unstable_by_key(|(used, _)| *used);
+        picks.truncate(picks.len().div_ceil(PageTable::PICK_PART));
+        picks.reverse();
+        (picks, end)
+    }
+
     /// Gets whether each page stays in memory at a drop to the `target`, by passes over every page.
     ///
     /// # Note
-    /// - Each pass drops pages that could be dropped as it began, least recently used first.
-    fn kept_by_pass(table: &PageTable, target: usize) -> Vec<bool> {
-        let held: u64 = table.holds.keys().next().copied().unwrap_or(u64::MAX);
-        let is_free = |slot: &Slot| !slot.is_changed() && slot.used() <= held;
-        let unchanged: Vec<PageId> = by_last_use(table, is_free);
+    /// - Each pick looks at `window` pages. It also gives where the pick after the drop starts.
+    fn kept_by_pass(table: &PageTable, target: usize, window: usize) -> (Vec<bool>, usize) {
         let mut kept: Vec<bool> = is_each_in_memory(table);
+        let (mut picks, mut hand): (Vec<(u64, PageId)>, usize) = (table.picks.clone(), table.hand);
         let mut len: usize = table.memory_len;
         while len > target {
-            let has_child = |id: &PageId| match table.slots[id.index()].page() {
-                Some(Page::Inner(inner)) => inner.children().iter().any(|id| kept[id.index()]),
-                _ => false,
-            };
-            let droppable = unchanged
-                .iter()
-                .filter(|id| kept[id.index()] && !has_child(id));
-            let droppable: Vec<PageId> = droppable.copied().collect();
-            if droppable.is_empty() {
-                break;
+            if picks.is_empty() {
+                (picks, hand) = picks_by_pass(table, &kept, hand, window);
             }
-            for id in droppable {
-                if len > target {
-                    kept[id.index()] = false;
-                    let slot: &Slot = &table.slots[id.index()];
-                    len -= slot.counted_len() - Slot::LEN + children_slots_len(table, id);
-                }
+            let Some((used, id)) = picks.pop() else {
+                break;
+            };
+            let slot: &Slot = &table.slots[id.index()];
+            if is_droppable_by_pass(table, &kept, id) && slot.used() == used {
+                kept[id.index()] = false;
+                len -= slot.counted_len() - Slot::LEN + children_slots_len(table, id);
             }
         }
-        kept
+        (kept, hand)
     }
 
     /// Gets the number of bytes that the slots of the children of the page with the `id` count for.
@@ -1183,10 +1340,12 @@ mod tests {
                 }
                 4 => {
                     let target: usize = random.next_below(table.memory_len() + 1);
+                    let window: usize = 1 + random.next_below(40);
                     let before: Vec<bool> = is_each_in_memory(&table);
-                    let kept: Vec<bool> = kept_by_pass(&table, target);
-                    table.drop_pages(target);
+                    let (kept, hand): (Vec<bool>, usize) = kept_by_pass(&table, target, window);
+                    table.drop_picks(target, window);
                     assert_eq!(is_each_in_memory(&table), kept, "round: {round}");
+                    assert_eq!(table.hand, hand, "round: {round}");
                     drops += before.iter().zip(&kept).filter(|(a, b)| a != b).count();
                 }
                 _ => {}

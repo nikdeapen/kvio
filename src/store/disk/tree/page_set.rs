@@ -57,16 +57,36 @@ impl PageSet {
 
     /// Gets the ids of the pages, in order.
     pub(crate) fn ids(&self) -> impl Iterator<Item = PageId> + '_ {
-        Self::bits(&self.groups).flat_map(|word| {
-            let bits = Self::bits(&self.words[word..word + 1]);
+        self.ids_from(0)
+    }
+
+    /// Gets the ids of the pages in order from the `start` index on, then the ones before it.
+    pub(crate) fn ids_around(&self, start: usize) -> impl Iterator<Item = PageId> + '_ {
+        let before = self.ids().take_while(move |id| id.index() < start);
+        self.ids_from(start).chain(before)
+    }
+
+    /// Gets the ids of the pages from the `start` index on, in order.
+    fn ids_from(&self, start: usize) -> impl Iterator<Item = PageId> + '_ {
+        let first: usize = start / Self::BITS;
+        Self::bits_from(&self.groups, first).flat_map(move |word| {
+            let from: usize = if word == first { start % Self::BITS } else { 0 };
+            let bits = Self::bits_from(&self.words[word..word + 1], from);
             bits.map(move |bit| PageId::new(word * Self::BITS + bit))
         })
     }
 
-    /// Gets the indexes of the bits that are set in the `words`, in order.
-    fn bits(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
-        words.iter().enumerate().flat_map(|(index, word)| {
-            let mut left: u64 = *word;
+    /// Gets the indexes of the bits that are set in the `words`, from the `start` index on.
+    fn bits_from(words: &[u64], start: usize) -> impl Iterator<Item = usize> + '_ {
+        let first: usize = start / Self::BITS;
+        let words = words.iter().enumerate().skip(first);
+        words.flat_map(move |(index, word)| {
+            let below: u64 = if index == first {
+                (1 << (start % Self::BITS)) - 1
+            } else {
+                0
+            };
+            let mut left: u64 = *word & !below;
             iter::from_fn(move || {
                 (left != 0).then(|| {
                     let bit: usize = left.trailing_zeros() as usize;
@@ -125,6 +145,43 @@ mod tests {
             }
             assert_eq!(indexes(&set), *expected, "changes: {changes:?}");
         }
+    }
+
+    #[test]
+    fn ids_around() {
+        let pages: [usize; 7] = [0, 5, 63, 64, 200, 4096, 300_000];
+        let mut set: PageSet = PageSet::default();
+        for index in pages {
+            set.set(PageId::new(index), true);
+        }
+        let test_cases: &[(usize, usize)] = &[
+            (0, 0),
+            (1, 1),
+            (5, 1),
+            (6, 2),
+            (63, 2),
+            (64, 3),
+            (65, 4),
+            (200, 4),
+            (201, 5),
+            (4095, 5),
+            (4096, 5),
+            (4097, 6),
+            (262_144, 6),
+            (300_000, 6),
+            (300_001, 0),
+            (9_000_000, 0),
+        ];
+        for (start, first) in test_cases {
+            let around = set.ids_around(*start).map(PageId::index);
+            let expected = pages[*first..].iter().chain(&pages[..*first]).copied();
+            assert_eq!(
+                around.collect::<Vec<usize>>(),
+                expected.collect::<Vec<usize>>(),
+                "start: {start}"
+            );
+        }
+        assert_eq!(PageSet::default().ids_around(7).count(), 0);
     }
 
     #[test]

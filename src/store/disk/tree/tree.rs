@@ -326,20 +326,21 @@ impl Tree {
         matches!(self.pages.page(self.root), Ok(Page::Leaf(_)))
     }
 
-    /// Gets the number of bytes that a drop of pages brings the pages in memory down to.
+    /// Gets the number of bytes that an early write brings the pages in memory down to.
     ///
     /// # Note
-    /// - It's below the bytes the tree keeps, so a drop makes room for more than one page.
+    /// - It's below the bytes the tree keeps, so an early write makes room for more than one page.
     fn low_mark(&self) -> usize {
         self.cache_bytes / 8 * 7
     }
 
-    /// Drops pages from memory, down to the low mark, if they count for more bytes than it keeps.
+    /// Drops pages from memory, down to the number of bytes that the tree keeps.
+    ///
+    /// # Note
+    /// - It drops no more pages than that takes. So it takes little time after a small change.
     fn trim(&mut self) {
         self.pages.count_lens();
-        if self.is_over_cache() {
-            self.pages.drop_pages(self.low_mark());
-        }
+        self.pages.drop_pages(self.cache_bytes);
     }
 }
 
@@ -2034,6 +2035,31 @@ mod tests {
         checkpoint(&mut file, &mut tree, &model);
         load_range(&mut tree, &file.file, Bound::Unbounded, Bound::Unbounded);
         check(&tree, &model, 3);
+    }
+
+    #[test]
+    fn a_trim_drops_no_more_pages_than_it_needs() {
+        let (mut tree, _, file, separators): (Tree, Model, TestFile, Vec<Vec<u8>>) = two_levels();
+        let file: MemoryFile = file.file;
+        load_range(&mut tree, &file, Bound::Unbounded, Bound::Unbounded);
+        let leaves = |tree: &Tree| -> usize {
+            let Ok(Page::Inner(root)) = tree.pages.page(tree.root) else {
+                panic!("the root isn't an inner page in memory");
+            };
+            let leaves = root.children().iter();
+            leaves
+                .filter(|leaf| tree.pages.page(**leaf).is_ok())
+                .count()
+        };
+        let (len, count): (usize, usize) = (tree.memory_len(), separators.len() + 1);
+        assert!(count > 16, "count: {count}");
+        assert_eq!(leaves(&tree), count);
+        tree.set_cache_bytes(len - 1);
+        assert_eq!(leaves(&tree), count - 1);
+        let dropped: usize = len - tree.memory_len();
+        tree.set_cache_bytes(len - dropped - 1);
+        assert_eq!(leaves(&tree), count - 2);
+        assert!(tree.is_counted() && tree.is_placed());
     }
 
     #[test]
