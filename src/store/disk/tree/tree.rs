@@ -1399,6 +1399,31 @@ mod tests {
     }
 
     #[test]
+    fn keys_written_in_an_order_fill_their_leaves_when_keys_before_are_written_again() {
+        for is_rising in [true, false] {
+            let number = |step: u64| if is_rising { step } else { 999 - step };
+            let mut tree: Tree = Tree::default();
+            let mut version: u64 = 0;
+            for step in 0..1000_u64 {
+                for written in [step, step.saturating_sub(1), step.saturating_sub(5)] {
+                    version += 1;
+                    let keys: KeyWrites = sets(number(written)..number(written) + 1);
+                    tree.apply(version, Vec::default(), keys);
+                }
+            }
+            let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
+            let entry: usize = leaves[0].entries()[0].encoded_len();
+            let per_leaf: usize = (Page::MAX_LEN - Page::HEADER_LEN) / entry;
+            let fewest: usize = 1000_usize.div_ceil(per_leaf);
+            assert!(
+                leaves.len() * 10 <= fewest * 11,
+                "is rising: {is_rising}, leaves: {}, fewest: {fewest}",
+                leaves.len()
+            );
+        }
+    }
+
+    #[test]
     fn keys_written_in_reverse_order_between_others_fill_their_leaves() {
         let (mut tree, mut model): (Tree, Model) = tree_of((0..500).chain(9000..9500));
         for (version, number) in (2..).zip((1000..3000).rev()) {

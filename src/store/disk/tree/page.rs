@@ -406,10 +406,17 @@ mod tests {
     fn cuts_are_at_an_entry_added_in_reverse_key_order() {
         let mut leaf: LeafPage = LeafPage::default();
         for number in 0..34_u8 {
-            assert!(leaf.write(&[number], 1, Some(vec![0; 80]), 0, &mut Vec::default()));
+            let version: u64 = 1 + u64::from(number >= 20);
+            assert!(leaf.write(
+                &[number],
+                version,
+                Some(vec![0; 80]),
+                0,
+                &mut Vec::default()
+            ));
         }
-        assert!(leaf.write(&[7, 1], 2, Some(vec![0; 80]), 0, &mut Vec::default()));
-        assert!(leaf.write(&[7, 0], 3, Some(vec![0; 80]), 0, &mut Vec::default()));
+        assert!(leaf.write(&[7, 1], 3, Some(vec![0; 80]), 0, &mut Vec::default()));
+        assert!(leaf.write(&[7, 0], 4, Some(vec![0; 80]), 0, &mut Vec::default()));
         let page: Page = Page::Leaf(leaf);
         let test_cases: &[(Option<&[u8]>, &[usize])] = &[
             (None, &[18]),
@@ -439,6 +446,21 @@ mod tests {
         ];
         for (added, expected) in test_cases {
             assert_eq!(page.cuts(*added), *expected, "added: {added:?}");
+        }
+    }
+
+    #[test]
+    fn cuts_are_in_the_middle_for_an_entry_added_between_keys_written_in_an_order() {
+        for is_rising in [true, false] {
+            let mut leaf: LeafPage = LeafPage::default();
+            for number in 0..35_u64 {
+                let version: u64 = if is_rising { number + 1 } else { 35 - number };
+                let key: [u8; 1] = [number as u8];
+                assert!(leaf.write(&key, version, Some(vec![0; 80]), 0, &mut Vec::default()));
+            }
+            assert!(leaf.write(&[7, 0], 36, Some(vec![0; 80]), 0, &mut Vec::default()));
+            let page: Page = Page::Leaf(leaf);
+            assert_eq!(page.cuts(Some(&[7, 0])), [18], "is rising: {is_rising}");
         }
     }
 }

@@ -7,6 +7,18 @@ pub(crate) struct LeafPage {
 }
 
 impl LeafPage {
+    //! Constants
+
+    /// The part of the entries beside a key written in order that can be newer: one of this many.
+    ///
+    /// # Note
+    /// - A key written before can be written again while keys are written in order.
+    /// - A smaller part splits the leaves of such keys in half when more of them are written again.
+    /// - A larger part takes more keys that were written in no order for keys written in order.
+    const NEWER_PART: usize = 8;
+}
+
+impl LeafPage {
     //! Properties
 
     /// Gets the entries.
@@ -30,27 +42,37 @@ impl LeafPage {
     ///
     /// # Note
     /// - It was if each entry after it is from an earlier commit than the entry before it.
-    /// - So the last entry was, and the first one wasn't.
+    /// - And if few entries before that one are from a later commit than that one.
+    /// - So the last entry can be, and the first one wasn't.
     pub(crate) fn ordered_index(&self, key: &[u8]) -> Option<usize> {
         let index: usize = self.search(key).ok()?;
-        let before: Option<u64> = self.entries[index.checked_sub(1)?].newest();
-        let mut after = self.entries[index + 1..].iter();
-        after.all(|entry| entry.newest() < before).then_some(index)
+        let (before, after): (&[LeafEntry], &[LeafEntry]) = self.entries.split_at(index);
+        let last: Option<u64> = before.last()?.newest();
+        let is_below: bool = after[1..].iter().all(|entry| entry.newest() < last);
+        (is_below && self.is_newer_than_most(before, last)).then_some(index)
     }
 
     /// Gets the index of the entry of the `key`, if the key was written in reverse key order.
     ///
     /// # Note
     /// - It was if the entry after it is from a later commit than each entry before it.
-    /// - And if no entry after that one is from a later commit than that one.
+    /// - And if few entries after that one are from a later commit than that one.
     /// - So the first entry can be, and the last one wasn't.
     pub(crate) fn reverse_index(&self, key: &[u8]) -> Option<usize> {
         let index: usize = self.search(key).ok()?;
         let (before, after): (&[LeafEntry], &[LeafEntry]) = self.entries.split_at(index);
         let next: Option<u64> = after.get(1)?.newest();
         let is_above: bool = before.iter().all(|entry| entry.newest() < next);
-        let is_newest: bool = after[2..].iter().all(|entry| entry.newest() <= next);
-        (is_above && is_newest).then_some(index)
+        (is_above && self.is_newer_than_most(&after[1..], next)).then_some(index)
+    }
+
+    /// Checks whether few of the `entries` are from a later commit than the `version`.
+    ///
+    /// # Note
+    /// - One of them can be, and so can a part of them. See [LeafPage::NEWER_PART].
+    fn is_newer_than_most(&self, entries: &[LeafEntry], version: Option<u64>) -> bool {
+        let newer = entries.iter().filter(|entry| entry.newest() > version);
+        newer.count() <= (entries.len() / Self::NEWER_PART).max(1)
     }
 
     /// Gets the length of the encoded page.
@@ -305,12 +327,22 @@ mod tests {
         for (key, expected) in test_cases {
             assert_eq!(page.ordered_index(key), *expected, "key: {key:?}");
         }
+        assert!(page.write(b"b", 6, Some(b"b".to_vec()), 0, &mut Vec::default()));
+        let test_cases: &[(&[u8], Option<usize>)] =
+            &[(b"b", Some(1)), (b"c", Some(2)), (b"e", None), (b"f", None)];
+        for (key, expected) in test_cases {
+            assert_eq!(
+                page.ordered_index(key),
+                *expected,
+                "with b written again, key: {key:?}"
+            );
+        }
     }
 
     #[test]
     fn reverse_index() {
         let mut page: LeafPage = LeafPage::default();
-        let written: [(&[u8], u64); 8] = [
+        let written: [(&[u8], u64); 9] = [
             (b"a", 1),
             (b"b", 4),
             (b"c", 2),
@@ -319,6 +351,7 @@ mod tests {
             (b"e", 5),
             (b"f", 3),
             (b"g", 6),
+            (b"h", 7),
         ];
         for (key, version) in written {
             assert!(page.write(key, version, Some(key.to_vec()), 0, &mut Vec::default()));
@@ -331,21 +364,63 @@ mod tests {
             (b"dd", None),
             (b"e", None),
             (b"f", Some(6)),
-            (b"g", None),
+            (b"g", Some(7)),
             (b"h", None),
+            (b"i", None),
         ];
         for (key, expected) in test_cases {
             assert_eq!(page.reverse_index(key), *expected, "key: {key:?}");
         }
-        assert!(page.write(b"g", 7, None, 7, &mut Vec::default()));
-        let test_cases: &[(&[u8], Option<usize>)] =
-            &[(b"a", None), (b"c", Some(2)), (b"dd", None), (b"f", None)];
+        assert!(page.write(b"h", 8, None, 8, &mut Vec::default()));
+        let test_cases: &[(&[u8], Option<usize>)] = &[
+            (b"a", None),
+            (b"c", Some(2)),
+            (b"dd", None),
+            (b"f", Some(6)),
+            (b"g", None),
+        ];
         for (key, expected) in test_cases {
             assert_eq!(
                 page.reverse_index(key),
                 *expected,
-                "without g, key: {key:?}"
+                "without h, key: {key:?}"
             );
+        }
+    }
+
+    /// Makes a page of the keys from the `first` on with the `versions`, in key order.
+    fn page_of(first: u8, versions: impl Iterator<Item = u64>) -> LeafPage {
+        let mut page: LeafPage = LeafPage::default();
+        for (key, version) in (first..).zip(versions) {
+            assert!(page.write(&[key], version, Some(vec![key]), 0, &mut Vec::default()));
+        }
+        page
+    }
+
+    #[test]
+    fn a_part_of_the_entries_beside_a_key_written_in_order_can_be_newer() {
+        let part: usize = LeafPage::NEWER_PART;
+        let test_cases: [(usize, usize, bool); 7] = [
+            (1, 0, true),
+            (3, 1, true),
+            (3, 2, false),
+            (2 * part - 1, 2, false),
+            (2 * part, 2, true),
+            (2 * part, 3, false),
+            (3 * part, 3, true),
+        ];
+        for (count, newer, expected) in test_cases {
+            let versions = (0..count).map(|index| if index < newer { 20 } else { 10 });
+            let mut page: LeafPage = page_of(0, versions);
+            let key: [u8; 1] = [count as u8];
+            assert!(page.write(&key, 30, Some(key.to_vec()), 0, &mut Vec::default()));
+            let found: Option<usize> = page.ordered_index(&key);
+            assert_eq!(found.is_some(), expected, "key order: {count}, {newer}");
+            let versions = (0..count).map(|index| if index < count - newer { 10 } else { 20 });
+            let mut page: LeafPage = page_of(1, versions);
+            assert!(page.write(&[0], 30, Some(vec![0]), 0, &mut Vec::default()));
+            let found: Option<usize> = page.reverse_index(&[0]);
+            assert_eq!(found.is_some(), expected, "reverse order: {count}, {newer}");
         }
     }
 
