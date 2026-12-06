@@ -64,6 +64,9 @@ impl BlockRuns {
 
     /// Removes the blocks of the `run` that the set has.
     pub(crate) fn remove(&mut self, run: Range<u64>) {
+        if run.is_empty() {
+            return;
+        }
         let overlaps: Vec<(u64, u64)> = self
             .runs
             .range(..run.end)
@@ -166,6 +169,7 @@ mod tests {
             (3..6, &[(9, 12)]),
             (5..10, &[(3, 5), (10, 12)]),
             (0..20, &[]),
+            (4..4, &[(3, 6), (9, 12)]),
         ];
         for (run, expected) in test_cases {
             let mut set: BlockRuns = set(&[3..6, 9..12]);
