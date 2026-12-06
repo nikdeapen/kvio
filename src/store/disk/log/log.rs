@@ -4,6 +4,7 @@ use crate::disk::{
 };
 use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Poll, Waker};
 
@@ -349,12 +350,16 @@ impl<F: BlockFile> Log<F> {
 
     /// Frees the `blocks` of the file.
     ///
+    /// # Note
+    /// - It frees them as runs, in rising order.
+    ///
     /// # Panics
     /// - If one of them isn't in use.
     pub(crate) fn free(&self, blocks: &[BlockId]) {
+        let runs: Vec<Range<u64>> = BlockId::runs(blocks);
         let mut state: MutexGuard<LogState> = self.state();
-        for block in blocks {
-            state.allocator.free_run(block.index()..block.index() + 1);
+        for run in runs {
+            state.allocator.free_run(run);
         }
     }
 
@@ -852,6 +857,23 @@ mod tests {
         log.free(&blocks[..1]);
         let (_, allocator, _) = log.into_parts();
         assert_eq!((allocator.len(), allocator.free()), (259, vec![(257, 258)]));
+    }
+
+    #[test]
+    fn free_of_blocks_in_any_order() {
+        let path: TempPath = TempPath::new("free_of_blocks_in_any_order");
+        let log: Log<StdFile> = new_log(&path);
+        let count: u64 = 20;
+        let blocks: Vec<BlockId> = log.alloc_run(2 * count).run(2 * count);
+        let mut freed: Vec<BlockId> = blocks.iter().copied().step_by(2).collect();
+        freed.reverse();
+        freed.extend([blocks[3], blocks[1]]);
+        log.free(&freed);
+        let (_, allocator, _) = log.into_parts();
+        let singles = (3..count).map(|index| (257 + 2 * index, 258 + 2 * index));
+        let expected: Vec<(u64, u64)> = [(257, 262)].into_iter().chain(singles).collect();
+        assert_eq!(allocator.len(), 257 + 2 * count);
+        assert_eq!(allocator.free(), expected);
     }
 
     /// Makes a flag with a waker that sets it.
