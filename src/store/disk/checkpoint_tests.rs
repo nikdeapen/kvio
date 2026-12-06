@@ -9,7 +9,7 @@ use std::convert::Infallible;
 use std::future::poll_fn;
 use std::ops::Bound;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -59,6 +59,22 @@ fn set(store: &DiskStore, number: u64, durability: Durability) {
     let key: [u8; 8] = number.to_be_bytes();
     assert_eq!(block_on(transaction.set(&key, &[1; 100])), Ok(()));
     assert!(block_on(transaction.commit_with_durability(durability)).is_ok());
+}
+
+/// Sets the key of each next number of `next` in a commit of the `store`, beside its task.
+///
+/// # Note
+/// - It sets `count` keys with the other threads, then more until the task wrote `checkpoints`.
+/// - So the number of checkpoints doesn't depend on how fast the thread of the task runs.
+/// - It stops at a limit of keys as well, so a task that writes no checkpoints fails its test.
+fn set_beside(store: &DiskStore, next: &AtomicU64, count: u64, checkpoints: u64) {
+    let limit: u64 = 100 * count;
+    let is_short = |sets: u64| sets < limit && store.latest().number < checkpoints;
+    let is_more = |sets: u64| sets < count || is_short(sets);
+    while is_more(next.load(Ordering::Relaxed)) {
+        let number: u64 = next.fetch_add(1, Ordering::Relaxed);
+        set(store, number, Durability::Immediate);
+    }
 }
 
 /// Polls the `task` once, with a waker that sets the `flag`.
@@ -233,12 +249,14 @@ fn run_checkpoints_keeps_the_file_bounded() {
 /// # Note
 /// - The task is made on this thread, so it moves to its thread as a task of a thread pool can.
 /// - The task's thread keeps its waker for this thread, since only a wake polls the task again.
+/// - The threads commit until the task wrote a few checkpoints. See [set_beside].
 #[test]
 fn run_checkpoints_runs_beside_the_threads_that_commit() {
     let file: FaultFile = FaultFile::new();
     let store: DiskStore = create(&file);
     let (store, done): (&DiskStore, &AtomicBool) = (&store, &AtomicBool::new(false));
     let waker: &Mutex<Option<Waker>> = &Mutex::default();
+    let next: &AtomicU64 = &AtomicU64::new(0);
     thread::scope(|scope| {
         let task = store.run_checkpoints();
         let running = scope.spawn(move || {
@@ -251,13 +269,8 @@ fn run_checkpoints_runs_beside_the_threads_that_commit() {
                 }
             }))
         });
-        let commit = |thread: u64| {
-            (0..200).for_each(|number| {
-                set(store, thread * 200 + number, Durability::Immediate);
-            })
-        };
         let committing: Vec<_> = (0..4)
-            .map(|thread| scope.spawn(move || commit(thread)))
+            .map(|_| scope.spawn(|| set_beside(store, next, 800, 5)))
             .collect();
         for thread in committing {
             thread.join().unwrap();
@@ -269,13 +282,13 @@ fn run_checkpoints_runs_beside_the_threads_that_commit() {
         assert_eq!(running.join().unwrap(), None);
     });
     assert!(
-        store.latest().number > 4,
+        store.latest().number >= 5,
         "number: {}",
         store.latest().number
     );
     assert_eq!(block_on(store.checkpoint()), Ok(()));
     assert_eq!(
         entries(&open(&FaultFile::over(file.crash(0)))),
-        entries_of(800)
+        entries_of(next.load(Ordering::Relaxed))
     );
 }
