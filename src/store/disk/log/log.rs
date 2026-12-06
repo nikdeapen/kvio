@@ -4,7 +4,7 @@ use crate::disk::{
 };
 use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
-use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Poll, Waker};
 
@@ -16,6 +16,7 @@ use std::task::{Poll, Waker};
 /// - A flush only writes blocks past the synced ones. So a torn write can't harm a durable record.
 /// - A flush that starts a segment writes its header, and reserves the next segment.
 /// - The log holds the allocator of its file's blocks, since its flushes reserve segments.
+/// - The allocator has a lock of its own. So an append doesn't wait for a task that frees blocks.
 /// - A checkpoint trims the segments before its position off the log.
 /// - One task flushes at a time. The tasks that wait meanwhile share the next flush.
 /// - A dropped flush's writes can go on. So the next flush writes the same bytes to its blocks.
@@ -27,6 +28,15 @@ pub(crate) struct Log<F: BlockFile> {
     file: F,
     salt: u64,
     state: Mutex<LogState>,
+
+    /// The allocator of the file's blocks.
+    ///
+    /// # Note
+    /// - A task that locks it and the state locks it first.
+    allocator: Mutex<BlockAllocator>,
+
+    /// Whether a flush waits for the allocator, to reserve segments.
+    reserving: AtomicBool,
     failure: OnceLock<Error>,
 }
 
@@ -56,9 +66,6 @@ struct LogState {
     /// # Note
     /// - The last one is reserved.
     segments: Vec<BlockId>,
-
-    /// The allocator of the file's blocks.
-    allocator: BlockAllocator,
 
     /// Whether a task flushes.
     flushing: bool,
@@ -107,6 +114,13 @@ struct Batch {
 }
 
 impl<F: BlockFile> Log<F> {
+    //! Constants
+
+    /// The number of runs of blocks that a free of blocks frees before it lets a flush in.
+    const FREE_RUNS: usize = 256;
+}
+
+impl<F: BlockFile> Log<F> {
     //! Construction
 
     /// Creates the [Log] with the `salt` in the `file`, with no records.
@@ -128,7 +142,6 @@ impl<F: BlockFile> Log<F> {
             end: 0,
             first: 0,
             segments: vec![first],
-            allocator,
             flushing: false,
             waiters: Waiters::default(),
             grown_len: None,
@@ -138,6 +151,8 @@ impl<F: BlockFile> Log<F> {
             file,
             salt,
             state: Mutex::new(state),
+            allocator: Mutex::new(allocator),
+            reserving: AtomicBool::new(false),
             failure: OnceLock::new(),
         }
     }
@@ -152,7 +167,11 @@ impl<F: BlockFile> Log<F> {
             .state
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        (self.file, state.allocator, state.segments)
+        let allocator: BlockAllocator = self
+            .allocator
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        (self.file, allocator, state.segments)
     }
 }
 
@@ -182,6 +201,13 @@ impl<F: BlockFile> Log<F> {
     /// Locks the state.
     fn state(&self) -> MutexGuard<'_, LogState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Locks the allocator.
+    fn allocator(&self) -> MutexGuard<'_, BlockAllocator> {
+        self.allocator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -345,21 +371,26 @@ impl<F: BlockFile> Log<F> {
     /// # Panics
     /// - If the file can't grow.
     pub(crate) fn alloc_run(&self, count: u64) -> BlockId {
-        self.state().allocator.alloc_run(count)
+        self.allocator().alloc_run(count)
     }
 
     /// Frees the `blocks` of the file.
     ///
     /// # Note
     /// - It frees them as runs, in rising order.
+    /// - It frees some runs at a time, and lets a flush that waits reserve its segments between.
     ///
     /// # Panics
     /// - If one of them isn't in use.
     pub(crate) fn free(&self, blocks: &[BlockId]) {
-        let runs: Vec<Range<u64>> = BlockId::runs(blocks);
-        let mut state: MutexGuard<LogState> = self.state();
-        for run in runs {
-            state.allocator.free_run(run);
+        for runs in BlockId::runs(blocks).chunks(Self::FREE_RUNS) {
+            while self.reserving.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
+            for run in runs {
+                allocator.free_run(run.clone());
+            }
         }
     }
 
@@ -373,14 +404,11 @@ impl<F: BlockFile> Log<F> {
     /// # Panics
     /// - If one of the `freed` blocks isn't in use.
     pub(crate) fn map_image(&self, freed: &[BlockId]) -> MapImage {
-        let mut state: MutexGuard<LogState> = self.state();
-        let state: &mut LogState = &mut state;
-        let segments = state
-            .segments
-            .iter()
-            .map(|segment| LogSegment::run(*segment));
+        let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
+        let segments: Vec<BlockId> = self.state().segments.clone();
+        let segments = segments.iter().map(|segment| LogSegment::run(*segment));
         let freed = freed.iter().map(|block| block.index()..block.index() + 1);
-        state.allocator.map_image(freed.chain(segments))
+        allocator.map_image(freed.chain(segments))
     }
 
     /// Saves the map of the last image made, once its checkpoint is on disk.
@@ -388,7 +416,7 @@ impl<F: BlockFile> Log<F> {
     /// # Note
     /// - If the image is of a new base, it frees the blocks of the map that was saved before.
     pub(crate) fn save_map(&self) {
-        self.state().allocator.save_map();
+        self.allocator().save_map();
     }
 
     /// Trims the segments before the one of the `start` off the log, and frees them.
@@ -396,15 +424,30 @@ impl<F: BlockFile> Log<F> {
     /// # Panics
     /// - If the `start` is after the position where the next flush writes.
     pub(crate) fn trim(&self, start: LogPosition) {
-        let mut state: MutexGuard<LogState> = self.state();
-        debug_assert!(start.block <= state.end);
-
-        let count: u64 = start.number().saturating_sub(state.first);
-        let trimmed: Vec<BlockId> = state.segments.drain(..count as usize).collect();
+        let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
+        let trimmed: Vec<BlockId> = self.state().trim(start);
         for segment in trimmed {
-            state.allocator.free_run(LogSegment::run(segment));
+            allocator.free_run(LogSegment::run(segment));
         }
-        state.first += count;
+    }
+
+    /// Reserves the segments that a flush of the `batch` names, which aren't reserved yet.
+    ///
+    /// # Note
+    /// - A flush names the segment after each one that it starts.
+    /// - The allocator stays locked until the log has them, so each map image has them as free.
+    /// - A task that frees blocks lets it take the allocator first. See [Log::free].
+    fn reserve(&self, batch: Batch) {
+        let count: u64 = self.state().unreserved(batch);
+        if count == 0 {
+            return;
+        }
+        self.reserving.store(true, Ordering::Release);
+        let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
+        self.reserving.store(false, Ordering::Release);
+        let segments = (0..count).map(|_| allocator.alloc_run(LogSegment::BLOCKS));
+        let segments: Vec<BlockId> = segments.collect();
+        self.state().segments.extend(segments);
     }
 }
 
@@ -416,8 +459,9 @@ impl<F: BlockFile> Flush<'_, F> {
     /// # Errors
     /// - The error that failed the log.
     async fn run(mut self) -> Result<(), Error> {
-        let (batch, runs): (Batch, Vec<(BlockId, BlockBuf)>) =
-            self.log.state().batch(self.log.salt);
+        let batch: Batch = self.log.state().batch();
+        self.log.reserve(batch);
+        let runs: Vec<(BlockId, BlockBuf)> = self.log.state().runs(self.log.salt, batch);
         self.writing = batch.len;
         let written: Result<(), Error> = self.log.write(runs).await;
         self.writing = 0;
@@ -466,40 +510,74 @@ impl LogState {
 }
 
 impl LogState {
+    //! Segments
+
+    /// Trims the segments before the one of the `start` off the log, and gives them.
+    ///
+    /// # Panics
+    /// - If the `start` is after the position where the next flush writes.
+    fn trim(&mut self, start: LogPosition) -> Vec<BlockId> {
+        debug_assert!(start.block <= self.end);
+
+        let count: u64 = start.number().saturating_sub(self.first);
+        self.first += count;
+        self.segments.drain(..count as usize).collect()
+    }
+}
+
+impl LogState {
     //! Batch
 
-    /// Copies the pending records to a batch, in blocks padded with zeros.
+    /// Gets the batch of the pending records.
+    fn batch(&self) -> Batch {
+        let len: usize = self.pending.len();
+        Batch {
+            blocks: len.div_ceil(BlockBuf::BLOCK_SIZE) as u64,
+            len,
+            sequence: self.appended,
+        }
+    }
+
+    /// Gets the number of segments that a flush of the `batch` names, which aren't reserved yet.
+    ///
+    /// # Note
+    /// - A flush names the segment after each one that it starts.
+    /// - So it needs each segment up to the one after the last that the batch has blocks of.
+    fn unreserved(&self, batch: Batch) -> u64 {
+        let named: u64 = (self.end + batch.blocks).div_ceil(LogSegment::RECORD_BLOCKS);
+        (named + 1 - self.first).saturating_sub(self.segments.len() as u64)
+    }
+
+    /// Copies the pending records of the `batch` to blocks padded with zeros.
     ///
     /// # Note
     /// - It gives the blocks in runs, each with the block it goes to.
     /// - A run doesn't leave its segment.
     /// - A run that starts a segment starts with the header of the log with the `salt`.
-    fn batch(&mut self, salt: u64) -> (Batch, Vec<(BlockId, BlockBuf)>) {
-        let len: usize = self.pending.len();
-        let blocks: u64 = len.div_ceil(BlockBuf::BLOCK_SIZE) as u64;
+    ///
+    /// # Panics
+    /// - If a segment that the batch names isn't reserved.
+    fn runs(&self, salt: u64, batch: Batch) -> Vec<(BlockId, BlockBuf)> {
+        debug_assert_eq!(self.unreserved(batch), 0);
+
         let mut runs: Vec<(BlockId, BlockBuf)> = Vec::default();
         let mut done: u64 = 0;
-        while done < blocks {
+        while done < batch.blocks {
             let room: u64 =
                 LogSegment::RECORD_BLOCKS - (self.end + done) % LogSegment::RECORD_BLOCKS;
-            let count: u64 = (blocks - done).min(room);
-            runs.push(self.run(salt, done, count));
+            let count: u64 = (batch.blocks - done).min(room);
+            runs.push(self.run(salt, batch, done, count));
             done += count;
         }
-        let batch: Batch = Batch {
-            blocks,
-            len,
-            sequence: self.appended,
-        };
-        (batch, runs)
+        runs
     }
 
-    /// Makes the run of the `count` pending blocks from the `done` one on.
+    /// Makes the run of the `count` blocks of the `batch` from the `done` one on.
     ///
     /// # Note
     /// - It gives the run with the block it goes to.
     /// - A run that starts a segment starts with the header of the log with the `salt`.
-    fn run(&mut self, salt: u64, done: u64, count: u64) -> (BlockId, BlockBuf) {
+    fn run(&self, salt: u64, batch: Batch, done: u64, count: u64) -> (BlockId, BlockBuf) {
         let at: u64 = self.end + done;
         let (number, offset): (u64, u64) = (
             at / LogSegment::RECORD_BLOCKS,
@@ -508,6 +586,7 @@ impl LogState {
         let header: usize = usize::from(offset == 0);
         let mut run: BlockBuf = BlockBuf::new(header + count as usize);
         self.copy_pending(
+            batch,
             done,
             &mut run.as_bytes_mut()[header * BlockBuf::BLOCK_SIZE..],
         );
@@ -515,33 +594,17 @@ impl LogState {
         if offset > 0 {
             return (BlockId::new(segment + 1 + offset), run);
         }
-        let next: BlockId = self.segment(number + 1);
+        let next: BlockId = self.segments[(number + 1 - self.first) as usize];
         let block: BlockBuf = LogSegment { salt, number, next }.to_block();
         run.as_bytes_mut()[..BlockBuf::BLOCK_SIZE].copy_from_slice(block.as_bytes());
         (BlockId::new(segment), run)
     }
 
-    /// Copies the pending bytes from the `done` block on into the `blocks`, as many as fit.
-    fn copy_pending(&self, done: u64, blocks: &mut [u8]) {
-        let start: usize = (done as usize * BlockBuf::BLOCK_SIZE).min(self.pending.len());
-        let end: usize = (start + blocks.len()).min(self.pending.len());
+    /// Copies the bytes of the `batch` from the `done` block on into the `blocks`, as many as fit.
+    fn copy_pending(&self, batch: Batch, done: u64, blocks: &mut [u8]) {
+        let start: usize = (done as usize * BlockBuf::BLOCK_SIZE).min(batch.len);
+        let end: usize = (start + blocks.len()).min(batch.len);
         blocks[..end - start].copy_from_slice(&self.pending[start..end]);
-    }
-
-    /// Gets the first block of the segment with the `number`, and reserves it if it isn't.
-    ///
-    /// # Panics
-    /// - If it was trimmed, or a segment before it isn't reserved.
-    fn segment(&mut self, number: u64) -> BlockId {
-        let index: u64 = number - self.first;
-        debug_assert!(index as usize <= self.segments.len());
-
-        if let Some(segment) = self.segments.get(index as usize) {
-            return *segment;
-        }
-        let segment: BlockId = self.allocator.alloc_run(LogSegment::BLOCKS);
-        self.segments.push(segment);
-        segment
     }
 
     /// Pads the first `len` pending bytes with zeros, to the end of their last block.
@@ -571,6 +634,7 @@ mod tests {
     use std::pin::pin;
     use std::sync::Arc;
     use std::task::Context;
+    use std::time::{Duration, Instant};
 
     /// The salt of the log.
     const SALT: u64 = 0x5A17;
@@ -758,6 +822,115 @@ mod tests {
     }
 
     #[test]
+    fn unreserved() {
+        let blocks: u64 = LogSegment::RECORD_BLOCKS;
+        // The log has the segments with the numbers 2 to 4. Its next flush writes at the `end`.
+        let test_cases: &[(u64, u64, u64)] = &[
+            (2 * blocks, 0, 0),
+            (2 * blocks, 1, 0),
+            (2 * blocks, 2 * blocks, 0),
+            (2 * blocks, 2 * blocks + 1, 1),
+            (3 * blocks - 1, 1, 0),
+            (3 * blocks - 1, blocks + 1, 0),
+            (3 * blocks - 1, blocks + 2, 1),
+            (4 * blocks, 1, 1),
+            (4 * blocks, 3 * blocks + 1, 4),
+        ];
+        for (end, batch, expected) in test_cases {
+            let path: TempPath = TempPath::new("unreserved");
+            let log: Log<StdFile> = new_log(&path);
+            let mut state: MutexGuard<LogState> = log.state();
+            (state.first, state.end) = (2, *end);
+            state.segments = [1, 300, 600].map(BlockId::new).to_vec();
+            let batch: Batch = Batch {
+                blocks: *batch,
+                len: 0,
+                sequence: 0,
+            };
+            assert_eq!(
+                state.unreserved(batch),
+                *expected,
+                "end: {end}, batch: {batch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runs_have_the_records_of_their_batch() {
+        let path: TempPath = TempPath::new("runs_have_the_records_of_their_batch");
+        let log: Log<StdFile> = new_log(&path);
+        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
+        let batch: Batch = log.state().batch();
+        log.reserve(batch);
+        assert_eq!(log.append(2, &[], &set(b"b", b"2")), Ok(()));
+        let runs: Vec<(BlockId, BlockBuf)> = log.state().runs(SALT, batch);
+        assert_eq!(runs.len(), 1);
+        let (first, blocks): &(BlockId, BlockBuf) = &runs[0];
+        let record: Vec<u8> = record(1, b"a", b"1");
+        let records: &[u8] = &blocks.as_bytes()[BLOCK..];
+        assert_eq!((first.index(), records.len()), (1, BLOCK));
+        assert_eq!(records[..record.len()], record);
+        assert!(records[record.len()..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn append_and_flush_go_on_while_the_allocator_is_locked() {
+        let path: TempPath = TempPath::new("append_and_flush_go_on_while_the_allocator_is_locked");
+        let log: Log<StdFile> = new_log(&path);
+        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
+        assert_eq!(block_on(log.sync()), Ok(()));
+        let allocator: MutexGuard<BlockAllocator> = log.allocator();
+        assert_eq!(log.append(2, &[], &set(b"b", b"2")), Ok(()));
+        assert_eq!(block_on(log.sync()), Ok(()));
+        assert_eq!(log.position().sequence, 2);
+        drop(allocator);
+        drop(log);
+        assert_eq!(replay(&path), [1, 2]);
+    }
+
+    /// Waits until the `check` passes, for a while.
+    fn wait_until(check: impl Fn() -> bool) -> bool {
+        let start: Instant = Instant::now();
+        while !check() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        check()
+    }
+
+    #[test]
+    fn a_flush_shows_that_it_waits_for_the_allocator() {
+        let path: TempPath = TempPath::new("a_flush_shows_that_it_waits_for_the_allocator");
+        let log: Log<StdFile> = new_log(&path);
+        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
+        let allocator: MutexGuard<BlockAllocator> = log.allocator();
+        std::thread::scope(|scope| {
+            let flush = scope.spawn(|| block_on(log.sync()));
+            assert!(wait_until(|| log.reserving.load(Ordering::Acquire)));
+            assert_eq!(log.state().segments.len(), 1);
+            drop(allocator);
+            assert_eq!(flush.join().unwrap(), Ok(()));
+        });
+        assert!(!log.reserving.load(Ordering::Acquire));
+        assert_eq!(indexes(&log.state().segments), [1, 257]);
+    }
+
+    #[test]
+    fn a_free_of_blocks_lets_a_flush_that_waits_go_first() {
+        let path: TempPath = TempPath::new("a_free_of_blocks_lets_a_flush_that_waits_go_first");
+        let log: Log<StdFile> = new_log(&path);
+        let blocks: Vec<BlockId> = log.alloc_run(4).run(4);
+        log.reserving.store(true, Ordering::Release);
+        std::thread::scope(|scope| {
+            let free = scope.spawn(|| log.free(&blocks[..2]));
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(log.allocator().free(), []);
+            log.reserving.store(false, Ordering::Release);
+            free.join().unwrap();
+        });
+        assert_eq!(log.allocator().free(), [(257, 259)]);
+    }
+
+    #[test]
     fn map_image_frees_the_segments() {
         let path: TempPath = TempPath::new("map_image_frees_the_segments");
         let log: Log<StdFile> = new_log(&path);
@@ -863,7 +1036,7 @@ mod tests {
     fn free_of_blocks_in_any_order() {
         let path: TempPath = TempPath::new("free_of_blocks_in_any_order");
         let log: Log<StdFile> = new_log(&path);
-        let count: u64 = 20;
+        let count: u64 = 2 * Log::<StdFile>::FREE_RUNS as u64 + 10;
         let blocks: Vec<BlockId> = log.alloc_run(2 * count).run(2 * count);
         let mut freed: Vec<BlockId> = blocks.iter().copied().step_by(2).collect();
         freed.reverse();
