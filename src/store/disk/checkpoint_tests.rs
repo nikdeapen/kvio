@@ -9,8 +9,8 @@ use std::convert::Infallible;
 use std::future::poll_fn;
 use std::ops::Bound;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
@@ -232,18 +232,23 @@ fn run_checkpoints_keeps_the_file_bounded() {
 ///
 /// # Note
 /// - The task is made on this thread, so it moves to its thread as a task of a thread pool can.
+/// - The task's thread keeps its waker for this thread, since only a wake polls the task again.
 #[test]
 fn run_checkpoints_runs_beside_the_threads_that_commit() {
     let file: FaultFile = FaultFile::new();
     let store: DiskStore = create(&file);
     let (store, done): (&DiskStore, &AtomicBool) = (&store, &AtomicBool::new(false));
+    let waker: &Mutex<Option<Waker>> = &Mutex::default();
     thread::scope(|scope| {
         let task = store.run_checkpoints();
         let running = scope.spawn(move || {
             let mut task = pin!(task);
-            block_on(poll_fn(|context| match done.load(Ordering::Relaxed) {
-                true => Poll::Ready(None),
-                false => task.as_mut().poll(context).map(Some),
+            block_on(poll_fn(|context| {
+                *waker.lock().unwrap() = Some(context.waker().clone());
+                match done.load(Ordering::Relaxed) {
+                    true => Poll::Ready(None),
+                    false => task.as_mut().poll(context).map(Some),
+                }
             }))
         });
         let commit = |thread: u64| {
@@ -258,7 +263,9 @@ fn run_checkpoints_runs_beside_the_threads_that_commit() {
             thread.join().unwrap();
         }
         done.store(true, Ordering::Relaxed);
-        running.thread().unpark();
+        if let Some(waker) = waker.lock().unwrap().take() {
+            waker.wake();
+        }
         assert_eq!(running.join().unwrap(), None);
     });
     assert!(
