@@ -101,13 +101,13 @@ impl<I: Index> IndexStore<I> {
     ) -> Result<T, Error> {
         let mut _held: Option<HeldUses<I>> = None;
         loop {
-            let uses: u64 = self.read().uses();
+            let time: u64 = self.read().use_time();
             let missing: I::Missing = match attempt() {
                 Ok(value) => return Ok(value),
                 Err(ReadStop::Failed(error)) => return Err(error),
                 Err(ReadStop::Missing(missing)) => missing,
             };
-            _held = Some(HeldUses::new(self, uses));
+            _held = Some(HeldUses::new(self, time));
             self.load(file, missing).await?;
         }
     }

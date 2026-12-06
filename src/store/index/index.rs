@@ -106,23 +106,26 @@ pub(crate) trait Index: Send + Sync {
     /// Adds the `loaded` part, unless the index changed since the part was missing.
     fn add_loaded(&mut self, loaded: Self::Loaded);
 
-    /// Gets the number of uses of the index's parts so far.
-    fn uses(&self) -> u64;
+    /// Gets the time that a use of a part of the index is marked with now.
+    ///
+    /// # Note
+    /// - The time never falls.
+    fn use_time(&self) -> u64;
 
-    /// Holds the parts used after the `uses` count in memory, until the hold is released.
+    /// Holds the parts used at the `time` or later in memory, until the hold is released.
     ///
     /// # Note
     /// - A part loaded after the hold counts as used after it.
-    fn hold(&mut self, uses: u64);
+    fn hold(&mut self, time: u64);
 
-    /// Releases a hold of the parts used after the `uses` count.
+    /// Releases a hold of the parts used at the `time` or later.
     ///
     /// # Note
     /// - Then the parts it held can be dropped from memory.
     ///
     /// # Panics
     /// - If there is no such hold.
-    fn release(&mut self, uses: u64);
+    fn release(&mut self, time: u64);
 
     /// Pins the current version, so the index keeps the values that a read as of it sees.
     ///

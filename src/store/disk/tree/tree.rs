@@ -218,16 +218,16 @@ impl Index for Tree {
         self.pages.add_read(&missing, page, blocks);
     }
 
-    fn uses(&self) -> u64 {
-        self.pages.uses()
+    fn use_time(&self) -> u64 {
+        self.pages.clock()
     }
 
-    fn hold(&mut self, uses: u64) {
-        self.pages.hold(uses);
+    fn hold(&mut self, time: u64) {
+        self.pages.hold(time);
     }
 
-    fn release(&mut self, uses: u64) {
-        self.pages.release(uses);
+    fn release(&mut self, time: u64) {
+        self.pages.release(time);
         self.trim();
     }
 
