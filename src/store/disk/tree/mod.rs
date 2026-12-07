@@ -1,3 +1,4 @@
+pub(crate) use chunked_vec::*;
 pub(crate) use inner_page::*;
 pub(crate) use leaf_entry::*;
 pub(crate) use leaf_page::*;
@@ -14,6 +15,7 @@ pub(crate) use tree_range::*;
 pub(crate) use value_image::*;
 pub(crate) use value_run::*;
 
+mod chunked_vec;
 mod inner_page;
 mod leaf_entry;
 mod leaf_page;

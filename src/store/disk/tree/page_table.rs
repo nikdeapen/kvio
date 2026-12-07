@@ -1,4 +1,4 @@
-use crate::disk::{BlockId, MissingPage, Page, PageId, PageSet};
+use crate::disk::{BlockId, ChunkedVec, MissingPage, Page, PageId, PageSet};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::mem;
@@ -24,9 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// - A pick looks at some of them, from where the last pick ended, and not at each one.
 /// - It takes the least recently used of those. So a drop of a few pages takes a short time.
 /// - A pick that finds no page to drop isn't made again until a page may be one to drop.
+/// - The slots stay where they are as the table grows, so an add never copies them.
 #[derive(Debug, Default)]
 pub(crate) struct PageTable {
-    slots: Vec<Slot>,
+    slots: ChunkedVec<Slot>,
 
     /// The ids of the removed pages.
     free: Vec<PageId>,
