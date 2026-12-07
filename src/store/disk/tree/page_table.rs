@@ -263,6 +263,7 @@ impl PageTable {
                 block: *block,
                 added: slot.added,
                 level: *level,
+                used: self.clock,
             }),
             SlotPage::None => panic!("no page has the id: {id:?}"),
         }
@@ -374,6 +375,7 @@ impl PageTable {
             block,
             added,
             level,
+            used: added,
         }
     }
 
@@ -1075,6 +1077,21 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_from_the_time_of_a_missing_page_keeps_the_pages_used_before_it() {
+        let mut table: PageTable = PageTable::default();
+        let child: MissingPage = table.add_unread(BlockId::new(5), 0);
+        let inner: Page = Page::Inner(InnerPage::new(child.id, 1));
+        let inner: PageId = add_read_page(&mut table, inner, 4);
+        let _: u64 = table.tick();
+        assert!(table.page(inner).is_ok());
+        let missing: MissingPage = table.page(child.id).unwrap_err();
+        assert_eq!(missing.used, table.clock());
+        table.hold(missing.used);
+        table.drop_pages(0);
+        assert_eq!(in_memory(&table, &[inner]), [true]);
+    }
+
+    #[test]
     fn a_dropped_inner_page_frees_its_children() {
         let mut table: PageTable = PageTable::default();
         let child: MissingPage = table.add_unread(BlockId::new(1), 0);
@@ -1124,6 +1141,7 @@ mod tests {
             block: BlockId::new(2),
             added: table.clock() - 1,
             level: 4,
+            used: table.clock(),
         };
         assert_eq!(table.page(inner).err(), Some(expected));
         assert_eq!(table.blocks(inner), blocks(&[2]));
@@ -1214,6 +1232,7 @@ mod tests {
             block: BlockId::new(9),
             added: 1,
             level: 2,
+            used: 1,
         };
         assert_eq!(missing, expected);
         assert_eq!(table.page(missing.id).err(), Some(missing));

@@ -106,11 +106,11 @@ pub(crate) trait Index: Send + Sync {
     /// Adds the `loaded` part, unless the index changed since the part was missing.
     fn add_loaded(&mut self, loaded: Self::Loaded);
 
-    /// Gets the time that a use of a part of the index is marked with now.
+    /// Gets the time that the read which stopped at the `missing` part marked its uses with.
     ///
     /// # Note
-    /// - The time never falls.
-    fn use_time(&self) -> u64;
+    /// - A hold from the time keeps the parts that the read used. See [Index::hold].
+    fn use_time(missing: &Self::Missing) -> u64;
 
     /// Holds the parts used at the `time` or later in memory, until the hold is released.
     ///

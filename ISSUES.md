@@ -3,7 +3,6 @@
 ## Store
 
 - Let gets scale with threads, since each one takes the index's read lock and the lock of the recent writes, and changes the count of a value that every transaction shares.
-- Take the use time in the attempt of `IndexStore::retry`, since it takes a second read lock of the index for it.
 
 ## Disk Store
 

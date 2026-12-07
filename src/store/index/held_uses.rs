@@ -17,7 +17,7 @@ impl<'a, I: Index> HeldUses<'a, I> {
     /// Creates the [HeldUses] of the parts of the `store` used at the `time` or later.
     ///
     /// # Note
-    /// - Take the time before the parts are used. See [Index::use_time].
+    /// - The `time` is the one that a read marked its uses with. See [Index::use_time].
     pub(crate) fn new(store: &'a IndexStore<I>, time: u64) -> Self {
         store.write().hold(time);
         Self { store, time }

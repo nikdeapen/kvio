@@ -87,8 +87,8 @@ impl Index for MemoryIndex {
         match loaded {}
     }
 
-    fn use_time(&self) -> u64 {
-        0
+    fn use_time(missing: &Infallible) -> u64 {
+        match *missing {}
     }
 
     fn hold(&mut self, _time: u64) {}

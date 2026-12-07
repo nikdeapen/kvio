@@ -218,8 +218,8 @@ impl Index for Tree {
         self.pages.add_read(&missing, page, blocks);
     }
 
-    fn use_time(&self) -> u64 {
-        self.pages.clock()
+    fn use_time(missing: &MissingPage) -> u64 {
+        missing.used
     }
 
     fn hold(&mut self, time: u64) {

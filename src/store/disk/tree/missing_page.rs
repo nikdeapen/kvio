@@ -17,4 +17,7 @@ pub(crate) struct MissingPage {
 
     /// The page's level. A leaf's level is zero.
     pub(crate) level: u8,
+
+    /// The time that the read which stopped at the page marked its uses of the other pages with.
+    pub(crate) used: u64,
 }
