@@ -27,7 +27,7 @@ pub(crate) struct MapBase {
 impl MapBase {
     //! Construction
 
-    /// Creates the [MapBase] of a file with the `len` and the `free` runs, which is yet to be encoded.
+    /// Creates the [MapBase] of a file with the `len` and the `free` runs, yet to be encoded.
     ///
     /// # Note
     /// - The base frees the `freed` blocks and the `old` blocks of the saved map.

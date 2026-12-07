@@ -235,7 +235,7 @@ impl BlockAllocator {
     ///
     /// # Note
     /// - It frees the blocks of the saved map as well.
-    /// - It has the free blocks as they are now, so the blocks taken until it ends are past its length.
+    /// - It has the free blocks as they are now. The blocks taken until it ends are past its length.
     fn start_base(&mut self, mut freed: BlockRuns) -> MapBase {
         let old: Vec<BlockId> = self.map.blocks().collect();
         for block in &old {
