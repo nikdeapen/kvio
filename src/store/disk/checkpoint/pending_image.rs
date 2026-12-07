@@ -1,5 +1,5 @@
 use crate::IndexStore;
-use crate::disk::{BlockId, Tree, TreeImage};
+use crate::disk::{BlockId, ImageSave, Tree, TreeImage};
 
 /// The new blocks of a [TreeImage] whose checkpoint is being written.
 ///
@@ -32,9 +32,17 @@ impl PendingImage<'_> {
     /// # Note
     /// - It gives the blocks that no checkpoint on disk names now, which are free.
     /// - The `image` is the one this was created with.
+    /// - It locks the tree for each part of the save, so reads and commits go on between.
     pub(crate) fn save(mut self, image: TreeImage) -> Vec<BlockId> {
         self.blocks.clear();
-        self.store.write().save(image)
+        let mut save: ImageSave = ImageSave::new(image);
+        self.store.write().start_save(&mut save);
+        while !save.is_done() {
+            self.store
+                .write()
+                .save_pages(&mut save, ImageSave::PART_PAGES);
+        }
+        self.store.write().end_save(save)
     }
 }
 

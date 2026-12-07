@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockChain, BlockFile, BlockId, InnerPage, LeafPage, LoadedPage, MissingPage, Page, PageId,
-    PageImage, PageTable, StoreFile, TreeImage, TreeRange, ValueImage, ValueRun,
+    BlockChain, BlockFile, BlockId, ImageSave, InnerPage, LeafPage, LoadedPage, MissingPage, Page,
+    PageId, PageImage, PageTable, StoreFile, TreeImage, TreeRange, ValueImage, ValueRun,
 };
 use crate::{Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
 use std::collections::{BTreeMap, VecDeque};
@@ -709,21 +709,55 @@ impl Tree {
     ///
     /// # Note
     /// - It gives the blocks that no checkpoint on disk names now, which are free.
+    /// - It saves the image at once. See [Tree::start_save] for a save in parts.
     ///
     /// # Panics
     /// - If another image was saved since this one was made.
     pub(crate) fn save(&mut self, image: TreeImage) -> Vec<BlockId> {
-        let time: u64 = image.clock();
-        let mut free: Vec<BlockId> = self.pages.take_retired(image.retired());
-        let (pages, values): (Vec<PageImage>, Vec<ValueImage>) = image.into_parts();
-        for page in pages {
-            free.extend(self.pages.save(page.id, time, page.blocks));
+        let mut save: ImageSave = ImageSave::new(image);
+        self.start_save(&mut save);
+        while !save.is_done() {
+            self.save_pages(&mut save, ImageSave::PART_PAGES);
         }
-        for value in values {
+        self.end_save(save)
+    }
+
+    /// Starts the `save` of an image, once the image's checkpoint is on disk.
+    ///
+    /// # Note
+    /// - It gives each large value its run. The pages are saved a part at a time after it.
+    /// - Reads and commits can go on between two parts. See [Tree::save_pages].
+    /// - Once each page is saved, end it with [Tree::end_save].
+    ///
+    /// # Panics
+    /// - If another image was saved since this one was made.
+    pub(crate) fn start_save(&mut self, save: &mut ImageSave) {
+        save.add_free(self.pages.take_retired(save.retired()));
+        for value in save.take_values() {
             self.save_run(value);
         }
+    }
+
+    /// Gives up to `count` pages of the `save` their new blocks.
+    ///
+    /// # Note
+    /// - A page that changed since the image stays changed. See [PageTable::save].
+    pub(crate) fn save_pages(&mut self, save: &mut ImageSave, count: usize) {
+        let time: u64 = save.clock();
+        for (id, blocks) in save.take_pages(count) {
+            save.add_free(self.pages.save(id, time, blocks));
+        }
+    }
+
+    /// Ends the `save`, once each of its pages is saved.
+    ///
+    /// # Note
+    /// - It drops pages past the bytes the tree keeps.
+    /// - It gives the blocks that no checkpoint on disk names now, which are free.
+    pub(crate) fn end_save(&mut self, save: ImageSave) -> Vec<BlockId> {
+        debug_assert!(save.is_done());
         self.trim();
-        free
+        save.into_free()
     }
 
     /// Gives the large value of the `value` image its run, unless the tree dropped the value.
@@ -1569,9 +1603,36 @@ mod tests {
 
         /// Writes the pending checkpoint, then saves it in the `tree` and frees what it gives.
         fn finish(&mut self, tree: &mut Tree) {
-            let Some((image, model)) = self.pending.take() else {
+            if let Some(image) = self.write_pending() {
+                let free: Vec<BlockId> = tree.save(image);
+                self.free(free);
+            }
+        }
+
+        /// Finishes the pending checkpoint as [TestFile::finish] does, saving the pages in parts.
+        ///
+        /// # Note
+        /// - Between two parts, a random commit changes the `tree` and the `model`.
+        fn finish_in_parts(&mut self, tree: &mut Tree, model: &mut Model, random: &mut Random) {
+            let Some(image) = self.write_pending() else {
                 return;
             };
+            let mut save: ImageSave = ImageSave::new(image);
+            tree.start_save(&mut save);
+            while !save.is_done() {
+                tree.save_pages(&mut save, 1 + random.next_below(4));
+                let version: u64 = tree.version + 1;
+                let (ranges, keys): (Vec<KeyRange>, KeyWrites) = random_commit(random, model);
+                apply_to_model(model, version, &ranges, &keys);
+                tree.apply(version, ranges, keys);
+            }
+            let free: Vec<BlockId> = tree.end_save(save);
+            self.free(free);
+        }
+
+        /// Writes the pending checkpoint and makes it the saved one, if one is pending.
+        fn write_pending(&mut self) -> Option<TreeImage> {
+            let (image, model): (TreeImage, Model) = self.pending.take()?;
             block_on(image.write(&self.file)).unwrap();
             self.check();
             let saved: Saved = Saved {
@@ -1580,7 +1641,12 @@ mod tests {
                 version: image.version(),
             };
             self.saved = Some((saved, model));
-            for block in tree.save(image) {
+            Some(image)
+        }
+
+        /// Frees the `blocks` that a save gave, then saves the map.
+        fn free(&mut self, blocks: Vec<BlockId>) {
+            for block in blocks {
                 self.allocator.free_run(block.index()..block.index() + 1);
             }
             self.allocator.save_map();
@@ -1674,6 +1740,23 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn commits_between_the_parts_of_a_save_are_in_the_next_checkpoint() {
+        let mut random: Random = Random::new(29);
+        let (mut tree, mut model): (Tree, Model) = tree_of(0..5000);
+        let mut file: TestFile = TestFile::new();
+        for round in 0..6 {
+            file.start(&tree, &model);
+            let pages: usize = pending_len(&file).map_or(0, |(pages, _)| pages);
+            assert!(pages > 4, "round: {round}, pages: {pages}");
+            file.finish_in_parts(&mut tree, &mut model, &mut random);
+            file.check_blocks(&tree);
+        }
+        file.start(&tree, &model);
+        file.finish(&mut tree);
+        file.check_blocks(&tree);
     }
 
     #[test]
