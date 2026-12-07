@@ -7,4 +7,3 @@
 ## Disk Store
 
 - Encode the pages of a checkpoint without holding the tree's read lock for the whole image, since commits wait for it.
-- Bound the pages that an early write encodes under the tree's read lock, since it encodes an eighth of the cache at once.

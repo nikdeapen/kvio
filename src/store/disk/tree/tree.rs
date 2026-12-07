@@ -828,19 +828,39 @@ impl Tree {
 impl Tree {
     //! Early Writes
 
-    /// Encodes changed pages into new blocks of the `alloc`, if pages are over the bytes it keeps.
+    /// Gets the number of early images that bring the pages down to the low mark.
     ///
     /// # Note
-    /// - It takes the least recently used ones first, until the rest are down to the low mark.
+    /// - It's zero unless the pages are over the bytes the tree keeps.
+    /// - Each image takes pages that count for about `most` bytes. See [Tree::early_image].
+    ///
+    /// # Panics
+    /// - If `most` is zero.
+    pub(crate) fn early_images(&self, most: usize) -> usize {
+        debug_assert!(most > 0);
+
+        if !self.is_over_cache() {
+            return 0;
+        }
+        (self.pages.memory_len() - self.low_mark()).div_ceil(most.max(1))
+    }
+
+    /// Encodes changed pages into new blocks of the `alloc`, if pages are over the low mark.
+    ///
+    /// # Note
+    /// - It takes the least recently used ones first. See [PageTable::changed_pages].
+    /// - It stops once the rest are down to the low mark, or the ones it took count for `most`.
+    /// - So the tree is locked for a short time, even with a large cache.
     /// - It takes leaves, and inner pages with no child in memory. Each can be dropped once saved.
     /// - A leaf without entries isn't written early.
     /// - The image has no map. Save it with [Tree::save_early] once its pages are written.
-    pub(crate) fn early_image(&self, mut alloc: impl FnMut(u64) -> BlockId) -> Option<TreeImage> {
-        if !self.is_over_cache() {
-            return None;
-        }
-        let excess: usize = self.pages.memory_len() - self.low_mark();
-        let pages: Vec<PageId> = self.pages.changed_pages(excess);
+    pub(crate) fn early_image(
+        &self,
+        most: usize,
+        mut alloc: impl FnMut(u64) -> BlockId,
+    ) -> Option<TreeImage> {
+        let excess: usize = self.pages.memory_len().checked_sub(self.low_mark())?;
+        let pages: Vec<PageId> = self.pages.changed_pages(excess.min(most));
         if pages.is_empty() {
             return None;
         }
@@ -1757,6 +1777,33 @@ mod tests {
         file.start(&tree, &model);
         file.finish(&mut tree);
         file.check_blocks(&tree);
+    }
+
+    #[test]
+    fn early_images_of_a_few_pages_each_bring_the_tree_within_its_cache() {
+        let (mut tree, model): (Tree, Model) = tree_of(0..5000);
+        let mut file: TestFile = TestFile::new();
+        let cache: usize = tree.memory_len() / 2;
+        tree.set_cache_bytes(cache);
+        let most: usize = 4 * Page::MAX_LEN;
+        let images: usize = tree.early_images(most);
+        assert!(images > 4, "images: {images}");
+        for part in 0..images {
+            let image: TreeImage = tree
+                .early_image(most, |count| file.allocator.alloc_run(count))
+                .unwrap();
+            let bytes: usize = image.pages().iter().map(|page| page.bytes.len()).sum();
+            assert!(
+                bytes > 0 && bytes <= most + Page::MAX_LEN,
+                "part: {part}, bytes: {bytes}"
+            );
+            block_on(image.write_pages(&file.file)).unwrap();
+            tree.save_early(image);
+        }
+        assert!(tree.memory_len() <= cache && tree.early_images(most) == 0);
+        tree.set_cache_bytes(usize::MAX);
+        load_range(&mut tree, &file.file, Bound::Unbounded, Bound::Unbounded);
+        check(&tree, &model, 1);
     }
 
     #[test]

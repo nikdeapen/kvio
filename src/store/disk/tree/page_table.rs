@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::mem;
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// The pages of a [Tree](crate::disk::Tree) by id, with where each one is in the file.
 ///
@@ -61,6 +61,12 @@ pub(crate) struct PageTable {
 
     /// Whether the last pick found no page to drop, and no page became one to drop since.
     stuck: bool,
+
+    /// The index of the id that the next pick of the pages to write early starts at.
+    ///
+    /// # Note
+    /// - A pick moves it while the table is shared. Early writes take turns, so one does at a time.
+    early_hand: AtomicUsize,
 }
 
 /// A page of a [PageTable], with its copy in the file.
@@ -240,6 +246,12 @@ impl PageTable {
 
     /// The part of the pages that can be dropped that a pick takes: one of this many.
     const PICK_PART: usize = 8;
+
+    /// The number of pages that a pick of the pages to write early looks at, at least.
+    const EARLY_WINDOW: usize = 1024;
+
+    /// The part of the bytes looked at that a pick of pages to write early takes: one of this many.
+    const EARLY_PART: usize = 8;
 }
 
 impl PageTable {
@@ -635,13 +647,17 @@ impl PageTable {
     /// # Note
     /// - It gives pages that can be dropped once written. See [PageTable::is_written_early].
     /// - It gives fewer if those pages count for fewer bytes.
-    /// - It looks at the changed pages in memory, not at every page.
+    /// - It looks at a window of the changed pages, not at each one. See [PageTable::early_window].
+    /// - So a few pages are taken least recently used first, and many are so by the window.
     /// - Of the pages used at one time, the ones with the lower ids come first.
     pub(crate) fn changed_pages(&self, excess: usize) -> Vec<PageId> {
-        let ids = self.changed.ids();
-        let ids = ids.filter(|id| self.is_written_early(*id));
-        let mut pages: Vec<(u64, PageId)> =
-            ids.map(|id| (self.slots[id.index()].used(), id)).collect();
+        self.changed_picks(excess, Self::EARLY_WINDOW)
+    }
+
+    /// Gets changed pages as [PageTable::changed_pages] does, with a window of `window` or more.
+    fn changed_picks(&self, excess: usize, window: usize) -> Vec<PageId> {
+        let bytes: usize = excess.saturating_mul(Self::EARLY_PART);
+        let mut pages: Vec<(u64, PageId)> = self.early_window(bytes, window);
         pages.sort_unstable_by_key(|(used, id)| (*used, id.index()));
         let mut len: usize = 0;
         let taken = pages.into_iter().take_while(|(_, id)| {
@@ -650,6 +666,32 @@ impl PageTable {
             is_short
         });
         taken.map(|(_, id)| id).collect()
+    }
+
+    /// Gets changed pages that an early write can take, each with the time of its last use.
+    ///
+    /// # Note
+    /// - It starts where the last window ended. After the last page it goes on from the first one.
+    /// - It stops once it has at least `window` pages, and they count for at least the `bytes`.
+    /// - So a window of a large cache is a part of the changed pages, not each of them.
+    fn early_window(&self, bytes: usize, window: usize) -> Vec<(u64, PageId)> {
+        let start: usize = self.early_hand.load(Ordering::Relaxed);
+        let mut hand: usize = start;
+        let mut pages: Vec<(u64, PageId)> = Vec::default();
+        let mut len: usize = 0;
+        for id in self.changed.ids_around(start) {
+            if pages.len() >= window && len >= bytes {
+                break;
+            }
+            hand = id.index() + 1;
+            if self.is_written_early(id) {
+                let slot: &Slot = &self.slots[id.index()];
+                len += slot.counted_len() - Slot::LEN;
+                pages.push((slot.used(), id));
+            }
+        }
+        self.early_hand.store(hand, Ordering::Relaxed);
+        pages
     }
 
     /// Checks whether an early write takes the page with the `id`, if it changed.
@@ -1214,6 +1256,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pick_of_changed_pages_starts_where_the_last_window_ended() {
+        let mut table: PageTable = PageTable::default();
+        let leaves: Vec<PageId> = (0..6).map(|_| table.add(leaf(b"a"))).collect();
+        for expected in [leaves[0], leaves[2], leaves[4], leaves[0]] {
+            assert_eq!(table.changed_picks(1, 2), [expected]);
+        }
+        assert!(table.page(leaves[2]).is_ok());
+        assert_eq!(table.changed_picks(1, 4), [leaves[3]]);
+        assert_eq!(table.changed_picks(1, 2), [leaves[0]]);
+    }
+
+    #[test]
     fn a_new_page_is_used_at_the_time_it_is_added() {
         let mut table: PageTable = PageTable::default();
         let first: PageId = table.add(leaf(b"a"));
@@ -1308,36 +1362,59 @@ mod tests {
         assert!(table.is_placed());
     }
 
-    /// Gets the pages in memory that the `is_picked` function picks, least recently used first.
-    fn by_last_use(table: &PageTable, is_picked: impl Fn(&Slot) -> bool) -> Vec<PageId> {
-        let slots = table.slots.iter().enumerate();
-        let slots = slots.filter(|(_, slot)| slot.memory().is_some() && is_picked(slot));
-        let mut used: Vec<(u64, PageId)> = slots
-            .map(|(index, slot)| (slot.used(), PageId::new(index)))
-            .collect();
-        used.sort_unstable_by_key(|(used, id)| (*used, id.index()));
-        used.into_iter().map(|(_, id)| id).collect()
-    }
-
-    /// Gets the changed pages for the `excess` by a pass over every page.
-    fn changed_pages_by_pass(table: &PageTable, excess: usize) -> Vec<PageId> {
-        let is_in_memory = |child: &PageId| table.slots[child.index()].memory().is_some();
-        let is_written_early = |slot: &Slot| {
-            let is_taken: bool = match slot.page() {
-                Some(Page::Leaf(leaf)) => !leaf.entries().is_empty(),
-                Some(Page::Inner(inner)) => !inner.children().iter().any(is_in_memory),
-                None => false,
-            };
-            is_taken && slot.is_changed()
-        };
+    /// Gets the changed pages for the `excess` by a pass over every page, from a `window` of them.
+    ///
+    /// # Note
+    /// - It also gives where the next window starts.
+    fn changed_pages_by_pass(
+        table: &PageTable,
+        excess: usize,
+        window: usize,
+    ) -> (Vec<PageId>, usize) {
+        let (mut pages, hand): (Vec<(u64, PageId)>, usize) =
+            early_window_by_pass(table, excess.saturating_mul(PageTable::EARLY_PART), window);
+        pages.sort_unstable_by_key(|(used, id)| (*used, id.index()));
         let mut len: usize = 0;
-        let pages = by_last_use(table, is_written_early).into_iter();
-        let pages = pages.take_while(|id| {
+        let pages = pages.into_iter().take_while(|(_, id)| {
             let is_short: bool = len < excess;
             len += table.slots[id.index()].counted_len() - Slot::LEN;
             is_short
         });
-        pages.collect()
+        (pages.map(|(_, id)| id).collect(), hand)
+    }
+
+    /// Gets a window of changed pages as [PageTable::early_window] does, by a pass over each page.
+    ///
+    /// # Note
+    /// - It also gives where the next window starts.
+    fn early_window_by_pass(
+        table: &PageTable,
+        bytes: usize,
+        window: usize,
+    ) -> (Vec<(u64, PageId)>, usize) {
+        let is_in_memory = |child: &PageId| table.slots[child.index()].memory().is_some();
+        let is_written_early = |slot: &Slot| match slot.page() {
+            Some(Page::Leaf(leaf)) => !leaf.entries().is_empty(),
+            Some(Page::Inner(inner)) => !inner.children().iter().any(is_in_memory),
+            None => false,
+        };
+        let start: usize = table.early_hand.load(Ordering::Relaxed);
+        let ids = (start..table.slots.len()).chain(0..start);
+        let mut hand: usize = start;
+        let mut pages: Vec<(u64, PageId)> = Vec::default();
+        let mut len: usize = 0;
+        for index in ids.filter(|index| table.slots[*index].is_changed()) {
+            if pages.len() >= window && len >= bytes {
+                break;
+            }
+            hand = index + 1;
+            let slot: &Slot = &table.slots[index];
+            if is_written_early(slot) {
+                len += slot.counted_len() - Slot::LEN;
+                pages.push((slot.used(), PageId::new(index)));
+            }
+        }
+        (pages, hand)
     }
 
     /// Checks which of the slots of the `table` have a page in memory, without a use of it.
@@ -1508,12 +1585,13 @@ mod tests {
                 }
                 3 => {
                     let excess: usize = random.next_below(table.memory_len() + 2);
-                    let picked: Vec<PageId> = table.changed_pages(excess);
-                    assert_eq!(
-                        picked,
-                        changed_pages_by_pass(&table, excess),
-                        "round: {round}"
-                    );
+                    let window: usize = 1 + random.next_below(40);
+                    let (expected, hand): (Vec<PageId>, usize) =
+                        changed_pages_by_pass(&table, excess, window);
+                    let picked: Vec<PageId> = table.changed_picks(excess, window);
+                    assert_eq!(picked, expected, "round: {round}");
+                    let next: usize = table.early_hand.load(Ordering::Relaxed);
+                    assert_eq!(next, hand, "round: {round}");
                     leaves += picked.len();
                 }
                 4 => {

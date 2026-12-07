@@ -37,6 +37,13 @@ pub struct DiskStore {
 }
 
 impl DiskStore {
+    //! Constants
+
+    /// The number of bytes of pages that an early write encodes while the tree is locked, at most.
+    const EARLY_BYTES: usize = 1 << 20;
+}
+
+impl DiskStore {
     //! Construction
 
     /// Creates the [DiskStore] in a new file at the `path`, with the default options.
@@ -173,8 +180,14 @@ impl DiskStore {
         allocator: &mut BlockAllocator,
         store: &IndexStore<Tree>,
     ) -> Result<(), Error> {
-        let image: Option<TreeImage> = store.read().early_image(|count| allocator.alloc_run(count));
-        if let Some(image) = image {
+        let images: usize = store.read().early_images(Self::EARLY_BYTES);
+        for _ in 0..images {
+            let image: Option<TreeImage> = store
+                .read()
+                .early_image(Self::EARLY_BYTES, |count| allocator.alloc_run(count));
+            let Some(image) = image else {
+                break;
+            };
             image.write_pages(file).await?;
             store.write().save_early(image);
         }
@@ -441,27 +454,42 @@ impl DiskStore {
     ///
     /// # Note
     /// - It waits for no checkpoint. A checkpoint that is being written writes the pages.
+    /// - It writes them an image at a time. Each is small, so the tree is locked for a short time.
     /// - Once they're written, they can be dropped from memory. A crash leaves them unnamed.
     /// - A failed write leaves them in memory, for the next checkpoint to write.
     pub(super) async fn write_early(&self) {
-        if !self.store.read().is_over_cache() {
+        let images: usize = self.store.read().early_images(Self::EARLY_BYTES);
+        if images == 0 {
             return;
         }
         let Some(_turn) = self.checkpoints.try_turn() else {
             return;
         };
+        for _ in 0..images {
+            if !self.write_early_image().await {
+                return;
+            }
+        }
+    }
+
+    /// Writes an image of changed pages early, as [DiskStore::write_early] does.
+    ///
+    /// # Note
+    /// - It gives false if there was no page to write, or the write failed.
+    async fn write_early_image(&self) -> bool {
         let image: Option<TreeImage> = self
             .store
             .read()
-            .early_image(|count| self.log.alloc_run(count));
+            .early_image(Self::EARLY_BYTES, |count| self.log.alloc_run(count));
         let Some(image) = image else {
-            return;
+            return false;
         };
         let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
         let written: Result<(), Error> = image.write_pages(self.log.file()).await;
         if written.is_ok() {
             pending.save_early(image);
         }
+        written.is_ok()
     }
 
     /// Gets the log.

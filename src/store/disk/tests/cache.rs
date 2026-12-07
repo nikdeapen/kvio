@@ -251,6 +251,19 @@ fn early_writes_keep_the_file_bounded() {
 }
 
 #[test]
+fn a_commit_far_past_the_cache_is_written_early_in_parts() {
+    let file: FaultFile = FaultFile::new();
+    let options: DiskOptions = DiskOptions {
+        cache_bytes: 2 * 1024 * 1024,
+        ..DiskOptions::SMALL_CACHE
+    };
+    let store: DiskStore = create_with(&file, options);
+    let model: Model = set_keys(&store, 0..50_000, 1, Durability::Immediate);
+    assert_within(&store, options, "commit");
+    check_gets(&store.snapshot(), &model, "gets");
+}
+
+#[test]
 fn large_values_of_a_root_leaf_are_written_early() {
     let file: FaultFile = FaultFile::new();
     let store: DiskStore = create(&file);
