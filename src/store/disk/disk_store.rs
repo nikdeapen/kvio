@@ -284,15 +284,21 @@ impl DiskStore {
     ///
     /// # Note
     /// - Its pages take free blocks of the file. So does its map of the free blocks.
+    /// - The map is made once the tree is unlocked, so commits don't wait for it.
     fn image(&self, latest: u64) -> Option<TreeImage> {
+        let mut image: TreeImage = self.pages_image(latest)?;
+        let map: MapImage = self.log.map_image(image.freed());
+        image.add_map(map);
+        Some(image)
+    }
+
+    /// Makes an image of the changed pages without a map, as [DiskStore::image] does.
+    fn pages_image(&self, latest: u64) -> Option<TreeImage> {
         let tree: RwLockReadGuard<Tree> = self.store.read();
         if tree.version() == latest {
             return None;
         }
-        let mut image: TreeImage = tree.image(|count| self.log.alloc_run(count));
-        let map: MapImage = self.log.map_image(image.freed());
-        image.add_map(map);
-        Some(image)
+        Some(tree.image(|count| self.log.alloc_run(count)))
     }
 
     /// Writes the checkpoint of the `image` after the `latest` one.
