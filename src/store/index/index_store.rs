@@ -8,9 +8,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The committed entries of a store behind a lock, which its transactions share.
-#[derive(Debug, Default)]
+///
+/// # Note
+/// - The index's version is kept beside the lock as well, so a transaction begins without it.
+#[derive(Debug)]
 pub(crate) struct IndexStore<I> {
     index: RwLock<I>,
+
+    /// The version of the index, as of the last commit applied to it.
+    version: AtomicU64,
+
     recent: RecentWrites,
     savepoints: AtomicU64,
 }
@@ -24,10 +31,17 @@ impl<I: Index> IndexStore<I> {
     /// Creates the [IndexStore] of the `index`.
     pub(crate) fn new(index: I) -> Self {
         Self {
+            version: AtomicU64::new(index.version()),
             index: RwLock::new(index),
             recent: RecentWrites::default(),
             savepoints: AtomicU64::default(),
         }
+    }
+}
+
+impl<I: Index + Default> Default for IndexStore<I> {
+    fn default() -> Self {
+        Self::new(I::default())
     }
 }
 
@@ -54,8 +68,35 @@ impl<I: Index> IndexStore<I> {
     }
 
     /// Gets the sequence number of the last commit.
+    ///
+    /// # Note
+    /// - It takes no lock. A commit's number is here before the commit returns.
     pub(crate) fn sequence(&self) -> u64 {
-        self.read().version()
+        self.version.load(Ordering::Acquire)
+    }
+}
+
+impl<I: Index> IndexStore<I> {
+    //! Commits
+
+    /// Applies a commit at the `sequence` number to the `index`, and keeps its version beside it.
+    ///
+    /// # Note
+    /// - The `index` is the store's index, locked for writing.
+    /// - The commit deletes the `ranges`, then writes the `keys`.
+    ///
+    /// # Panics
+    /// - If the `sequence` isn't the one after the last commit.
+    /// - If a part that the commit needs is yet to be loaded. See [Index::missing].
+    pub(super) fn apply(
+        &self,
+        index: &mut I,
+        sequence: u64,
+        ranges: Vec<KeyRange>,
+        keys: KeyWrites,
+    ) {
+        index.apply(sequence, ranges, keys);
+        self.version.store(sequence, Ordering::Release);
     }
 }
 
@@ -174,7 +215,7 @@ impl<I: Index> IndexStore<I> {
             return Err(ReadStop::Missing(missing));
         }
         if let Some((ranges, keys)) = pending.take() {
-            index.apply(sequence, ranges, keys);
+            self.apply(&mut index, sequence, ranges, keys);
         }
         Ok(())
     }

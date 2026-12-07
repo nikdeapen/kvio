@@ -671,7 +671,7 @@ impl<I: Index> IndexTransaction<'_, I> {
         access.later = None;
         let written = || Self::written(&*index, &ranges, &keys);
         store.recent().add(written);
-        index.apply(sequence, ranges, keys);
+        store.apply(&mut index, sequence, ranges, keys);
         Ok(sequence)
     }
 

@@ -2,7 +2,7 @@
 
 ## Store
 
-- Let gets scale with threads, since each one takes the index's read lock and the lock of the recent writes, and changes the count of a value that every transaction shares.
+- Let gets scale with threads, since each one writes to the index's read lock, which every read shares.
 
 ## Disk Store
 
