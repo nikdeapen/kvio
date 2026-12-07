@@ -1,6 +1,6 @@
 use crate::disk::{
     BlockAllocator, BlockBuf, BlockFile, BlockId, LogPosition, LogRecord, LogSegment, MapImage,
-    Waiters,
+    MapStart, Waiters,
 };
 use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
@@ -400,15 +400,27 @@ impl<F: BlockFile> Log<F> {
     /// - The blocks of the log's segments are free in it.
     /// - Its blocks are free blocks of the file.
     /// - Save it once its checkpoint is on disk. See [Log::save_map].
+    /// - A new base is encoded while the allocator is unlocked, so a flush doesn't wait for it.
     ///
     /// # Panics
     /// - If one of the `freed` blocks isn't in use.
     pub(crate) fn map_image(&self, freed: &[BlockId]) -> MapImage {
+        match self.start_map(freed) {
+            MapStart::Part(image) => image,
+            MapStart::Base(mut base) => {
+                base.encode();
+                self.allocator().end_base(base)
+            }
+        }
+    }
+
+    /// Starts the image of the map that [Log::map_image] makes.
+    fn start_map(&self, freed: &[BlockId]) -> MapStart {
         let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
         let segments: Vec<BlockId> = self.state().segments.clone();
         let segments = segments.iter().map(|segment| LogSegment::run(*segment));
         let freed = freed.iter().map(|block| block.index()..block.index() + 1);
-        allocator.map_image(freed.chain(segments))
+        allocator.start_map(freed.chain(segments))
     }
 
     /// Saves the map of the last image made, once its checkpoint is on disk.

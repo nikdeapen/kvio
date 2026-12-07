@@ -1,4 +1,7 @@
-use crate::disk::{BlockChain, BlockChange, BlockId, BlockRuns, FreeMap, MapImage, MapParts};
+use crate::disk::{
+    BlockChain, BlockChange, BlockId, BlockRuns, FreeMap, MapBase, MapImage, MapParts, MapStart,
+};
+use std::mem;
 use std::ops::Range;
 
 /// The allocator of the blocks of a store's file.
@@ -8,6 +11,7 @@ use std::ops::Range;
 /// - The file grows when no free blocks fit.
 /// - No free block is right before the length. Freeing the blocks there shortens it instead.
 /// - It keeps the changes of its free blocks since the saved map, for the map's next part.
+/// - A new base of the map has the free blocks while it's encoded. Meanwhile the file grows.
 #[derive(Debug)]
 pub(crate) struct BlockAllocator {
     /// The block after the last block in use.
@@ -27,6 +31,9 @@ pub(crate) struct BlockAllocator {
 
     /// Where the map of the last image is, with the blocks that it frees, until it's saved.
     next: Option<(MapParts, Vec<BlockId>)>,
+
+    /// The runs freed while a new base of the map has the free blocks, if it has them.
+    frozen: Option<Vec<Range<u64>>>,
 }
 
 impl BlockAllocator {
@@ -44,6 +51,7 @@ impl BlockAllocator {
             unsaved: Vec::default(),
             map: MapParts::default(),
             next: None,
+            frozen: None,
         }
     }
 
@@ -111,10 +119,14 @@ impl BlockAllocator {
     ///
     /// # Note
     /// - They come from the lowest free run that has them. With no such run the file grows.
+    /// - The file grows as well while a new base of the map has the free blocks.
     ///
     /// # Panics
     /// - If the file can't grow.
     pub(crate) fn alloc_run(&mut self, count: u64) -> BlockId {
+        if self.frozen.is_some() {
+            return BlockId::new(self.grow(count));
+        }
         match self.free.take_run(count) {
             Some(first) => {
                 self.record(BlockChange::Taken(first..first + count));
@@ -138,9 +150,16 @@ impl BlockAllocator {
 
     /// Frees the blocks of the `run`.
     ///
+    /// # Note
+    /// - While a new base of the map has the free blocks, they're freed once it ends.
+    ///
     /// # Panics
     /// - If one of the blocks isn't in use.
     pub(crate) fn free_run(&mut self, run: Range<u64>) {
+        if let Some(frozen) = &mut self.frozen {
+            frozen.push(run);
+            return;
+        }
         debug_assert!(run.end <= self.len && !self.free.is_overlapping(&run));
 
         self.record(BlockChange::Freed(run.clone()));
@@ -180,6 +199,24 @@ impl BlockAllocator {
     /// # Panics
     /// - If a freed block is free now, or past the length.
     pub(crate) fn map_image(&mut self, freed: impl IntoIterator<Item = Range<u64>>) -> MapImage {
+        match self.start_map(freed) {
+            MapStart::Part(image) => image,
+            MapStart::Base(mut base) => {
+                base.encode();
+                self.end_base(base)
+            }
+        }
+    }
+
+    /// Starts the image of the map as [BlockAllocator::map_image] makes it.
+    ///
+    /// # Note
+    /// - It gives the image of a part, or a new base to encode, then to end.
+    /// - The base has the free blocks until it ends. See [BlockAllocator::end_base].
+    ///
+    /// # Panics
+    /// - If a freed block is free now, or past the length.
+    pub(crate) fn start_map(&mut self, freed: impl IntoIterator<Item = Range<u64>>) -> MapStart {
         self.unsaved.append(&mut self.changes);
         let mut runs: BlockRuns = BlockRuns::default();
         for run in freed {
@@ -189,22 +226,40 @@ impl BlockAllocator {
         }
         let len: usize = FreeMap::encoded_len(self.unsaved.len(), runs.len());
         match self.map.is_due(BlockChain::blocks_for(len)) {
-            true => self.base_image(runs),
-            false => self.part_image(runs),
+            true => MapStart::Base(self.start_base(runs)),
+            false => MapStart::Part(self.part_image(runs)),
         }
     }
 
-    /// Makes the image of a new base of the map, which frees the `freed` blocks.
+    /// Starts a new base of the map, which frees the `freed` blocks.
     ///
     /// # Note
     /// - It frees the blocks of the saved map as well.
-    fn base_image(&mut self, mut freed: BlockRuns) -> MapImage {
+    /// - It has the free blocks as they are now, so the blocks taken until it ends are past its length.
+    fn start_base(&mut self, mut freed: BlockRuns) -> MapBase {
         let old: Vec<BlockId> = self.map.blocks().collect();
         for block in &old {
             freed.insert(block.index()..block.index() + 1);
         }
-        let changes = self.free.runs().map(BlockChange::Freed);
-        let bytes: Vec<u8> = FreeMap::encode(None, self.len, changes, &freed);
+        self.frozen = Some(Vec::default());
+        MapBase::new(self.len, mem::take(&mut self.free), freed, old)
+    }
+
+    /// Ends the new `base` of the map, once it's encoded, and gives its image.
+    ///
+    /// # Note
+    /// - The free blocks come back from the base. Then the runs freed meanwhile are freed.
+    ///
+    /// # Panics
+    /// - If no base was started.
+    pub(crate) fn end_base(&mut self, base: MapBase) -> MapImage {
+        debug_assert!(self.frozen.is_some());
+
+        let (free, bytes, old): (BlockRuns, Vec<u8>, Vec<BlockId>) = base.into_parts();
+        self.free = free;
+        for run in self.frozen.take().unwrap_or_default() {
+            self.free_run(run);
+        }
         let parts: MapParts = MapParts::new(vec![self.alloc_chain(bytes.len())]);
         self.next = Some((parts.clone(), old));
         MapImage::new(parts, bytes)
@@ -381,6 +436,30 @@ mod tests {
         assert_eq!(found.len(), 1998);
         allocator.save_map();
         assert_eq!(allocator.map(), image.parts());
+    }
+
+    #[test]
+    fn a_base_is_of_the_free_blocks_as_they_were_when_it_started() {
+        let mut allocator: BlockAllocator = allocator_of(2000, |block| block % 3 == 0);
+        let free: Vec<Run> = allocator.free();
+        let freed: [Range<u64>; 2] = [4..6, 1999..2000];
+        let MapStart::Base(mut base) = allocator.start_map(freed.clone()) else {
+            panic!("the map isn't due for a base");
+        };
+        assert_eq!(allocator.alloc_run(2), BlockId::new(2000));
+        allocator.free_run(7..8);
+        assert_eq!((allocator.len(), allocator.free()), (2002, vec![]));
+        base.encode();
+        let image: MapImage = allocator.end_base(base);
+        assert_eq!(image.blocks(), [3, 6, 7].map(BlockId::new));
+        assert_eq!(
+            (allocator.len(), allocator.free()),
+            (2002, free[2..].to_vec())
+        );
+        let found: BlockAllocator = open(&image, &MemoryFile::new());
+        let saved: MapParts = MapParts::default();
+        let expected: (u64, Vec<Run>) = opened((2000, &free), &freed, &saved, image.parts());
+        assert_eq!((found.len(), found.free()), expected);
     }
 
     #[test]
