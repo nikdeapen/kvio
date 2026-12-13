@@ -478,6 +478,7 @@ impl<I: Index> IndexTransaction<'_, I> {
         }
         scan.sync_writes(access.writes_version);
         let index: IndexRead<I> = self.store.read();
+        let had_later: bool = access.later.is_some();
         let is_pinned: bool = self.validate_for(access, &*index, index.recent(), scan)?;
         let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = scan.position.rest(start, end, direction);
         let committed = index.range_at(start, end, direction, access.version);
@@ -487,6 +488,13 @@ impl<I: Index> IndexTransaction<'_, I> {
         let (writes, rest): (&Writes, usize) = (&access.writes, limit - offset);
         let merged: Merged<I::Missing> =
             Self::merge_range(committed, writes, (start, end), direction, rest, visit);
+        if !had_later
+            && merged.last.is_none()
+            && let Some(missing) = merged.missing
+        {
+            access.later = None;
+            return Err(ReadStop::Missing(missing));
+        }
         if let Some((start, end)) = merged.covered(start, end, direction) {
             access.reads.add_range(start, end);
         }
@@ -607,11 +615,19 @@ impl<I: Index> IndexTransaction<'_, I> {
             return Ok(());
         }
         let index: IndexRead<I> = self.store.read();
+        let had_later: bool = access.later.is_some();
         let is_pinned: bool = self.validate_for(access, &*index, index.recent(), read)?;
         let mut stored: Vec<(usize, I::Stored)> = Vec::default();
         let stop: Option<(usize, I::Missing)> =
             Self::read_keys(access, &*index, keys, values, start, &mut stored);
         let end: usize = stop.as_ref().map_or(keys.len(), |(end, _)| *end);
+        if !had_later
+            && end == 0
+            && let Some((_, missing)) = stop
+        {
+            access.later = None;
+            return Err(ReadStop::Missing(missing));
+        }
         read.position.advance(end - start, None);
         let is_read_later: bool = read.add(stored) || stop.is_some();
         if is_read_later && !is_pinned {
@@ -707,6 +723,9 @@ impl<I: Index> IndexTransaction<'_, I> {
     ) -> Result<u64, Error> {
         let (store, file): (&IndexStore<I>, &I::File) = (self.store, self.file);
         let mut access: AccessSet = self.access.into_inner().expect("transaction lock poisoned");
+        if access.conflicted {
+            return Err(Error::Conflict);
+        }
         if access.writes.is_empty() {
             return Ok(access.version);
         }
@@ -1154,5 +1173,18 @@ mod tests {
         assert_eq!(block_on(idle.get(b"z")), Err(Error::Conflict));
         assert_eq!(block_on(idle.set(b"z", b"1")), Ok(()));
         assert_eq!(commit(idle), Err(Error::Conflict));
+    }
+
+    #[test]
+    fn conflicted_transaction_with_empty_writes_still_fails_commit() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        let transaction: IndexTransaction<MemoryIndex> = begin(&store);
+        let savepoint: Savepoint = transaction.savepoint();
+        assert_eq!(block_on(transaction.get(b"a")), Ok(None));
+        assert_eq!(block_on(transaction.set(b"b", b"1")), Ok(()));
+        assert_eq!(transaction.rollback_to(savepoint), Ok(()));
+        write(&store, b"a", Some(b"1"));
+        assert_eq!(block_on(transaction.get(b"c")), Err(Error::Conflict));
+        assert_eq!(commit(transaction), Err(Error::Conflict));
     }
 }
