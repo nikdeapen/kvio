@@ -3,7 +3,7 @@ use std::cell::UnsafeCell;
 use std::fmt::{Debug, Formatter};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 /// The number of reader lock shards.
 const SHARDS: usize = 64;
@@ -61,6 +61,7 @@ pub(super) struct ShardedWriteGuard<'a, T> {
     _guards: [Option<RwLockWriteGuard<'a, ()>>; SHARDS],
     _writer: MutexGuard<'a, ()>,
     poisoned: &'a AtomicBool,
+    panicking: bool,
     value: *mut T,
 }
 
@@ -85,7 +86,7 @@ impl<T> DerefMut for ShardedWriteGuard<'_, T> {
 
 impl<T> Drop for ShardedWriteGuard<'_, T> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if !self.panicking && std::thread::panicking() {
             self.poisoned.store(true, Ordering::Release);
         }
     }
@@ -155,6 +156,7 @@ impl<T> ShardedRwLock<T> {
             _guards: guards,
             _writer: writer,
             poisoned: &self.poisoned,
+            panicking: std::thread::panicking(),
             value: self.value.get(),
         })
     }
@@ -176,7 +178,10 @@ impl<T: Debug> Debug for ShardedRwLock<T> {
                         debug.field("data", unsafe { &*self.value.get() });
                     }
                 }
-                Err(_) => {
+                Err(TryLockError::Poisoned(_)) => {
+                    debug.field("data", &"<poisoned>");
+                }
+                Err(TryLockError::WouldBlock) => {
                     debug.field("data", &"<locked>");
                 }
             }
@@ -250,5 +255,28 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn clean_write_during_unrelated_unwind_does_not_poison_lock() {
+        struct WriteOnDrop<'a>(&'a ShardedRwLock<u64>);
+
+        impl Drop for WriteOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(mut guard) = self.0.try_write() {
+                    *guard += 1;
+                }
+            }
+        }
+
+        let lock: ShardedRwLock<u64> = ShardedRwLock::new(10);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _cleanup: WriteOnDrop<'_> = WriteOnDrop(&lock);
+            panic!("unrelated outer panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*lock.read(), 11);
+        *lock.write() = 20;
+        assert_eq!(*lock.read(), 20);
     }
 }

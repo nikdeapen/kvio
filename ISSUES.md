@@ -2,7 +2,6 @@
 
 ## Store
 
-- Capture thread panicking state in `ShardedWriteGuard` so clean writes during unwind do not poison a healthy index, and report poisoned shards accurately in `Debug`.
 - Stop `HeldUses::drop` from calling `Tree::trim` when `PageTable::holds` is poisoned.
 - Reject empty-write commits on already-conflicted transactions and release `access.later` on first-read missing-page failures in `scan_on` and `read_many_on`.
 
