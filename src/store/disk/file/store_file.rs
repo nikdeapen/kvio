@@ -14,6 +14,17 @@ pub(crate) enum StoreFile {
     Fault(FaultFile),
 }
 
+impl StoreFile {
+    /// Waits asynchronously until all in-flight background operations finish.
+    pub(crate) async fn drain(&self) {
+        match self {
+            Self::Std(file) => file.drain().await,
+            #[cfg(test)]
+            Self::Fault(_) => {}
+        }
+    }
+}
+
 impl BlockFile for StoreFile {
     async fn blocks(&self) -> Result<u64, Error> {
         match self {

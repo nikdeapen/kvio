@@ -592,16 +592,33 @@ impl DiskStore {
     /// - The error that failed the store, unless every commit was durable before it failed.
     /// - An I/O error if the checkpoint can't be written.
     pub async fn close(self) -> Result<(), Error> {
-        self.log.sync().await?;
+        let result: Result<(), Error> = self.log.sync().await;
         let (latest, next_number): (StoreHeader, u64) = self.checkpoints.into_parts();
         let (file, mut allocator, segments) = self.log.into_parts();
-        if self.store.sequence() == latest.sequence && next_number == latest.number + 1 {
-            return Self::truncate_free(&file, &allocator).await;
-        }
-        let _: StoreHeader =
-            Self::write_checkpoint(&file, &mut allocator, &self.store, next_number, &segments)
-                .await?;
-        Self::free(&file, &mut allocator, &segments).await
+        let closed: Result<(), Error> = match result {
+            Err(error) => Err(error),
+            Ok(())
+                if self.store.sequence() == latest.sequence && next_number == latest.number + 1 =>
+            {
+                Self::truncate_free(&file, &allocator).await
+            }
+            Ok(()) => {
+                match Self::write_checkpoint(
+                    &file,
+                    &mut allocator,
+                    &self.store,
+                    next_number,
+                    &segments,
+                )
+                .await
+                {
+                    Ok(_) => Self::free(&file, &mut allocator, &segments).await,
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        file.drain().await;
+        closed
     }
 }
 
