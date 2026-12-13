@@ -11,7 +11,6 @@
 - Return the assigned sequence number from `Store::set_stamped`, or avoid discarding it on single-operation stamped writes.
 - Prevent cross-store `Savepoint` ID collisions, since `Savepoint::new` is public and each store starts its savepoint IDs at zero.
 - Treat `(Bound::Unbounded, Bound::Excluded(b""))` as empty in `Bounds::is_empty`, since no key is below the empty slice.
-- Respect write order when `set_stamped` is followed by a single-key `set` or `delete` on the same key in the same transaction.
 - Prevent torn intra-transaction views when concurrent tasks share a `Transaction` across async page loads.
 - Bound `LaterWrites` memory growth under idle readers, clear `access.later` on `Error::Conflict`, and avoid attaching it when `get_many` hits only uncommitted writes.
 - Pre-validate `LaterWrites` before taking the index's write lock in `try_commit`, and reduce work done under the exclusive write lock during `delete_range` and logging.

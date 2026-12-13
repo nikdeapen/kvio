@@ -1,8 +1,8 @@
 use crate::store::suite::block_on;
 use crate::transact::Transaction;
 use crate::{
-    CountRange, DeleteRange, Direction, Error, Get, KeyValue, Scan, Set, SetStamped, Snapshot,
-    Store,
+    CountRange, Delete, DeleteRange, Direction, Error, Get, KeyValue, Scan, Set, SetStamped,
+    Snapshot, Store,
 };
 use std::ops::Bound;
 
@@ -147,4 +147,43 @@ pub(crate) fn on_the_store<S: Store>(store: &S) {
     let sequence: u64 = store.snapshot().sequence();
     let expected: Vec<KeyValue> = vec![(stamped(b"log/", sequence, b""), b"value".to_vec())];
     assert_eq!(scan_log(store), Ok(expected));
+}
+
+pub(crate) fn set_and_delete_after_overwrite_it<S: Store>(store: &S) {
+    let next: u64 = store.sequence() + 1;
+    let key: Vec<u8> = stamped(b"log/", next, b"");
+    let transaction: S::Transaction<'_> = store.begin();
+    assert_eq!(
+        block_on(transaction.set_stamped(b"log/", b"", b"first")),
+        Ok(())
+    );
+    assert_eq!(block_on(transaction.delete(&key)), Ok(()));
+    assert_eq!(block_on(transaction.commit()), Ok(next));
+    assert_eq!(block_on(store.get(&key)), Ok(None));
+
+    let next: u64 = store.sequence() + 1;
+    let key: Vec<u8> = stamped(b"log/", next, b"");
+    let transaction: S::Transaction<'_> = store.begin();
+    assert_eq!(
+        block_on(transaction.set_stamped(b"log/", b"", b"first")),
+        Ok(())
+    );
+    assert_eq!(block_on(transaction.set(&key, b"second")), Ok(()));
+    assert_eq!(block_on(transaction.commit()), Ok(next));
+    assert_eq!(block_on(store.get(&key)), Ok(Some(b"second".to_vec())));
+
+    let next: u64 = store.sequence() + 1;
+    let key: Vec<u8> = stamped(b"log/", next, b"");
+    let transaction: S::Transaction<'_> = store.begin();
+    assert_eq!(
+        block_on(transaction.set_stamped(b"log/", b"", b"first")),
+        Ok(())
+    );
+    assert_eq!(block_on(transaction.delete(&key)), Ok(()));
+    assert_eq!(
+        block_on(transaction.set_stamped(b"log/", b"", b"third")),
+        Ok(())
+    );
+    assert_eq!(block_on(transaction.commit()), Ok(next));
+    assert_eq!(block_on(store.get(&key)), Ok(Some(b"third".to_vec())));
 }

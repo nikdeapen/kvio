@@ -18,6 +18,9 @@ pub(super) struct Writes {
     keys: KeyWrites,
     ranges: Vec<KeyRange>,
     stamped: Vec<StampedWrite>,
+
+    /// The number of stamped writes that came before the last single-key write to each key.
+    after_stamped: BTreeMap<Vec<u8>, usize>,
 }
 
 /// The set of a key that holds the sequence number of the commit.
@@ -37,6 +40,9 @@ impl Writes {
     /// Adds the set of the `key` to the `value`.
     pub(super) fn add_set(&mut self, key: &[u8], value: &[u8]) {
         self.keys.insert(key.to_vec(), Some(value.to_vec()));
+        if !self.stamped.is_empty() {
+            self.after_stamped.insert(key.to_vec(), self.stamped.len());
+        }
     }
 
     /// Adds the set of a stamped key to the `value`.
@@ -55,6 +61,9 @@ impl Writes {
     /// Adds the delete of the `key`.
     pub(super) fn add_delete(&mut self, key: &[u8]) {
         self.keys.insert(key.to_vec(), None);
+        if !self.stamped.is_empty() {
+            self.after_stamped.insert(key.to_vec(), self.stamped.len());
+        }
     }
 
     /// Adds the delete of the range between the `start` and the `end`.
@@ -67,6 +76,7 @@ impl Writes {
         let older: Vec<Vec<u8>> = self.range(start, end).map(|(key, _)| key.clone()).collect();
         for key in older {
             self.keys.remove(&key);
+            self.after_stamped.remove(&key);
         }
         self.ranges
             .push((start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec)));
@@ -141,14 +151,18 @@ impl Writes {
     ///
     /// # Note
     /// - The ranges are deleted first, then the keys are written.
-    /// - A stamped key is left out if a range that was deleted after it holds it.
+    /// - A stamped key is left out if a range or single-key write after it overrides it.
     pub(super) fn into_parts(mut self, sequence: u64) -> (Vec<KeyRange>, KeyWrites) {
-        for stamped in self.stamped {
+        for (index, stamped) in self.stamped.into_iter().enumerate() {
             let key: Vec<u8> = stamped.key(sequence);
             let is_deleted: bool = self.ranges[stamped.ranges..]
                 .iter()
                 .any(|range| Self::is_in_range(range, &key));
-            if !is_deleted {
+            let is_overwritten: bool = self
+                .after_stamped
+                .get(&key)
+                .is_some_and(|after| *after > index);
+            if !is_deleted && !is_overwritten {
                 self.keys.insert(key, Some(stamped.value));
             }
         }

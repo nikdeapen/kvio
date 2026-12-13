@@ -196,6 +196,7 @@ macro_rules! store_suite {
             delete_range_before_keeps_it,
             conflicts_with_scan,
             on_the_store,
+            set_and_delete_after_overwrite_it,
         );
         $crate::store::suite::store_suite!(
             @topic $new; savepoints;
