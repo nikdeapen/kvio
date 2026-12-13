@@ -90,6 +90,9 @@ impl BlockFile for StdFile {
     }
 
     async fn sync(&self) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        self.file.sync_all()?;
+        #[cfg(not(target_os = "macos"))]
         self.file.sync_data()?;
         Ok(())
     }
