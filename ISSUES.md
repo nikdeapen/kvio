@@ -3,7 +3,6 @@
 ## Store
 
 - Let gets scale with threads, since each one writes to the index's read lock, which every read shares.
-- Prevent torn intra-transaction views when concurrent tasks share a `Transaction` across async page loads.
 - Bound `LaterWrites` memory growth under long-lived idle readers.
 - Handle poisoned locks instead of silently continuing with `PoisonError::into_inner` after a panic during a mutation.
 

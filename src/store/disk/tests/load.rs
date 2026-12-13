@@ -634,3 +634,94 @@ fn a_stamped_key_reads_its_leaf() {
     );
     assert_eq!(block_on(store.count_range(after.0, after.1)), Ok(1));
 }
+
+#[test]
+fn a_scan_in_pieces_restarts_when_transaction_writes_change() {
+    let file: FaultFile = FaultFile::new();
+    let mut model: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+    let store: DiskStore = open(&file);
+    let transaction: DiskTransaction = store.begin();
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+    let scan = transaction.scan(start, end, Direction::Forward, usize::MAX);
+    let write_both = || {
+        assert_eq!(block_on(transaction.set(&key(0), b"new")), Ok(()));
+        assert_eq!(block_on(transaction.set(&key(5980), b"new")), Ok(()));
+    };
+    let found: Result<Vec<KeyValue>, Error> =
+        read_around_commit(&file, &store, 3000, scan, write_both);
+    model.insert(key(0), b"new".to_vec());
+    model.insert(key(5980), b"new".to_vec());
+    assert_eq!(found, Ok(model.into_iter().collect()));
+    assert!(!store.tree().is_pinned());
+}
+
+#[test]
+fn a_scan_in_pieces_restarts_after_delete_range_or_rollback() {
+    let file: FaultFile = FaultFile::new();
+    let _: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+    let store: DiskStore = open(&file);
+    let transaction: DiskTransaction = store.begin();
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+    let count = transaction.count_range(start, end);
+    let delete_all = || {
+        assert_eq!(block_on(transaction.delete_range(start, end)), Ok(()));
+    };
+    let found: Result<u64, Error> = read_around_commit(&file, &store, 3000, count, delete_all);
+    assert_eq!(found, Ok(0));
+
+    let file: FaultFile = FaultFile::new();
+    let model: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+    let store: DiskStore = open(&file);
+    let transaction: DiskTransaction = store.begin();
+    let savepoint = block_on(transaction.savepoint()).unwrap();
+    assert_eq!(block_on(transaction.set(&key(0), b"temp")), Ok(()));
+    assert_eq!(block_on(transaction.set(&key(5980), b"temp")), Ok(()));
+    let scan = transaction.scan(start, end, Direction::Forward, usize::MAX);
+    let rollback = || {
+        assert_eq!(block_on(transaction.rollback_to(savepoint)), Ok(()));
+    };
+    let found: Result<Vec<KeyValue>, Error> =
+        read_around_commit(&file, &store, 3000, scan, rollback);
+    assert_eq!(found, Ok(model.into_iter().collect()));
+    assert!(!store.tree().is_pinned());
+}
+
+#[test]
+fn a_get_many_in_pieces_restarts_when_transaction_writes_change() {
+    let file: FaultFile = FaultFile::new();
+    let _: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+    let store: DiskStore = open(&file);
+    let transaction: DiskTransaction = store.begin();
+    let (first, second): (Vec<u8>, Vec<u8>) = (key(0), key(3000));
+    let keys: [&[u8]; 2] = [&first, &second];
+    let read = transaction.get_many(&keys);
+    let write_both = || {
+        assert_eq!(block_on(transaction.set(&first, b"new")), Ok(()));
+        assert_eq!(block_on(transaction.set(&second, b"new")), Ok(()));
+    };
+    let found: Result<Vec<Option<Vec<u8>>>, Error> =
+        read_around_commit(&file, &store, 3000, read, write_both);
+    assert_eq!(
+        found,
+        Ok(vec![Some(b"new".to_vec()), Some(b"new".to_vec())])
+    );
+    assert!(!store.tree().is_pinned());
+}
+
+#[test]
+fn a_scan_in_pieces_fails_after_a_concurrent_conflict_in_the_same_transaction() {
+    let file: FaultFile = FaultFile::new();
+    let _: Model = create_closed(&file, (0..3000).map(|number| number * 2));
+    let store: DiskStore = open(&file);
+    let transaction: DiskTransaction = store.begin();
+    let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
+    let scan = transaction.scan(start, end, Direction::Forward, usize::MAX);
+    let conflict = || {
+        write(&store, 0, Some(b"ext"));
+        assert_eq!(block_on(transaction.get(&key(2))), Err(Error::Conflict));
+    };
+    let found: Result<Vec<KeyValue>, Error> =
+        read_around_commit(&file, &store, 3000, scan, conflict);
+    assert_eq!(found, Err(Error::Conflict));
+    assert!(!store.tree().is_pinned());
+}

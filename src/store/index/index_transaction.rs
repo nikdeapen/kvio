@@ -41,6 +41,9 @@ struct AccessSet {
     reads: Reads,
     writes: Writes,
 
+    /// Incremented on each mutation to `writes`, so in-flight reads restart instead of tearing.
+    writes_version: u64,
+
     /// Each savepoint with the undo mark in `writes` when it was made, oldest first.
     savepoints: Vec<(Savepoint, usize)>,
 }
@@ -62,6 +65,9 @@ struct ReadState<'a, I: Index> {
     /// # Note
     /// - They keep what it reads on as of the last one, and the stored values in the file.
     pins: Vec<PinnedVersion<'a, I>>,
+
+    /// The transaction's `writes_version` when the read started, if it has started.
+    writes_version: Option<u64>,
 }
 
 /// What a merge of the committed entries and the written keys gave.
@@ -179,6 +185,9 @@ impl<I: Index> IndexTransaction<'_, I> {
         buffer: Option<&mut Vec<u8>>,
     ) -> Result<ValueRead<PinnedValue<'_, I>>, ReadStop<I::Missing>> {
         let mut access: MutexGuard<AccessSet> = self.access();
+        if access.conflicted {
+            return Err(ReadStop::Failed(Error::Conflict));
+        }
         if let Some(value) = access.writes.get(key) {
             let value: Option<IndexValue<Infallible>> =
                 value.map(|value| IndexValue::Bytes(value.as_slice()));
@@ -215,12 +224,28 @@ impl<'a, I: Index> ReadState<'a, I> {
             position: ScanPosition::default(),
             stored: values.then(Vec::default),
             pins: Vec::default(),
+            writes_version: None,
         }
     }
 }
 
 impl<'a, I: Index> ReadState<'a, I> {
     //! Versions
+
+    /// Resets the read if the transaction's writes changed since the read started.
+    fn sync_writes(&mut self, writes_version: u64) {
+        if self
+            .writes_version
+            .is_some_and(|seen| seen != writes_version)
+        {
+            self.position = ScanPosition::default();
+            if let Some(stored) = &mut self.stored {
+                stored.clear();
+            }
+            self.pins.clear();
+        }
+        self.writes_version = Some(writes_version);
+    }
 
     /// Checks whether the read pinned the `version` last, so it reads on as of it.
     fn is_pinned_at(&self, version: u64) -> bool {
@@ -448,6 +473,10 @@ impl<I: Index> IndexTransaction<'_, I> {
     ) -> Result<(), ReadStop<I::Missing>> {
         let mut guard: MutexGuard<AccessSet> = self.access();
         let access: &mut AccessSet = &mut guard;
+        if access.conflicted {
+            return Err(ReadStop::Failed(Error::Conflict));
+        }
+        scan.sync_writes(access.writes_version);
         let index: IndexRead<I> = self.store.read();
         let is_pinned: bool = self.validate_for(access, &*index, index.recent(), scan)?;
         let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = scan.position.rest(start, end, direction);
@@ -487,6 +516,9 @@ impl<I: Index> IndexTransaction<'_, I> {
         recent: &RecentWrites,
         read: &ReadState<'_, I>,
     ) -> Result<bool, Error> {
+        if access.conflicted {
+            return Err(Error::Conflict);
+        }
         let is_pinned: bool = read.is_pinned_at(access.version);
         if !is_pinned {
             Self::validate(access, index, recent)?;
@@ -554,6 +586,10 @@ impl<I: Index> IndexTransaction<'_, I> {
     ) -> Result<(), ReadStop<I::Missing>> {
         let mut guard: MutexGuard<AccessSet> = self.access();
         let access: &mut AccessSet = &mut guard;
+        if access.conflicted {
+            return Err(ReadStop::Failed(Error::Conflict));
+        }
+        read.sync_writes(access.writes_version);
         let start: usize = read.position.count();
         if keys[start..]
             .iter()
@@ -784,7 +820,9 @@ impl<I: Index> Exists for IndexTransaction<'_, I> {
 
 impl<I: Index> Set for IndexTransaction<'_, I> {
     async fn set(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
-        self.access().writes.add_set(key, value);
+        let mut access: MutexGuard<AccessSet> = self.access();
+        access.writes.add_set(key, value);
+        access.writes_version += 1;
         Ok(())
     }
 }
@@ -800,7 +838,9 @@ impl<I: Index> SetStamped for IndexTransaction<'_, I> {
 
 impl<I: Index> Delete for IndexTransaction<'_, I> {
     async fn delete(&self, key: &[u8]) -> Result<(), Error> {
-        self.access().writes.add_delete(key);
+        let mut access: MutexGuard<AccessSet> = self.access();
+        access.writes.add_delete(key);
+        access.writes_version += 1;
         Ok(())
     }
 }
@@ -808,7 +848,9 @@ impl<I: Index> Delete for IndexTransaction<'_, I> {
 impl<I: Index> DeleteRange for IndexTransaction<'_, I> {
     async fn delete_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<(), Error> {
         if !Bounds::is_empty(start, end) {
-            self.access().writes.add_delete_range(start, end);
+            let mut access: MutexGuard<AccessSet> = self.access();
+            access.writes.add_delete_range(start, end);
+            access.writes_version += 1;
         }
         Ok(())
     }
@@ -908,6 +950,7 @@ impl<I: Index> IndexTransaction<'_, I> {
         let mark: usize = access.savepoints[index].1;
         access.savepoints.truncate(index + 1);
         access.writes.rollback(mark);
+        access.writes_version += 1;
         Ok(())
     }
 }
