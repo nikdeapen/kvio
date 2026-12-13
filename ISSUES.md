@@ -29,7 +29,6 @@
 - Validate extreme `DiskOptions` values such as `cache_bytes == 0` and `checkpoint_log_bytes == 0`.
 - Revisit the dropped-checkpoint header overwrite assumption in `StoreHeader` before backing `BlockFile` with truly asynchronous I/O.
 - Leave `DiskSnapshot` output buffers unmodified if a stored large-value read fails partway through `get_many_into` or `scan_into`.
-- Deduplicate `PageTable::resized`, avoid the duplicate `encoded_len` walk in `Tree::balance`, and optimize `Tree::delete_range` so it doesn't clone all keys and descend the tree once per key.
 
 ## Tests
 

@@ -102,10 +102,16 @@ impl Page {
     /// - The `added` key is of the entry that a write just added to a leaf, if one did.
     /// - A leaf is cut at an added entry that was written in key order. See [Page::ordered_cuts].
     /// - So is one with an added entry written in reverse key order. See [Page::reverse_cuts].
+    #[cfg(test)]
     pub(crate) fn cuts(&self, added: Option<&[u8]>) -> Vec<usize> {
         if self.encoded_len() <= Self::MAX_LEN {
             return Vec::default();
         }
+        self.cuts_over_max(added)
+    }
+
+    /// Gets where to split a page that is known to exceed [Page::MAX_LEN].
+    pub(crate) fn cuts_over_max(&self, added: Option<&[u8]>) -> Vec<usize> {
         match self {
             Self::Leaf(leaf) => Self::leaf_cuts(leaf, added),
             Self::Inner(inner) => Self::inner_cuts(&inner.child_lens()),

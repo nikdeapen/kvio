@@ -119,6 +119,9 @@ struct InMemory {
 
     /// The time the page was last used.
     used: AtomicU64,
+
+    /// Whether the page is queued in [PageTable::resized].
+    resized: bool,
 }
 
 impl Slot {
@@ -209,6 +212,7 @@ impl InMemory {
             blocks,
             changed: time,
             used: AtomicU64::new(used),
+            resized: false,
         }
     }
 }
@@ -302,9 +306,12 @@ impl PageTable {
     /// # Panics
     /// - If the table never had a page with the `id`.
     pub(crate) fn page_mut(&mut self, id: PageId) -> Option<&mut Page> {
-        self.resized.push(id);
-        let memory: Option<&mut InMemory> = self.slots[id.index()].memory_mut();
-        memory.map(|memory| &mut memory.page)
+        let memory: &mut InMemory = self.slots[id.index()].memory_mut()?;
+        if !memory.resized {
+            memory.resized = true;
+            self.resized.push(id);
+        }
+        Some(&mut memory.page)
     }
 
     /// Checks whether the `missing` page is still yet to be read, in the same place in the file.
@@ -545,6 +552,7 @@ impl PageTable {
     pub(crate) fn count_lens(&mut self) {
         for id in mem::take(&mut self.resized) {
             if let Some(memory) = self.slots[id.index()].memory_mut() {
+                memory.resized = false;
                 let len: usize = InMemory::LEN + memory.page.memory_len();
                 self.memory_len = self.memory_len - memory.len + len;
                 memory.len = len;
@@ -1651,5 +1659,19 @@ mod tests {
         assert!(!table.is_early_stuck());
         assert_eq!(table.changed_pages(1024), [empty]);
         assert!(!table.is_early_stuck());
+    }
+
+    #[test]
+    fn page_mut_deduplicates_resized() {
+        let mut table: PageTable = PageTable::default();
+        let id: PageId = table.add(Page::Leaf(LeafPage::default()));
+        for _ in 0..10 {
+            let _ = table.page_mut(id);
+        }
+        assert_eq!(table.resized.len(), 1);
+        table.count_lens();
+        assert!(table.resized.is_empty());
+        let _ = table.page_mut(id);
+        assert_eq!(table.resized.len(), 1);
     }
 }

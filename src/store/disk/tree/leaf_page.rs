@@ -1,4 +1,5 @@
 use crate::disk::{BlockId, InnerPage, LeafEntry, NewRun, Page, ValueRun};
+use std::ops::Bound;
 
 /// A page of a [Tree](crate::disk::Tree) that holds entries, in key order.
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
@@ -136,6 +137,69 @@ impl LeafPage {
             (Err(_), None) => return false,
         }
         true
+    }
+
+    /// Deletes the live entries between the `start` and the `end`, at the `version`.
+    ///
+    /// # Note
+    /// - The versions that no read from the `horizon` on can see are dropped.
+    /// - The blocks of the dropped runs go to the `retired` blocks.
+    /// - Keys that still have stale versions go to `stale` with their prune horizon.
+    /// - It gives a key that belonged to this leaf if the page changed, for balancing.
+    pub(crate) fn delete_range(
+        &mut self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        version: u64,
+        horizon: u64,
+        retired: &mut Vec<BlockId>,
+        stale: &mut Vec<(u64, Vec<u8>)>,
+    ) -> Option<Vec<u8>> {
+        let first: usize = match start {
+            Bound::Unbounded => 0,
+            Bound::Included(key) => self
+                .entries
+                .partition_point(|entry| entry.key.as_slice() < key),
+            Bound::Excluded(key) => self
+                .entries
+                .partition_point(|entry| entry.key.as_slice() <= key),
+        };
+        let last: usize = match end {
+            Bound::Unbounded => self.entries.len(),
+            Bound::Included(key) => self
+                .entries
+                .partition_point(|entry| entry.key.as_slice() <= key),
+            Bound::Excluded(key) => self
+                .entries
+                .partition_point(|entry| entry.key.as_slice() < key),
+        };
+        if first >= last {
+            return None;
+        }
+        let mut changed: Option<Vec<u8>> = None;
+        let mut write: usize = first;
+        for read in first..last {
+            let entry: &mut LeafEntry = &mut self.entries[read];
+            if entry.at(version).is_some() {
+                if changed.is_none() {
+                    changed = Some(entry.key.clone());
+                }
+                entry.write(version, None, horizon, retired);
+                if let Some(prune_at) = entry.stale_version() {
+                    stale.push((prune_at, entry.key.clone()));
+                }
+            }
+            if !self.entries[read].is_empty() {
+                if write != read {
+                    self.entries.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        if write < last {
+            self.entries.drain(write..last);
+        }
+        changed
     }
 
     /// Drops the versions of the `key` that no read from the `horizon` on can see.

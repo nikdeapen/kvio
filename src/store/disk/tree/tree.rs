@@ -3,7 +3,7 @@ use crate::disk::{
     MissingPage, Page, PageId, PageImage, PageTable, StoreFile, TreeImage, TreeRange, ValueImage,
     ValueRun,
 };
-use crate::{Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
+use crate::{Bounds, Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::mem;
@@ -103,6 +103,13 @@ impl Default for Tree {
     }
 }
 
+/// The path down to a leaf during a range delete, with the first key of the next leaf.
+struct RangeLeaf {
+    steps: Vec<Step>,
+    id: PageId,
+    next: Option<Vec<u8>>,
+}
+
 impl Tree {
     //! Search
 
@@ -148,6 +155,29 @@ impl Tree {
             id = inner.children()[index];
         }
         Ok((steps, id))
+    }
+
+    /// Gets the steps down to the first leaf at or after `start`, the leaf, and the next leaf's key.
+    fn range_path(&self, start: Bound<&[u8]>) -> Result<RangeLeaf, MissingPage> {
+        let mut steps: Vec<Step> = Vec::default();
+        let mut id: PageId = self.root;
+        let mut next: Option<&[u8]> = None;
+        while let Page::Inner(inner) = self.pages.page(id)? {
+            let index: usize = match start {
+                Bound::Unbounded => 0,
+                Bound::Included(key) | Bound::Excluded(key) => inner.child_index(key),
+            };
+            if let Some(separator) = inner.keys().get(index) {
+                next = Some(separator.as_slice());
+            }
+            steps.push(Step { page: id, index });
+            id = inner.children()[index];
+        }
+        Ok(RangeLeaf {
+            steps,
+            id,
+            next: next.map(<[u8]>::to_vec),
+        })
     }
 }
 
@@ -408,13 +438,38 @@ impl Tree {
     /// # Note
     /// - The versions of the keys that no read from the `horizon` on can see are dropped.
     fn delete_range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>, horizon: u64) {
-        let keys: Vec<Vec<u8>> = self
-            .range(start, end, Direction::Forward)
-            .map_while(Result::ok)
-            .map(|(key, _)| key.to_vec())
-            .collect();
-        for key in keys {
-            self.write(&key, None, horizon);
+        if Bounds::is_empty(start, end) {
+            return;
+        }
+        let version: u64 = self.version;
+        let mut cursor: Bound<Vec<u8>> = start.map(<[u8]>::to_vec);
+        let mut retired: Vec<BlockId> = Vec::default();
+        let mut stale: Vec<(u64, Vec<u8>)> = Vec::default();
+        loop {
+            let current: Bound<&[u8]> = cursor.as_ref().map(Vec::as_slice);
+            let Ok(leaf) = self.range_path(current) else {
+                return;
+            };
+            let changed: Option<Vec<u8>> = match self.pages.page_mut(leaf.id) {
+                Some(Page::Leaf(page)) => {
+                    page.delete_range(current, end, version, horizon, &mut retired, &mut stale)
+                }
+                _ => None,
+            };
+            self.pages.retire(mem::take(&mut retired));
+            for (prune_at, key) in stale.drain(..) {
+                self.queue_stale(prune_at, &key);
+            }
+            if let Some(key) = changed {
+                self.touch(&leaf.steps, leaf.id);
+                self.balance(leaf.steps, leaf.id, &key, false);
+            }
+            match leaf.next {
+                Some(key) if !Bounds::is_empty(Bound::Included(key.as_slice()), end) => {
+                    cursor = Bound::Included(key);
+                }
+                _ => return,
+            }
         }
     }
 
@@ -491,12 +546,15 @@ impl Tree {
         let Ok(page) = self.pages.page(id) else {
             return;
         };
-        let cuts: Vec<usize> = page.cuts(added.then_some(key));
-        if !cuts.is_empty() {
-            self.split(steps, id, &cuts, key, added);
+        let len: usize = page.encoded_len();
+        if len > Page::MAX_LEN {
+            let cuts: Vec<usize> = page.cuts_over_max(added.then_some(key));
+            if !cuts.is_empty() {
+                self.split(steps, id, &cuts, key, added);
+            }
         } else if steps.is_empty() {
             self.shrink_root();
-        } else if page.encoded_len() < Page::MIN_LEN {
+        } else if len < Page::MIN_LEN {
             self.merge(steps, key, added);
         }
     }
