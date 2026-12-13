@@ -16,9 +16,14 @@ impl Waiters {
         }
     }
 
-    /// Wakes every waiter, and removes them.
-    pub(crate) fn wake_all(&mut self) {
-        for waker in self.wakers.drain(..) {
+    /// Takes every waiter, to wake them once the lock is dropped.
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    /// Wakes every waiter.
+    pub(crate) fn wake_all(self) {
+        for waker in self.wakers {
             waker.wake();
         }
     }
@@ -39,7 +44,7 @@ mod tests {
             waiters.add_waker(waker);
         }
         assert_eq!(waiters.wakers.len(), 2);
-        waiters.wake_all();
+        waiters.take().wake_all();
         assert!(flags.iter().all(|flag| flag.is_woken()));
         assert!(waiters.wakers.is_empty());
     }

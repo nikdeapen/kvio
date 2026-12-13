@@ -129,9 +129,12 @@ impl CheckpointTurn<'_> {
 
 impl Drop for CheckpointTurn<'_> {
     fn drop(&mut self) {
-        let mut state: MutexGuard<CheckpointsState> = self.checkpoints.state();
-        state.writing = false;
-        state.waiters.wake_all();
+        let waiters: Waiters = {
+            let mut state: MutexGuard<CheckpointsState> = self.checkpoints.state();
+            state.writing = false;
+            state.waiters.take()
+        };
+        waiters.wake_all();
     }
 }
 
@@ -173,6 +176,37 @@ mod tests {
         drop(first);
         assert!(flag.is_woken());
         assert!(second.as_mut().poll(&mut context).is_ready());
+    }
+
+    #[test]
+    fn drop_wakes_waiters_after_releasing_the_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Wake;
+
+        struct Reentrant {
+            checkpoints: Arc<Checkpoints>,
+            woken: AtomicBool,
+        }
+
+        impl Wake for Reentrant {
+            fn wake(self: Arc<Self>) {
+                let _ = self.checkpoints.latest();
+                self.woken.store(true, Ordering::Release);
+            }
+        }
+
+        let checkpoints: Arc<Checkpoints> = Arc::new(Checkpoints::new(header(0)));
+        let first: CheckpointTurn<'_> = block_on(checkpoints.turn());
+        let mut second: Pin<&mut _> = pin!(checkpoints.turn());
+        let reentrant: Arc<Reentrant> = Arc::new(Reentrant {
+            checkpoints: checkpoints.clone(),
+            woken: AtomicBool::new(false),
+        });
+        let waker: Waker = Waker::from(reentrant.clone());
+        let mut context: Context = Context::from_waker(&waker);
+        assert!(second.as_mut().poll(&mut context).is_pending());
+        drop(first);
+        assert!(reentrant.woken.load(Ordering::Acquire));
     }
 
     #[test]

@@ -236,7 +236,9 @@ impl<F: BlockFile> Log<F> {
 
         LogRecord::encode(&mut state.pending, self.salt, sequence, ranges, keys);
         state.appended = sequence;
-        state.wake_grown();
+        let grown: Waiters = state.take_grown();
+        drop(state);
+        grown.wake_all();
         Ok(())
     }
 
@@ -318,13 +320,17 @@ impl<F: BlockFile> Log<F> {
         let mut state: MutexGuard<LogState> = self.state();
         if let Err(error) = written {
             let _ = self.failure.set(error);
-            state.wake_waiting();
+            let grown: Waiters = state.take_waiting();
+            drop(state);
+            grown.wake_all();
             return self.check();
         }
         state.pending.drain(..batch.len);
         state.end += batch.blocks;
         state.durable = batch.sequence;
-        state.wake_grown();
+        let grown: Waiters = state.take_grown();
+        drop(state);
+        grown.wake_all();
         Ok(())
     }
 }
@@ -483,10 +489,14 @@ impl<F: BlockFile> Flush<'_, F> {
 
 impl<F: BlockFile> Drop for Flush<'_, F> {
     fn drop(&mut self) {
-        let mut state: MutexGuard<LogState> = self.log.state();
-        state.pad_pending(self.writing);
-        state.flushing = false;
-        state.waiters.wake_all();
+        let (grown, waiters): (Waiters, Waiters) = {
+            let mut state: MutexGuard<LogState> = self.log.state();
+            let grown: Waiters = state.pad_pending(self.writing);
+            state.flushing = false;
+            (grown, state.waiters.take())
+        };
+        grown.wake_all();
+        waiters.wake_all();
     }
 }
 
@@ -507,17 +517,19 @@ impl LogState {
         self.grown.add_waker(waker);
     }
 
-    /// Wakes the tasks that wait for the log to grow, if it grew to the least length they wait for.
-    fn wake_grown(&mut self) {
+    /// Takes the tasks waiting for the log to grow, if it grew to the least length they wait for.
+    fn take_grown(&mut self) -> Waiters {
         if self.grown_len.is_some_and(|len| self.len() >= len) {
-            self.wake_waiting();
+            self.take_waiting()
+        } else {
+            Waiters::default()
         }
     }
 
-    /// Wakes every task that waits for the log to grow, so that each checks the log again.
-    fn wake_waiting(&mut self) {
+    /// Takes every task waiting for the log to grow, so that each checks the log again.
+    fn take_waiting(&mut self) -> Waiters {
         self.grown_len = None;
-        self.grown.wake_all();
+        self.grown.take()
     }
 }
 
@@ -627,13 +639,13 @@ impl LogState {
     ///
     /// # Panics
     /// - If there are fewer pending bytes than the `len`.
-    fn pad_pending(&mut self, len: usize) {
+    fn pad_pending(&mut self, len: usize) -> Waiters {
         debug_assert!(len <= self.pending.len());
 
         let padding: usize = len.next_multiple_of(BlockBuf::BLOCK_SIZE) - len;
         self.pending
             .splice(len..len, std::iter::repeat_n(0, padding));
-        self.wake_grown();
+        self.take_grown()
     }
 }
 
