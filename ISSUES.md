@@ -7,7 +7,6 @@
 ## Store
 
 - Let gets scale with threads, since each one writes to the index's read lock, which every read shares.
-- Mark `Isolation` as `#[non_exhaustive]` so new isolation levels can be added without a breaking change.
 - Return the assigned sequence number from `Store::set_stamped`, or avoid discarding it on single-operation stamped writes.
 - Prevent cross-store `Savepoint` ID collisions, since `Savepoint::new` is public and each store starts its savepoint IDs at zero.
 - Prevent torn intra-transaction views when concurrent tasks share a `Transaction` across async page loads.
