@@ -35,6 +35,9 @@ struct AccessSet {
     /// The writes of the commits after the version, from the first read on.
     later: Option<Arc<LaterWrites>>,
 
+    /// Whether a validation already conflicted, so later reads fail without holding `later`.
+    conflicted: bool,
+
     reads: Reads,
     writes: Writes,
 
@@ -121,10 +124,20 @@ impl<I: Index> IndexTransaction<'_, I> {
     /// # Errors
     /// - [Error::Conflict] if the reads don't match.
     fn validate(store: &IndexStore<I>, access: &mut AccessSet, index: &I) -> Result<(), Error> {
+        if access.conflicted {
+            return Err(Error::Conflict);
+        }
         let current: u64 = index.version();
         match &access.later {
             Some(_) if access.version == current => {}
-            Some(later) => access.later = Some(later.check(&access.reads).ok_or(Error::Conflict)?),
+            Some(later) => match later.check(&access.reads) {
+                Some(later) => access.later = Some(later),
+                None => {
+                    access.later = None;
+                    access.conflicted = true;
+                    return Err(Error::Conflict);
+                }
+            },
             None => access.later = Some(store.recent().later()),
         }
         access.version = current;
@@ -172,8 +185,17 @@ impl<I: Index> IndexTransaction<'_, I> {
             return Ok(ValueRead::new(value, buffer, |never| match never {}));
         }
         let index: RwLockReadGuard<I> = self.store.read();
+        let had_later: bool = access.later.is_some();
         Self::validate(self.store, &mut access, &*index)?;
-        let entry: Option<IndexEntry<I::Stored>> = index.get(key).map_err(ReadStop::Missing)?;
+        let entry: Option<IndexEntry<I::Stored>> = match index.get(key) {
+            Ok(entry) => entry,
+            Err(missing) => {
+                if !had_later {
+                    access.later = None;
+                }
+                return Err(ReadStop::Missing(missing));
+            }
+        };
         access.reads.add_key(key);
         let value: Option<IndexValue<I::Stored>> = entry.map(|entry| entry.value);
         let pin = |stored: I::Stored| (stored, PinnedVersion::new(self.store, &index));
@@ -531,9 +553,24 @@ impl<I: Index> IndexTransaction<'_, I> {
     ) -> Result<(), ReadStop<I::Missing>> {
         let mut guard: MutexGuard<AccessSet> = self.access();
         let access: &mut AccessSet = &mut guard;
+        let start: usize = read.position.count();
+        if keys[start..]
+            .iter()
+            .all(|key| access.writes.get(key).is_some())
+        {
+            for (key, value) in keys[start..].iter().zip(&mut values[start..]) {
+                let written: Option<IndexValue<I::Stored>> = access
+                    .writes
+                    .get(key)
+                    .flatten()
+                    .map(|bytes| IndexValue::Bytes(bytes));
+                let _ = Self::fill(value, written);
+            }
+            read.position.advance(keys.len() - start, None);
+            return Ok(());
+        }
         let index: RwLockReadGuard<I> = self.store.read();
         let is_pinned: bool = self.validate_for(access, &*index, read)?;
-        let start: usize = read.position.count();
         let mut stored: Vec<(usize, I::Stored)> = Vec::default();
         let stop: Option<(usize, I::Missing)> =
             Self::read_keys(access, &*index, keys, values, start, &mut stored);
@@ -658,7 +695,7 @@ impl<I: Index> IndexTransaction<'_, I> {
         log: &mut impl FnMut(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
     ) -> Result<u64, ReadStop<I::Missing>> {
         let mut index: RwLockWriteGuard<I> = store.write();
-        if access.later.is_some() {
+        if access.conflicted || access.later.is_some() {
             Self::validate(store, access, &*index)?;
         }
         let sequence: u64 = index.version() + 1;
@@ -987,6 +1024,35 @@ mod tests {
         assert_eq!(block_on(transaction.get(b"a")), Ok(None));
         assert_eq!(block_on(transaction.set(b"a", b"1")), Ok(()));
         assert!(commit(transaction).is_ok());
+        assert_eq!(kept_after(&point), Some(0));
+    }
+
+    #[test]
+    fn a_conflicted_transaction_releases_its_later_writes() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        let transaction: IndexTransaction<MemoryIndex> = begin(&store);
+        let point: Weak<LaterWrites> = Arc::downgrade(&store.recent().later());
+        assert_eq!(block_on(transaction.get(b"a")), Ok(None));
+        write(&store, b"a", Some(b"1"));
+        assert_eq!(kept_after(&point), Some(1));
+        assert_eq!(block_on(transaction.get(b"b")), Err(Error::Conflict));
+        assert_eq!(kept_after(&point), None);
+        assert_eq!(block_on(transaction.set(b"c", b"1")), Ok(()));
+        assert_eq!(commit(transaction), Err(Error::Conflict));
+    }
+
+    #[test]
+    fn get_many_of_own_writes_holds_no_later_writes() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        let point: Weak<LaterWrites> = Arc::downgrade(&store.recent().later());
+        let transaction: IndexTransaction<MemoryIndex> = begin(&store);
+        assert_eq!(block_on(transaction.set(b"a", b"1")), Ok(()));
+        assert_eq!(block_on(transaction.delete(b"b")), Ok(()));
+        assert_eq!(
+            block_on(transaction.get_many(&[b"a", b"b"])),
+            Ok(vec![Some(b"1".to_vec()), None])
+        );
+        write(&store, b"c", Some(b"2"));
         assert_eq!(kept_after(&point), Some(0));
     }
 }
