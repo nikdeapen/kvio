@@ -1,4 +1,4 @@
-use crate::disk::{BlockBuf, BlockChain, BlockFile, BlockId, Encoding};
+use crate::disk::{BlockBuf, BlockChain, BlockFile, BlockId, Encoding, StoreHeader};
 use crate::{Buffers, Error};
 
 /// Where a large value of a [Tree](crate::disk::Tree) is in a file: a run of blocks of its own.
@@ -41,6 +41,11 @@ impl ValueRun {
         len.div_ceil(BlockBuf::BLOCK_SIZE as u64)
     }
 
+    /// Gets the first block of the run.
+    pub(crate) fn first(self) -> BlockId {
+        self.first
+    }
+
     /// Gets the length of the value.
     pub(crate) fn len(&self) -> u64 {
         self.len
@@ -76,8 +81,13 @@ impl ValueRun {
         let len: u64 = Encoding::take_number(bytes)?;
         let (checksum, rest): (&[u8; 4], &[u8]) = bytes.split_first_chunk()?;
         *bytes = rest;
-        let end: u64 = first.checked_add(Self::blocks_for(len))?;
-        if first > BlockId::MAX_INDEX || end > BlockId::MAX_INDEX + 1 {
+        let count: u64 = Self::blocks_for(len);
+        let end: u64 = first.checked_add(count)?;
+        if !(StoreHeader::END..=BlockId::MAX_INDEX).contains(&first)
+            || end > BlockId::MAX_INDEX + 1
+            || usize::try_from(len).is_err()
+            || usize::try_from(count).is_err()
+        {
             return None;
         }
         Some(Self {
@@ -120,11 +130,16 @@ impl ValueRun {
         value: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let count: u64 = Self::blocks_for(self.len);
-        if self.first.index() + count > file.blocks().await? {
+        let (Ok(blocks), Ok(len)) = (usize::try_from(count), usize::try_from(self.len)) else {
+            return Err(BlockChain::CORRUPT);
+        };
+        let file_blocks: u64 = file.blocks().await?;
+        let end: Option<u64> = self.first.index().checked_add(count);
+        if end.is_none_or(|end| end > file_blocks) {
             return Err(BlockChain::CORRUPT);
         }
-        let buffer: BlockBuf = file.read(self.first, BlockBuf::new(count as usize)).await?;
-        let bytes: &[u8] = &buffer.as_bytes()[..self.len as usize];
+        let buffer: BlockBuf = file.read(self.first, BlockBuf::new(blocks)).await?;
+        let bytes: &[u8] = &buffer.as_bytes()[..len];
         if crc32c::crc32c(bytes) != self.checksum {
             return Err(BlockChain::CORRUPT);
         }
@@ -158,6 +173,9 @@ mod tests {
     #[test]
     fn decode_a_run_past_the_last_block() {
         let test_cases: &[(u64, u64, bool)] = &[
+            (0, 4096, false),
+            (1, 4096, false),
+            (StoreHeader::END, 4096, true),
             (BlockId::MAX_INDEX, 4096, true),
             (BlockId::MAX_INDEX, 4097, false),
             (BlockId::MAX_INDEX + 1, 1, false),

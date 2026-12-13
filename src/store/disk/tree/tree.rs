@@ -993,6 +993,19 @@ impl Tree {
         let (bytes, blocks): (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
         let (page, children): (Page, Vec<BlockId>) =
             Page::decode(&bytes).ok_or(BlockChain::CORRUPT)?;
+        if let Page::Leaf(leaf) = &page {
+            let file_blocks: u64 = file.blocks().await?;
+            let valid: bool = leaf.runs().all(|run| {
+                let end: Option<u64> = run
+                    .first()
+                    .index()
+                    .checked_add(ValueRun::blocks_for(run.len()));
+                end.is_some_and(|end| end <= file_blocks)
+            });
+            if !valid {
+                return Err(BlockChain::CORRUPT);
+            }
+        }
         Ok((page, children, blocks))
     }
 
@@ -2328,6 +2341,29 @@ mod tests {
         apply(&mut tree, &mut model, 3, KeyWrites::default());
         assert!(tree.stale.is_empty());
         assert!(tree.stale_keys.is_empty());
+    }
+
+    #[test]
+    fn read_page_rejects_a_value_run_past_the_end_of_the_file() {
+        let file: MemoryFile = MemoryFile::new();
+        let leaf: LeafPage = {
+            let mut leaf: LeafPage = LeafPage::default();
+            let large: Vec<u8> = vec![5; LeafEntry::MAX_INLINE + 1];
+            assert!(leaf.write(b"k", 1, Some(large), 1, &mut Vec::default()));
+            leaf
+        };
+        // Encode the leaf with a ValueRun whose blocks extend past the file length.
+        let bytes: Vec<u8> = Page::Leaf(leaf).encode(&[], &mut |_, _, _| {
+            let mut raw: Vec<u8> = Vec::default();
+            raw.extend_from_slice(&2u64.to_le_bytes());
+            raw.extend_from_slice(&(1u64 << 40).to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            ValueRun::decode(&mut raw.as_slice()).unwrap()
+        });
+        let block: BlockId = BlockId::new(2);
+        block_on(BlockChain::write(&file, &[block], &bytes)).unwrap();
+        let read: Result<Tree, Error> = block_on(Tree::read(&file, block, 1));
+        assert_eq!(read.unwrap_err(), BlockChain::CORRUPT);
     }
 
     #[test]

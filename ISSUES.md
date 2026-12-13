@@ -27,7 +27,6 @@
 - Avoid blocking async executor threads with synchronous `StdFile` syscalls and the `std::thread::yield_now` spin loop in `Log::free`.
 - Document that `DiskStore` currently only builds on Unix, or add cross-platform file I/O support.
 - Wake `Waiters` after dropping the `Checkpoints` and `Log` mutex guards to avoid deadlocks and lock contention.
-- Validate `ValueRun::decode` against `first < StoreHeader::END` and oversized lengths so corrupt runs can't trigger OOM aborts on delete or overwrite.
 - Require `self.len >= StoreHeader::END` in `FreeMap::is_whole` so a corrupt map with `len < 2` can't free superblock header blocks zero and one.
 - Track visited blocks in `BlockChain::read` and `FreeMap::read_parts` so cyclic corrupt files fail immediately instead of allocating memory proportional to the file size.
 - Harden on-disk decoding in `StoreHeader`, `LogSegment`, `LeafEntry`, `InnerPage`, and `BlockId` to reject header blocks, out-of-range segments, `log.sequence > sequence`, unsorted or future versions, oversized inline values, one-child inner pages, and offsets past `i64::MAX`.
