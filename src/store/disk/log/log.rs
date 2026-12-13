@@ -553,9 +553,8 @@ impl<F: BlockFile> Log<F> {
             return;
         }
         self.set_reserving(true);
-        let guard: ReserveGuard<'_, F> = ReserveGuard { log: self };
+        let _guard: ReserveGuard<'_, F> = ReserveGuard { log: self };
         let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
-        drop(guard);
         let segments = (0..count).map(|_| allocator.alloc_run(LogSegment::BLOCKS));
         let segments: Vec<BlockId> = segments.collect();
         self.state().segments.extend(segments);
@@ -1049,6 +1048,48 @@ mod tests {
         assert!(flag.is_woken());
         assert_eq!(free.as_mut().poll(&mut context), Poll::Ready(()));
         assert_eq!(log.allocator().free(), [(257, 259)]);
+    }
+
+    #[test]
+    fn reserve_wakes_free_waiters_after_releasing_allocator() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Wake;
+
+        struct Reentrant {
+            log: Arc<Log<StdFile>>,
+            woken: AtomicBool,
+        }
+
+        impl Wake for Reentrant {
+            fn wake(self: Arc<Self>) {
+                drop(self.log.allocator());
+                self.woken.store(true, Ordering::Release);
+            }
+        }
+
+        let path: TempPath = TempPath::new("reserve_wakes_free_waiters_after_releasing_allocator");
+        let log: Arc<Log<StdFile>> = Arc::new(new_log(&path));
+        assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
+        let (batch, _): (Batch, Waiters) = log.state().prepare_batch(SALT);
+        let blocks: Vec<BlockId> = log.alloc_run(2).run(2);
+        let allocator: MutexGuard<BlockAllocator> = log.allocator();
+        let reentrant: Arc<Reentrant> = Arc::new(Reentrant {
+            log: log.clone(),
+            woken: AtomicBool::new(false),
+        });
+        let waker: Waker = Waker::from(reentrant.clone());
+        let mut context: Context = Context::from_waker(&waker);
+        let mut free = pin!(log.free(&blocks));
+        std::thread::scope(|scope| {
+            let log_ref: &Log<StdFile> = &log;
+            let reserving = scope.spawn(move || log_ref.reserve(batch));
+            assert!(wait_until(|| log.is_reserving()));
+            assert!(free.as_mut().poll(&mut context).is_pending());
+            drop(allocator);
+            reserving.join().unwrap();
+        });
+        assert!(reentrant.woken.load(Ordering::Acquire));
+        assert_eq!(free.as_mut().poll(&mut context), Poll::Ready(()));
     }
 
     #[test]
