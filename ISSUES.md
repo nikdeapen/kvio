@@ -27,7 +27,6 @@
 - Avoid blocking async executor threads with synchronous `StdFile` syscalls and the `std::thread::yield_now` spin loop in `Log::free`.
 - Document that `DiskStore` currently only builds on Unix, or add cross-platform file I/O support.
 - Wake `Waiters` after dropping the `Checkpoints` and `Log` mutex guards to avoid deadlocks and lock contention.
-- Add a non-touching `PageTable::peek` for `Tree::encode` so checkpoints and early writes don't stamp cold pages as most recently used and defeat cache eviction.
 - Pop trailing delete tombstones in `LeafEntry::prune` and track single-version tombstones in `Tree::add_stale` so repeated deletes across pinned snapshots don't leak permanent zombie entries.
 - Deduplicate or bound `Tree::stale` so read-only cache misses under a pinned snapshot don't grow it without bound.
 - Validate `ValueRun::decode` against `first < StoreHeader::END` and oversized lengths so corrupt runs can't trigger OOM aborts on delete or overwrite.

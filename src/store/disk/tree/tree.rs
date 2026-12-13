@@ -648,8 +648,8 @@ impl Tree {
         alloc: &mut impl FnMut(u64) -> BlockId,
         image: &mut TreeImage,
     ) -> BlockId {
-        let page: &Page = match self.pages.page(id) {
-            Ok(page) if self.pages.is_changed(id) => page,
+        let page: &Page = match self.pages.peek(id) {
+            Some(page) if self.pages.is_changed(id) => page,
             _ => return self.pages.blocks(id)[0],
         };
         let children: Vec<BlockId> = self.encode_children(page, alloc, image);
@@ -2241,6 +2241,41 @@ mod tests {
         assert_eq!(load_missing(&mut tree, &file), [0]);
         load_range(&mut tree, &file, Bound::Unbounded, Bound::Unbounded);
         check(&tree, &model, 5);
+    }
+
+    #[test]
+    fn early_write_drops_cold_pages_instead_of_hot_ones() {
+        let (mut tree, _, mut file, separators): (Tree, Model, TestFile, Vec<Vec<u8>>) =
+            two_levels();
+        load_range(&mut tree, &file.file, Bound::Unbounded, Bound::Unbounded);
+        let Some(Page::Inner(root)) = tree.pages.peek(tree.root) else {
+            panic!("the root isn't an inner page in memory");
+        };
+        let cold: PageId = root.children()[0];
+        let others: Vec<PageId> = root.children()[2..].to_vec();
+        // Dirty the first leaf, advance the clock on the second, then read the rest at the new time.
+        tree.apply(2, Vec::default(), [(key(0), Some(vec![9; 100]))].into());
+        tree.apply(
+            3,
+            Vec::default(),
+            [(separators[0].clone(), Some(vec![8; 100]))].into(),
+        );
+        let hot_time: u64 = tree.pages.clock();
+        for separator in &separators[1..] {
+            assert!(tree.get(separator).unwrap().is_some());
+        }
+        tree.hold(hot_time);
+        let target: usize = tree.memory_len() - 1;
+        tree.set_cache_bytes(target);
+        let image: TreeImage = tree
+            .early_image(1, |count| file.allocator.alloc_run(count))
+            .unwrap();
+        assert_eq!(image.pages().len(), 1);
+        assert_eq!(image.pages()[0].id, cold);
+        tree.save_early(image);
+        assert!(tree.pages.peek(cold).is_none());
+        assert!(others.iter().all(|id| tree.pages.peek(*id).is_some()));
+        tree.release(hot_time);
     }
 
     #[test]

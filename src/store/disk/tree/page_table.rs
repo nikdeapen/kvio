@@ -282,6 +282,14 @@ impl PageTable {
         }
     }
 
+    /// Gets the page with the `id` if it's in memory, without marking it as used.
+    ///
+    /// # Panics
+    /// - If the table never had a page with the `id`.
+    pub(crate) fn peek(&self, id: PageId) -> Option<&Page> {
+        self.slots[id.index()].page()
+    }
+
     /// Gets the page with the `id` to change it, unless it's yet to be read from the file.
     ///
     /// # Note
