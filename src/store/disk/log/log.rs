@@ -230,8 +230,8 @@ impl<F: BlockFile> Log<F> {
         ranges: &[KeyRange],
         keys: &KeyWrites,
     ) -> Result<(), Error> {
-        self.check()?;
         let mut state: MutexGuard<LogState> = self.state();
+        self.check()?;
         debug_assert_eq!(sequence, state.appended + 1);
 
         LogRecord::encode(&mut state.pending, self.salt, sequence, ranges, keys);
@@ -1249,6 +1249,22 @@ mod tests {
             let replayed: Vec<u64> = replay_file(&file.crash(0), position(1, 0, 0));
             assert_eq!(replayed, [1, 2], "finishing: {finishing}");
         }
+    }
+
+    #[test]
+    fn append_checks_failure_under_the_state_lock() {
+        let file: FaultFile = FaultFile::new();
+        let log: Log<FaultFile> = new_fault_log(&file);
+        let state: MutexGuard<LogState> = log.state();
+        let appended: Result<(), Error> = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| log.append(1, &[], &set(b"a", b"1")));
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = log.failure.set(FaultFile::FAILED);
+            drop(state);
+            thread.join().unwrap()
+        });
+        assert_eq!(appended, Err(FaultFile::FAILED));
+        assert_eq!(log.state().appended, 0);
     }
 
     #[test]

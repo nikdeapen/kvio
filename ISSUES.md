@@ -24,7 +24,6 @@
 ## Disk Store
 
 - Encode the pages of a checkpoint without holding the tree's read lock for the whole image, since commits wait for it.
-- Move `self.check()?` inside the `self.state()` lock in `Log::append` so deferred commits can't succeed after a fatal log failure.
 - Avoid blocking async executor threads with synchronous `StdFile` syscalls and the `std::thread::yield_now` spin loop in `Log::free`.
 - Document that `DiskStore` currently only builds on Unix, or add cross-platform file I/O support.
 - Wake `Waiters` after dropping the `Checkpoints` and `Log` mutex guards to avoid deadlocks and lock contention.
