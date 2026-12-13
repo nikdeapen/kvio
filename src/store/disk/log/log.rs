@@ -246,7 +246,7 @@ impl<F: BlockFile> Log<F> {
     ///
     /// # Errors
     /// - The error that failed the log.
-    fn check(&self) -> Result<(), Error> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         match self.failure.get() {
             Some(error) => Err(*error),
             None => Ok(()),

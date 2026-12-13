@@ -296,3 +296,18 @@ fn late_header_of_a_dropped_checkpoint_keeps_the_close() {
     let crashed: FaultFile = FaultFile::over(file.crash(0));
     assert_eq!(entries(&open(&crashed)), [entry(b"a", b"1")]);
 }
+
+#[test]
+fn checkpoint_on_a_failed_store_retires_no_blocks() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    file.fail_from(file.ops());
+    assert_eq!(block_on(store.set(b"b", b"2")), Err(FaultFile::FAILED));
+    file.fail_from(u64::MAX);
+    let held: usize = store.tree().held_blocks().len();
+    for _ in 0..5 {
+        assert_eq!(block_on(store.checkpoint()), Err(FaultFile::FAILED));
+    }
+    assert_eq!(store.tree().held_blocks().len(), held);
+}

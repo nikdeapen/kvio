@@ -263,6 +263,7 @@ impl DiskStore {
     /// - An I/O error if the checkpoint can't be written.
     pub async fn checkpoint(&self) -> Result<(), Error> {
         let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
+        self.log.check()?;
         // The position comes before the image, so every commit after the image is after it.
         let start: LogPosition = self.log.position();
         let latest: StoreHeader = turn.header();
