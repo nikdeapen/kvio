@@ -40,8 +40,10 @@ impl ImageSave {
     pub(crate) fn new(image: TreeImage) -> Self {
         let (clock, retired): (u64, usize) = (image.clock(), image.retired());
         let (pages, mut values): (Vec<PageImage>, Vec<ValueImage>) = image.into_parts();
+        // Reverse so `take_pages` pops leaves before their ancestors, keeping the tree closed.
         let pages: Vec<(PageId, Vec<BlockId>)> = pages
             .into_iter()
+            .rev()
             .map(|page| (page.id, page.blocks))
             .collect();
         for value in &mut values {

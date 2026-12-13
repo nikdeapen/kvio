@@ -1678,6 +1678,7 @@ mod tests {
             tree.start_save(&mut save);
             while !save.is_done() {
                 tree.save_pages(&mut save, 1 + random.next_below(4));
+                audit(tree, tree.root, None, None);
                 let version: u64 = tree.version + 1;
                 let (ranges, keys): (Vec<KeyRange>, KeyWrites) = random_commit(random, model);
                 apply_to_model(model, version, &ranges, &keys);
