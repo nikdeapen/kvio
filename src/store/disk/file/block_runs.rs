@@ -140,7 +140,7 @@ impl BlockRuns {
     /// # Note
     /// - It looks at the runs of a region only if the region's bound is that long.
     /// - The bound of a region without such a run gets as low as its longest run is.
-    fn find_run(&mut self, len: u64) -> Option<u64> {
+    pub(crate) fn find_run(&mut self, len: u64) -> Option<u64> {
         if len < 2 {
             return self.runs.first_key_value().map(|(start, _)| *start);
         }

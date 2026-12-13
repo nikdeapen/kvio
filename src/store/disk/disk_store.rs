@@ -165,8 +165,33 @@ impl DiskStore {
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
         Self::replay(&file, &mut allocator, opened, &store).await?;
         let header: StoreHeader =
-            Self::reopen(&file, &mut allocator, &store, opened, &segments).await?;
+            if Self::is_clean_open(&file, &mut allocator, &store, opened, &segments).await? {
+                opened
+            } else {
+                Self::reopen(&file, &mut allocator, &store, opened, &segments).await?
+            };
         Ok(Self::from_parts(store, file, allocator, header, options))
+    }
+
+    /// Checks whether the `opened` store can start on its own log without writing a checkpoint.
+    ///
+    /// # Note
+    /// - It can if the log had no commits, starts at its first segment, and has no blocks on disk.
+    /// - It rewrites if a free run before the log fits a segment, so the file stays short.
+    async fn is_clean_open(
+        file: &StoreFile,
+        allocator: &mut BlockAllocator,
+        store: &IndexStore<Tree>,
+        opened: StoreHeader,
+        segments: &[BlockId],
+    ) -> Result<bool, Error> {
+        let is_unused: bool = store.sequence() == opened.sequence
+            && opened.log.block == 0
+            && opened.log.sequence == opened.sequence
+            && segments.len() == 1;
+        Ok(is_unused
+            && opened.log.segment.index() >= file.blocks().await?
+            && !allocator.has_free_run_before(LogSegment::BLOCKS, opened.log.segment))
     }
 
     /// Applies the commits of the log that the `header` names to the `store`, after its tree.
@@ -804,6 +829,22 @@ mod tests {
         drop(store);
         let store: DiskStore = open(&path).unwrap();
         assert_eq!(entries(&store), vec![entry(b"a", b"1"), entry(b"b", b"2")]);
+    }
+
+    #[test]
+    fn open_an_empty_store_doesnt_grow_the_file() {
+        let path: TempPath = TempPath::new("open_an_empty_store_doesnt_grow_the_file");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        assert_eq!(block_on(store.close()), Ok(()));
+        let len: usize = blocks(&path);
+        assert!(len < LogSegment::BLOCKS as usize, "len: {len}");
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(blocks(&path), len);
+        assert_eq!(store.latest().number, 0);
+        assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(entries(&store), vec![entry(b"a", b"1")]);
     }
 
     /// Opens the store at the `path` for the `cycle`, makes a commit, then closes or drops it.

@@ -110,6 +110,13 @@ impl BlockAllocator {
     pub(crate) fn map(&self) -> &MapParts {
         &self.map
     }
+
+    /// Checks whether a free run of `count` blocks exists before the `block`.
+    pub(crate) fn has_free_run_before(&mut self, count: u64, block: BlockId) -> bool {
+        self.free
+            .find_run(count)
+            .is_some_and(|start| start < block.index())
+    }
 }
 
 impl BlockAllocator {
