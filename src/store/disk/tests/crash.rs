@@ -131,29 +131,38 @@ fn commit(store: &DiskStore, number: u64) -> bool {
 /// Syncs, checkpoints, or reopens, the `store` in the `file` after the commit with the `number`.
 ///
 /// # Note
-/// - It gives the store, and whether its commits are durable.
+/// - Calls `mark` with the sequence number once commits become durable.
 /// - Each checkpoint comes after a deferred commit, so its log starts before the commit's record.
 /// - One reopen drops the store, so the open replays the log and writes a checkpoint.
 /// - Another reopen closes the store, so the open only reads the tree.
-fn after_commit(store: DiskStore, file: &FaultFile, number: u64) -> (DiskStore, bool) {
+fn after_commit(
+    store: DiskStore,
+    file: &FaultFile,
+    number: u64,
+    mark: &mut dyn FnMut(u64),
+) -> DiskStore {
     if number % 6 == 5 {
         assert_eq!(block_on(store.checkpoint()), Ok(()));
-        return (store, true);
+        mark(store.sequence());
+        return store;
     }
     if number == COMMITS / 3 {
         assert_eq!(block_on(store.sync()), Ok(()));
+        mark(store.sequence());
         drop(store);
-        return (open(file).unwrap(), true);
+        return open(file).unwrap();
     }
     if number == COMMITS / 2 {
+        let sequence: u64 = store.sequence();
         assert_eq!(block_on(store.close()), Ok(()));
-        return (open(file).unwrap(), true);
+        mark(sequence);
+        return open(file).unwrap();
     }
-    let synced: bool = number % 8 == 7;
-    if synced {
+    if number % 8 == 7 {
         assert_eq!(block_on(store.sync()), Ok(()));
+        mark(store.sequence());
     }
-    (store, synced)
+    store
 }
 
 /// Runs the commits on a store in the `file`.
@@ -166,10 +175,11 @@ fn run(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
         file,
         crash,
         (COMMITS, DiskOptions::default()),
-        |store, number| {
-            let immediate: bool = commit(&store, number);
-            let (store, synced): (DiskStore, bool) = after_commit(store, file, number);
-            (store, immediate || synced)
+        |store, number, mark| {
+            if commit(&store, number) {
+                mark(store.sequence());
+            }
+            after_commit(store, file, number, mark)
         },
     )
 }
@@ -181,17 +191,21 @@ fn run(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
 fn run_across_segments(file: &FaultFile, crash: u64) -> (Vec<Vec<KeyValue>>, Option<u64>) {
     let commits: u64 = ACROSS_SEGMENTS.len() as u64;
     let options: DiskOptions = DiskOptions::default();
-    run_commits(file, crash, (commits, options), |store, number| {
+    run_commits(file, crash, (commits, options), |store, number, mark| {
         let (len, durability): (usize, Durability) = ACROSS_SEGMENTS[number as usize];
         let transaction: DiskTransaction<'_> = store.begin();
         let key: [u8; 1] = [b'a' + (number % 2) as u8];
         let value: Vec<u8> = vec![number as u8; len];
         assert_eq!(block_on(transaction.set(&key, &value)), Ok(()));
         assert!(block_on(transaction.commit_with_durability(durability)).is_ok());
+        if durability == Durability::Immediate {
+            mark(store.sequence());
+        }
         if number == ACROSS_CHECKPOINT {
             assert_eq!(block_on(store.checkpoint()), Ok(()));
+            mark(store.sequence());
         }
-        (store, durability == Durability::Immediate)
+        store
     })
 }
 
@@ -227,44 +241,51 @@ fn run_tree(
     crash: u64,
     options: DiskOptions,
 ) -> (Vec<Vec<KeyValue>>, Option<u64>) {
-    run_commits(file, crash, (TREE_COMMITS, options), |store, number| {
-        let transaction: DiskTransaction<'_> = store.begin();
-        write_tree(&transaction, number);
-        assert!(block_on(transaction.commit()).is_ok());
-        if number % 2 == 0 {
-            assert_eq!(block_on(store.checkpoint()), Ok(()));
-        }
-        if number == 3 {
-            assert_eq!(block_on(store.close()), Ok(()));
-            return (open_with(file, options).unwrap(), true);
-        }
-        (store, true)
-    })
+    run_commits(
+        file,
+        crash,
+        (TREE_COMMITS, options),
+        |store, number, mark| {
+            let transaction: DiskTransaction<'_> = store.begin();
+            write_tree(&transaction, number);
+            assert!(block_on(transaction.commit()).is_ok());
+            mark(store.sequence());
+            if number % 2 == 0 {
+                assert_eq!(block_on(store.checkpoint()), Ok(()));
+            }
+            if number == 3 {
+                assert_eq!(block_on(store.close()), Ok(()));
+                return open_with(file, options).unwrap();
+            }
+            store
+        },
+    )
 }
 
 /// Runs the number of `commits` on a store in the `file`, each with the `commit`.
 ///
 /// # Note
 /// - The store has the `options`.
-/// - The `commit` gets the store and the commit's number. It gives the store and if it is durable.
+/// - The `commit` gets the store, the commit's number, and a callback to mark durable sequences.
 /// - It gives what [run] gives.
 fn run_commits(
     file: &FaultFile,
     crash: u64,
     (commits, options): (u64, DiskOptions),
-    mut commit: impl FnMut(DiskStore, u64) -> (DiskStore, bool),
+    mut commit: impl FnMut(DiskStore, u64, &mut dyn FnMut(u64)) -> DiskStore,
 ) -> (Vec<Vec<KeyValue>>, Option<u64>) {
     let created = DiskStore::create_in_with(StoreFile::Fault(file.clone()), options);
     let mut store: DiskStore = block_on(created).unwrap();
     let mut states: Vec<Vec<KeyValue>> = vec![Vec::default()];
     let mut durable: Option<u64> = (file.ops() <= crash).then_some(0);
     for number in 0..commits {
-        let is_durable: bool;
-        (store, is_durable) = commit(store, number);
+        let mut mark = |sequence: u64| {
+            if file.ops() <= crash {
+                durable = Some(sequence);
+            }
+        };
+        store = commit(store, number, &mut mark);
         states.push(entries(&store));
-        if is_durable && file.ops() <= crash {
-            durable = Some(store.sequence());
-        }
     }
     (states, durable)
 }
