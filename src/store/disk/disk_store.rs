@@ -5,7 +5,6 @@ use crate::disk::{
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexRead, IndexStore, KeyRange, KeyWrites, Store};
-use std::convert::Infallible;
 use std::path::Path;
 
 /// A key-value store in a file.
@@ -329,10 +328,11 @@ impl DiskStore {
         Ok(())
     }
 
-    /// Writes a checkpoint each time the log is long, until it gives an error or is dropped.
+    /// Writes a checkpoint each time the log is long, until stopped, failed, or dropped.
     ///
     /// # Note
-    /// - It's for a task of its own, beside the tasks that commit. It doesn't end by itself.
+    /// - It's for a task of its own, beside the tasks that commit.
+    /// - Call [DiskStore::stop_checkpoints] to end it gracefully after any active checkpoint.
     /// - It waits until the log after the latest checkpoint is as long as the options set.
     /// - Then it writes a checkpoint as [DiskStore::checkpoint] does, and waits again.
     /// - See [DiskOptions::checkpoint_log_bytes].
@@ -340,17 +340,28 @@ impl DiskStore {
     /// # Errors
     /// - The error that failed the store.
     /// - An I/O error if a checkpoint can't be written.
-    pub async fn run_checkpoints(&self) -> Result<Infallible, Error> {
+    pub async fn run_checkpoints(&self) -> Result<(), Error> {
         let len: u64 = self.options.checkpoint_log_bytes;
-        loop {
-            self.log
-                .grown(len, || {
-                    let latest: StoreHeader = self.checkpoints.latest();
-                    (latest.log, latest.sequence)
-                })
-                .await?;
+        while self
+            .log
+            .grown(len, || {
+                let latest: StoreHeader = self.checkpoints.latest();
+                (latest.log, latest.sequence)
+            })
+            .await?
+        {
             self.checkpoint().await?;
         }
+        Ok(())
+    }
+
+    /// Stops [DiskStore::run_checkpoints] after any checkpoint it is writing finishes.
+    ///
+    /// # Note
+    /// - A task waiting for the log to grow wakes and returns `Ok(())`.
+    /// - Calling it more than once has no further effect.
+    pub fn stop_checkpoints(&self) {
+        self.log.stop_grown();
     }
 
     /// Makes an image of the changed pages, unless there were no commits after the `latest` one.

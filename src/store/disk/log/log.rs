@@ -78,6 +78,9 @@ struct LogState {
 
     /// The tasks that wait for the log to grow.
     grown: Waiters,
+
+    /// Whether tasks waiting for the log to grow should stop.
+    stopped: bool,
 }
 
 /// What a task does next to make records durable.
@@ -146,6 +149,7 @@ impl<F: BlockFile> Log<F> {
             waiters: Waiters::default(),
             grown_len: None,
             grown: Waiters::default(),
+            stopped: false,
         };
         Self {
             file,
@@ -344,6 +348,7 @@ impl<F: BlockFile> Log<F> {
     /// - The `latest` function gives the checkpoint's log start and sequence number on each poll.
     /// - The log is long once its records end `len` bytes after the start, or more.
     /// - The records count for their blocks in the file, or for their bytes until they're written.
+    /// - Returns `Ok(false)` once [Log::stop_grown] has been called.
     ///
     /// # Errors
     /// - The error that failed the log.
@@ -351,18 +356,31 @@ impl<F: BlockFile> Log<F> {
         &self,
         len: u64,
         latest: impl Fn() -> (LogPosition, u64) + Send,
-    ) -> impl Future<Output = Result<(), Error>> + Send {
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
         poll_fn(move |context| {
             let (start, sequence): (LogPosition, u64) = latest();
             let target: u64 = (start.block * BlockBuf::BLOCK_SIZE as u64).saturating_add(len);
             let mut state: MutexGuard<LogState> = self.state();
             self.check()?;
+            if state.stopped {
+                return Poll::Ready(Ok(false));
+            }
             if state.appended > sequence && state.len() >= target {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(true));
             }
             state.add_grown(target, context.waker());
             Poll::Pending
         })
+    }
+
+    /// Stops tasks waiting for the log to grow, and wakes them.
+    pub(crate) fn stop_grown(&self) {
+        let grown: Waiters = {
+            let mut state: MutexGuard<LogState> = self.state();
+            state.stopped = true;
+            state.take_waiting()
+        };
+        grown.wake_all();
     }
 }
 
@@ -1099,7 +1117,7 @@ mod tests {
         assert!(!flag.is_woken());
         block_on(log.sync()).unwrap();
         assert!(flag.is_woken());
-        assert_eq!(block_on(grown), Ok(()));
+        assert_eq!(block_on(grown), Ok(true));
     }
 
     #[test]
@@ -1116,7 +1134,7 @@ mod tests {
         assert!(!flag.is_woken());
         log.append(2, &[], &set(b"b", b"2")).unwrap();
         assert!(flag.is_woken());
-        assert_eq!(block_on(grown), Ok(()));
+        assert_eq!(block_on(grown), Ok(true));
     }
 
     #[test]
@@ -1135,14 +1153,14 @@ mod tests {
         log.append(1, &[], &set(b"a", &vec![0; filling(1)]))
             .unwrap();
         assert!(near_flag.is_woken());
-        assert_eq!(block_on(near), Ok(()));
+        assert_eq!(block_on(near), Ok(true));
         let (far_flag, far_waker): (Arc<WakeFlag>, Waker) = flagged();
         let mut context: Context = Context::from_waker(&far_waker);
         assert!(far.as_mut().poll(&mut context).is_pending());
         log.append(2, &[], &set(b"b", &vec![0; filling(1)]))
             .unwrap();
         assert!(far_flag.is_woken());
-        assert_eq!(block_on(far), Ok(()));
+        assert_eq!(block_on(far), Ok(true));
     }
 
     #[test]
@@ -1293,6 +1311,25 @@ mod tests {
         assert!(grown.as_mut().poll(&mut context).is_pending());
         drop_flush(&file, &log);
         assert!(flag.is_woken());
-        assert_eq!(block_on(grown), Ok(()));
+        assert_eq!(block_on(grown), Ok(true));
+    }
+
+    #[test]
+    fn stop_grown_wakes_and_ends_waiters() {
+        let file: FaultFile = FaultFile::new();
+        let log: Log<FaultFile> = new_fault_log(&file);
+        let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
+        let mut context: Context = Context::from_waker(&waker);
+        let start: LogPosition = log.position();
+        let mut grown = pin!(log.grown(BLOCK as u64, move || (start, 0)));
+        assert!(grown.as_mut().poll(&mut context).is_pending());
+        assert!(!flag.is_woken());
+        log.stop_grown();
+        assert!(flag.is_woken());
+        assert_eq!(block_on(grown), Ok(false));
+        assert_eq!(
+            block_on(log.grown(BLOCK as u64, move || (start, 0))),
+            Ok(false)
+        );
     }
 }

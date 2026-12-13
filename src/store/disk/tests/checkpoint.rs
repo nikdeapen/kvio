@@ -5,12 +5,10 @@ use crate::disk::{
 use crate::store::suite::{WakeFlag, block_on};
 use crate::transact::{Durability, Transaction};
 use crate::{Direction, Error, KeyValue, Scan, Set, Store};
-use std::convert::Infallible;
-use std::future::poll_fn;
 use std::ops::Bound;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
@@ -18,7 +16,7 @@ use std::thread;
 const LOG_BLOCKS: u64 = 4;
 
 /// What a poll of a task that runs the automatic checkpoints of a store gives.
-type Polled = Poll<Result<Infallible, Error>>;
+type Polled = Poll<Result<(), Error>>;
 
 /// Options whose automatic checkpoints wait for a few blocks of log.
 fn options() -> DiskOptions {
@@ -78,10 +76,7 @@ fn set_beside(store: &DiskStore, next: &AtomicU64, count: u64, checkpoints: u64)
 }
 
 /// Polls the `task` once, with a waker that sets the `flag`.
-fn poll(
-    task: Pin<&mut impl Future<Output = Result<Infallible, Error>>>,
-    flag: &Arc<WakeFlag>,
-) -> Polled {
+fn poll(task: Pin<&mut impl Future<Output = Result<(), Error>>>, flag: &Arc<WakeFlag>) -> Polled {
     let waker: Waker = Waker::from(flag.clone());
     task.poll(&mut Context::from_waker(&waker))
 }
@@ -281,32 +276,19 @@ fn run_checkpoints_keeps_the_file_bounded() {
 fn run_checkpoints_runs_beside_the_threads_that_commit() {
     let file: FaultFile = FaultFile::new();
     let store: DiskStore = create(&file);
-    let (store, done): (&DiskStore, &AtomicBool) = (&store, &AtomicBool::new(false));
-    let waker: &Mutex<Option<Waker>> = &Mutex::default();
+    let store: &DiskStore = &store;
     let next: &AtomicU64 = &AtomicU64::new(0);
     thread::scope(|scope| {
         let task = store.run_checkpoints();
-        let running = scope.spawn(move || {
-            let mut task = pin!(task);
-            block_on(poll_fn(|context| {
-                *waker.lock().unwrap() = Some(context.waker().clone());
-                match done.load(Ordering::Relaxed) {
-                    true => Poll::Ready(None),
-                    false => task.as_mut().poll(context).map(Some),
-                }
-            }))
-        });
+        let running = scope.spawn(move || block_on(task));
         let committing: Vec<_> = (0..4)
             .map(|_| scope.spawn(|| set_beside(store, next, 800, 5)))
             .collect();
         for thread in committing {
             thread.join().unwrap();
         }
-        done.store(true, Ordering::Relaxed);
-        if let Some(waker) = waker.lock().unwrap().take() {
-            waker.wake();
-        }
-        assert_eq!(running.join().unwrap(), None);
+        store.stop_checkpoints();
+        assert_eq!(running.join().unwrap(), Ok(()));
     });
     assert!(
         store.latest().number >= 5,
@@ -318,4 +300,47 @@ fn run_checkpoints_runs_beside_the_threads_that_commit() {
         entries(&open(&FaultFile::over(file.crash(0)))),
         entries_of(next.load(Ordering::Relaxed))
     );
+}
+
+#[test]
+fn stop_checkpoints_wakes_and_ends_waiting_task() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let flag: Arc<WakeFlag> = Arc::default();
+    let mut task = pin!(store.run_checkpoints());
+    assert_eq!(poll(task.as_mut(), &flag), Poll::Pending);
+    assert!(!flag.is_woken());
+    store.stop_checkpoints();
+    assert!(flag.is_woken());
+    assert_eq!(poll(task.as_mut(), &flag), Poll::Ready(Ok(())));
+    store.stop_checkpoints();
+    assert_eq!(block_on(store.run_checkpoints()), Ok(()));
+}
+
+#[test]
+fn stop_checkpoints_finishes_in_progress_checkpoint() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    for number in 0..LOG_BLOCKS {
+        set(&store, number, Durability::Immediate);
+    }
+    let flag: Arc<WakeFlag> = Arc::default();
+    let mut task = pin!(store.run_checkpoints());
+    {
+        file.stall_writes(true);
+        let mut manual = pin!(store.checkpoint());
+        assert!(
+            manual
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(poll(task.as_mut(), &flag), Poll::Pending);
+        assert_eq!(store.latest().number, 0);
+        store.stop_checkpoints();
+        file.stall_writes(false);
+    }
+    assert!(flag.is_woken());
+    assert_eq!(poll(task.as_mut(), &flag), Poll::Ready(Ok(())));
+    assert_eq!(facts(store.latest()), (1, LOG_BLOCKS, LOG_BLOCKS));
 }

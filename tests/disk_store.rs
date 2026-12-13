@@ -335,38 +335,9 @@ fn background_checkpoints_wake_across_threads() {
         ..DiskOptions::default()
     };
     let store: DiskStore = block_on(DiskStore::create_with(temp.path(), options)).unwrap();
-    let stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-    let waker_slot: Arc<std::sync::Mutex<Option<Waker>>> = Arc::default();
     thread::scope(|scope| {
         let store_ref: &DiskStore = &store;
-        let stop_bg: Arc<AtomicBool> = stop.clone();
-        let waker_bg: Arc<std::sync::Mutex<Option<Waker>>> = waker_slot.clone();
-        scope.spawn(move || {
-            let mut task = pin!(sendable(store_ref.run_checkpoints()));
-            let thread_waker: Arc<ThreadWaker> = Arc::new(ThreadWaker {
-                thread: thread::current(),
-                woken: AtomicBool::new(false),
-            });
-            let waker: Waker = Waker::from(thread_waker.clone());
-            {
-                let mut slot = waker_bg.lock().unwrap();
-                if stop_bg.load(Ordering::Acquire) {
-                    return;
-                }
-                *slot = Some(waker.clone());
-            }
-            let mut context: Context = Context::from_waker(&waker);
-            while !stop_bg.load(Ordering::Acquire) {
-                match task.as_mut().poll(&mut context) {
-                    Poll::Ready(result) => panic!("checkpoints ended unexpectedly: {result:?}"),
-                    Poll::Pending => {
-                        if !stop_bg.load(Ordering::Acquire) {
-                            thread_waker.park();
-                        }
-                    }
-                }
-            }
-        });
+        let bg = scope.spawn(move || block_on(sendable(store_ref.run_checkpoints())));
         let workers: Vec<_> = (0..4u8)
             .map(|worker| {
                 scope.spawn(move || {
@@ -380,11 +351,8 @@ fn background_checkpoints_wake_across_threads() {
         for worker in workers {
             worker.join().unwrap();
         }
-        let mut slot = waker_slot.lock().unwrap();
-        stop.store(true, Ordering::Release);
-        if let Some(waker) = slot.take() {
-            waker.wake();
-        }
+        store.stop_checkpoints();
+        assert_eq!(bg.join().unwrap(), Ok(()));
     });
     assert_eq!(scan_all(&store).len(), 240);
     block_on(store.close()).unwrap();
