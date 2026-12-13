@@ -13,6 +13,7 @@ impl Bounds {
             (Bound::Included(start), Bound::Excluded(end))
             | (Bound::Excluded(start), Bound::Included(end))
             | (Bound::Excluded(start), Bound::Excluded(end)) => start >= end,
+            (Bound::Unbounded, Bound::Excluded(end)) => end.is_empty(),
             (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
         }
     }
@@ -48,5 +49,7 @@ mod tests {
             assert_eq!(Bounds::is_empty(start, end), empty, "{start:?} to {end:?}");
         }
         assert!(!Bounds::is_empty(Bound::Unbounded, Bound::Unbounded));
+        assert!(Bounds::is_empty(Bound::Unbounded, excluded(b"")));
+        assert!(!Bounds::is_empty(Bound::Unbounded, included(b"")));
     }
 }

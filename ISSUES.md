@@ -10,7 +10,6 @@
 - Mark `Isolation` as `#[non_exhaustive]` so new isolation levels can be added without a breaking change.
 - Return the assigned sequence number from `Store::set_stamped`, or avoid discarding it on single-operation stamped writes.
 - Prevent cross-store `Savepoint` ID collisions, since `Savepoint::new` is public and each store starts its savepoint IDs at zero.
-- Treat `(Bound::Unbounded, Bound::Excluded(b""))` as empty in `Bounds::is_empty`, since no key is below the empty slice.
 - Prevent torn intra-transaction views when concurrent tasks share a `Transaction` across async page loads.
 - Bound `LaterWrites` memory growth under long-lived idle readers.
 - Pre-validate `LaterWrites` before taking the index's write lock in `try_commit`, and reduce work done under the exclusive write lock during `delete_range` and logging.
