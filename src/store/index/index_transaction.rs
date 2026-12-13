@@ -41,8 +41,8 @@ struct AccessSet {
     reads: Reads,
     writes: Writes,
 
-    /// Each savepoint with the writes as they were when it was made, oldest first.
-    savepoints: Vec<(Savepoint, Writes)>,
+    /// Each savepoint with the undo mark in `writes` when it was made, oldest first.
+    savepoints: Vec<(Savepoint, usize)>,
 }
 
 /// A value to read from the index's file, with the pin that keeps it there.
@@ -884,8 +884,8 @@ impl<I: Index> IndexTransaction<'_, I> {
     pub(crate) fn savepoint(&self) -> Savepoint {
         let mut access: MutexGuard<AccessSet> = self.access();
         let savepoint: Savepoint = Savepoint::new(self.store.next_savepoint_id());
-        let writes: Writes = access.writes.clone();
-        access.savepoints.push((savepoint, writes));
+        let mark: usize = access.writes.mark();
+        access.savepoints.push((savepoint, mark));
         savepoint
     }
 
@@ -903,8 +903,9 @@ impl<I: Index> IndexTransaction<'_, I> {
             .iter()
             .position(|(saved, _)| *saved == savepoint)
             .ok_or(Error::UnknownSavepoint)?;
+        let mark: usize = access.savepoints[index].1;
         access.savepoints.truncate(index + 1);
-        access.writes = access.savepoints[index].1.clone();
+        access.writes.rollback(mark);
         Ok(())
     }
 }

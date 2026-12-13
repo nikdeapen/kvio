@@ -11,7 +11,6 @@
 - Prevent torn intra-transaction views when concurrent tasks share a `Transaction` across async page loads.
 - Bound `LaterWrites` memory growth under long-lived idle readers.
 - Handle poisoned locks instead of silently continuing with `PoisonError::into_inner` after a panic during a mutation.
-- Avoid quadratic savepoint cloning in `IndexTransaction::savepoint` and `rollback_to`, and coalesce deleted ranges in `Writes`.
 
 ## Disk Store
 
