@@ -99,6 +99,15 @@ impl BlockAllocator {
         self.len
     }
 
+    /// Gets the total number of free blocks available for reuse.
+    pub(crate) fn free_blocks(&self) -> u64 {
+        let frozen: u64 = self
+            .frozen
+            .as_ref()
+            .map_or(0, |runs| runs.iter().map(|run| run.end - run.start).sum());
+        self.free.blocks() + frozen
+    }
+
     /// Gets the free runs, each as its first block and the block after it.
     #[cfg(test)]
     pub(crate) fn free(&self) -> Vec<(u64, u64)> {

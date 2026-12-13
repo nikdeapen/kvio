@@ -345,7 +345,6 @@ impl Tree {
     }
 
     /// Gets the number of bytes that the pages in memory count for.
-    #[cfg(test)]
     pub(crate) fn memory_len(&self) -> usize {
         self.pages.memory_len()
     }

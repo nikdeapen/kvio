@@ -1,10 +1,12 @@
 pub use disk_options::*;
 pub use disk_snapshot::*;
+pub use disk_stats::*;
 pub use disk_store::*;
 pub use disk_transaction::*;
 
 mod disk_options;
 mod disk_snapshot;
+mod disk_stats;
 mod disk_store;
 mod disk_transaction;
 

@@ -18,6 +18,9 @@ pub(crate) struct BlockRuns {
     /// # Note
     /// - A region without one has no run of two blocks or more.
     bounds: BTreeMap<u64, u64>,
+
+    /// The total number of blocks across all runs.
+    blocks: u64,
 }
 
 impl BlockRuns {
@@ -41,6 +44,11 @@ impl BlockRuns {
     /// Gets the number of runs.
     pub(crate) fn len(&self) -> usize {
         self.runs.len()
+    }
+
+    /// Gets the total number of blocks across all runs.
+    pub(crate) fn blocks(&self) -> u64 {
+        self.blocks
     }
 
     /// Gets the runs in rising order.
@@ -79,6 +87,7 @@ impl BlockRuns {
     pub(crate) fn insert(&mut self, run: Range<u64>) {
         debug_assert!(!self.is_overlapping(&run));
 
+        self.blocks += run.end - run.start;
         let start: u64 = match self.runs.range(..run.start).next_back() {
             Some((start, end)) if *end == run.start => *start,
             _ => run.start,
@@ -119,6 +128,9 @@ impl BlockRuns {
             .collect();
         for (start, end) in overlaps {
             self.runs.remove(&start);
+            let cut_start: u64 = start.max(run.start);
+            let cut_end: u64 = end.min(run.end);
+            self.blocks -= cut_end - cut_start;
             if start < run.start {
                 self.put(start..run.start);
             }
@@ -336,6 +348,7 @@ mod tests {
                 }
             }
             assert!(set.is_bounded(), "round: {round}");
+            assert_eq!(set.blocks(), blocks.len() as u64, "round: {round}");
             let all: Vec<u64> = set.runs().flatten().collect();
             assert!(all.iter().eq(&blocks), "round: {round}");
         }

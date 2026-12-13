@@ -233,6 +233,20 @@ impl<F: BlockFile> Log<F> {
             sequence: state.durable,
         }
     }
+
+    /// Gets the durable sequence, log bytes since `checkpoint_block`, spanned blocks, and free blocks.
+    pub(crate) fn stats(&self, checkpoint_block: u64) -> (u64, u64, u64, u64) {
+        let (durable, log_bytes): (u64, u64) = {
+            let state: MutexGuard<LogState> = self.state();
+            let start_bytes: u64 = checkpoint_block.saturating_mul(BlockBuf::BLOCK_SIZE as u64);
+            (state.durable, state.len().saturating_sub(start_bytes))
+        };
+        let (total_blocks, free_blocks): (u64, u64) = {
+            let allocator: MutexGuard<BlockAllocator> = self.allocator();
+            (allocator.len(), allocator.free_blocks())
+        };
+        (durable, log_bytes, total_blocks, free_blocks)
+    }
 }
 
 impl<F: BlockFile> Log<F> {

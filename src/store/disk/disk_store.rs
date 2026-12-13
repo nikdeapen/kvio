@@ -1,7 +1,8 @@
 use crate::disk::{
-    BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions, DiskSnapshot,
-    DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log, LogPosition, LogReader, LogRecord,
-    LogSegment, MapImage, PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
+    BlockAllocator, BlockBuf, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions,
+    DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log, LogPosition,
+    LogReader, LogRecord, LogSegment, MapImage, PendingImage, StdFile, StoreFile, StoreHeader,
+    Tree, TreeImage,
 };
 use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
 use crate::{Error, Index, IndexRead, IndexStore, KeyRange, KeyWrites, Store};
@@ -406,6 +407,30 @@ impl DiskStore {
     /// - Calling it more than once has no further effect.
     pub fn stop_checkpoints(&self) {
         self.log.stop_grown();
+    }
+
+    /// Gets runtime statistics for the store.
+    ///
+    /// # Note
+    /// - Fields are sampled without blocking writes and reflect a recent point in time.
+    pub fn stats(&self) -> DiskStats {
+        let latest: StoreHeader = self.checkpoints.latest();
+        let (durable, log_bytes, total_blocks, free_blocks): (u64, u64, u64, u64) =
+            self.log.stats(latest.log.block);
+        let cache_bytes: usize = self.store.read().memory_len();
+        let checkpoint_sequence: u64 = latest.sequence;
+        let durable_sequence: u64 = durable.max(checkpoint_sequence);
+        let sequence: u64 = self.store.sequence().max(durable_sequence);
+        let block_size: u64 = BlockBuf::BLOCK_SIZE as u64;
+        DiskStats {
+            sequence,
+            durable_sequence,
+            checkpoint_sequence,
+            file_bytes: total_blocks.saturating_mul(block_size),
+            free_bytes: free_blocks.saturating_mul(block_size),
+            log_bytes,
+            cache_bytes,
+        }
     }
 
     /// Runs `action` in a transaction, retrying on [Error::Conflict].
@@ -1526,6 +1551,50 @@ mod tests {
             Error::UnknownFormat
         );
         assert_eq!(std::fs::read(non_store.path()).unwrap(), b"not a store");
+    }
+
+    #[test]
+    fn stats_track_commits_durability_checkpoints_and_cache() {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+        let initial: DiskStats = store.stats();
+        assert_eq!(initial.sequence, 0);
+        assert_eq!(initial.durable_sequence, 0);
+        assert_eq!(initial.checkpoint_sequence, 0);
+        assert_eq!(initial.log_bytes, 0);
+        assert!(initial.file_bytes >= StoreHeader::END * BlockBuf::BLOCK_SIZE as u64);
+        assert!(initial.cache_bytes > 0);
+
+        // Deferred commit advances sequence and log_bytes before durable_sequence.
+        let tx: DiskTransaction<'_> = store.begin();
+        assert_eq!(block_on(tx.set(b"a", &[1; 500])), Ok(()));
+        assert_eq!(
+            block_on(tx.commit_with_durability(Durability::Deferred)),
+            Ok(1)
+        );
+        let deferred: DiskStats = store.stats();
+        assert_eq!(deferred.sequence, 1);
+        assert_eq!(deferred.durable_sequence, 0);
+        assert_eq!(deferred.checkpoint_sequence, 0);
+        assert!(deferred.log_bytes > 0);
+
+        // Immediate commit flushes both commits into the log.
+        assert_eq!(block_on(store.set(b"b", &[2; 500])), Ok(()));
+        let synced: DiskStats = store.stats();
+        assert_eq!(synced.sequence, 2);
+        assert_eq!(synced.durable_sequence, 2);
+        assert_eq!(synced.checkpoint_sequence, 0);
+        assert!(synced.log_bytes >= BlockBuf::BLOCK_SIZE as u64);
+
+        // Checkpoint advances checkpoint_sequence and resets pending log bytes.
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        let checkpointed: DiskStats = store.stats();
+        assert_eq!(checkpointed.sequence, 2);
+        assert_eq!(checkpointed.durable_sequence, 2);
+        assert_eq!(checkpointed.checkpoint_sequence, 2);
+        assert_eq!(checkpointed.log_bytes, 0);
+        assert!(checkpointed.free_bytes <= checkpointed.file_bytes);
     }
 
     #[test]
