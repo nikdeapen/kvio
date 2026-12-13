@@ -3,12 +3,75 @@ use crate::transact::Isolation;
 use crate::{Direction, Error, HeldUses, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::ops::Bound;
+use std::ops::{Bound, Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The next savepoint id across every store in the process.
 static NEXT_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
+
+/// The index and recent commit keys protected by the store's lock.
+#[derive(Debug)]
+struct State<I> {
+    index: I,
+    recent: RecentWrites,
+}
+
+/// A shared read guard for the index of an [IndexStore].
+pub(crate) struct IndexRead<'a, I> {
+    guard: RwLockReadGuard<'a, State<I>>,
+}
+
+/// An exclusive write guard for the index of an [IndexStore].
+pub(crate) struct IndexWrite<'a, I> {
+    guard: RwLockWriteGuard<'a, State<I>>,
+}
+
+impl<I> Deref for IndexRead<'_, I> {
+    type Target = I;
+
+    fn deref(&self) -> &I {
+        &self.guard.index
+    }
+}
+
+impl<I> Deref for IndexWrite<'_, I> {
+    type Target = I;
+
+    fn deref(&self) -> &I {
+        &self.guard.index
+    }
+}
+
+impl<I> DerefMut for IndexWrite<'_, I> {
+    fn deref_mut(&mut self) -> &mut I {
+        &mut self.guard.index
+    }
+}
+
+impl<I> IndexRead<'_, I> {
+    //! Properties
+
+    /// Gets the keys that the recent commits wrote.
+    pub(super) fn recent(&self) -> &RecentWrites {
+        &self.guard.recent
+    }
+}
+
+impl<I> IndexWrite<'_, I> {
+    //! Properties
+
+    /// Gets the keys that the recent commits wrote.
+    pub(super) fn recent(&self) -> &RecentWrites {
+        &self.guard.recent
+    }
+
+    /// Splits the guard into mutable references to the index and recent commit keys.
+    pub(super) fn split_mut(&mut self) -> (&mut I, &mut RecentWrites) {
+        let state: &mut State<I> = &mut self.guard;
+        (&mut state.index, &mut state.recent)
+    }
+}
 
 /// The committed entries of a store behind a lock, which its transactions share.
 ///
@@ -16,12 +79,10 @@ static NEXT_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
 /// - The index's version is kept beside the lock as well, so a transaction begins without it.
 #[derive(Debug)]
 pub(crate) struct IndexStore<I> {
-    index: RwLock<I>,
+    state: RwLock<State<I>>,
 
     /// The version of the index, as of the last commit applied to it.
     version: AtomicU64,
-
-    recent: RecentWrites,
 }
 
 /// The ranges and keys of a commit that is yet to be applied.
@@ -32,10 +93,14 @@ impl<I: Index> IndexStore<I> {
 
     /// Creates the [IndexStore] of the `index`.
     pub(crate) fn new(index: I) -> Self {
-        Self {
-            version: AtomicU64::new(index.version()),
-            index: RwLock::new(index),
+        let version: AtomicU64 = AtomicU64::new(index.version());
+        let state: State<I> = State {
+            index,
             recent: RecentWrites::default(),
+        };
+        Self {
+            state: RwLock::new(state),
+            version,
         }
     }
 }
@@ -50,23 +115,22 @@ impl<I: Index> IndexStore<I> {
     //! Locks
 
     /// Locks the index for reading.
-    pub(crate) fn read(&self) -> RwLockReadGuard<'_, I> {
-        self.index.read().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn read(&self) -> IndexRead<'_, I> {
+        IndexRead {
+            guard: self.state.read().unwrap_or_else(PoisonError::into_inner),
+        }
     }
 
     /// Locks the index for writing.
-    pub(crate) fn write(&self) -> RwLockWriteGuard<'_, I> {
-        self.index.write().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn write(&self) -> IndexWrite<'_, I> {
+        IndexWrite {
+            guard: self.state.write().unwrap_or_else(PoisonError::into_inner),
+        }
     }
 }
 
 impl<I: Index> IndexStore<I> {
     //! Properties
-
-    /// Gets the keys that the recent commits wrote.
-    pub(super) fn recent(&self) -> &RecentWrites {
-        &self.recent
-    }
 
     /// Gets the sequence number of the last commit.
     ///
@@ -106,7 +170,7 @@ impl<I: Index<Missing = Infallible, Stored = Infallible>> IndexStore<I> {
 
     /// Gets the sequence number of the last commit, with a copy of every key and its value.
     pub(crate) fn entries(&self) -> (u64, BTreeMap<Vec<u8>, Vec<u8>>) {
-        let index: RwLockReadGuard<I> = self.read();
+        let index: IndexRead<I> = self.read();
         let entries = index.range(Bound::Unbounded, Bound::Unbounded, Direction::Forward);
         let entries: BTreeMap<Vec<u8>, Vec<u8>> = entries
             .map(|Ok((key, entry))| (key.to_vec(), entry.value.bytes().to_vec()))
@@ -213,7 +277,7 @@ impl<I: Index> IndexStore<I> {
         sequence: u64,
         pending: &mut Pending,
     ) -> Result<(), ReadStop<I::Missing>> {
-        let mut index: RwLockWriteGuard<I> = self.write();
+        let mut index: IndexWrite<I> = self.write();
         if let Some((ranges, keys)) = pending.as_ref()
             && let Some(missing) = index.missing(ranges, keys.keys().map(Vec::as_slice))
         {

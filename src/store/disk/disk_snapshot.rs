@@ -1,10 +1,10 @@
 use crate::disk::{MissingPage, StoreFile, Tree, ValueRun};
 use crate::{
     Bounds, Buffers, CountRange, Direction, Error, Exists, Get, GetMany, Index, IndexEntry,
-    IndexStore, IndexValue, KeyValue, ReadStop, Scan, ScanKeys, ScanPosition, Snapshot, ValueRead,
+    IndexRead, IndexStore, IndexValue, KeyValue, ReadStop, Scan, ScanKeys, ScanPosition, Snapshot,
+    ValueRead,
 };
 use std::ops::Bound;
-use std::sync::RwLockReadGuard;
 
 /// A view of a [DiskStore](crate::disk::DiskStore) as it was at one moment.
 ///
@@ -77,7 +77,7 @@ impl DiskSnapshot<'_> {
         key: &[u8],
         buffer: Option<&mut Vec<u8>>,
     ) -> Result<ValueRead<ValueRun>, ReadStop<MissingPage>> {
-        let tree: RwLockReadGuard<Tree> = self.store.read();
+        let tree: IndexRead<Tree> = self.store.read();
         let entry: Option<IndexEntry<ValueRun>> =
             tree.get_at(key, self.sequence).map_err(ReadStop::Missing)?;
         Ok(ValueRead::new(
@@ -132,7 +132,7 @@ impl DiskSnapshot<'_> {
         position: &mut ScanPosition,
         visit: &mut impl FnMut(usize, &[u8], IndexValue<ValueRun>),
     ) -> Result<(), ReadStop<MissingPage>> {
-        let tree: RwLockReadGuard<Tree> = self.store.read();
+        let tree: IndexRead<Tree> = self.store.read();
         let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = position.rest(start, end, direction);
         let mut entries = tree.range_at(start, end, direction, self.sequence);
         let (mut count, mut last): (usize, Option<&[u8]>) = (position.count(), None);

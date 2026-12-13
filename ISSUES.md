@@ -12,7 +12,6 @@
 - Bound `LaterWrites` memory growth under long-lived idle readers.
 - Handle poisoned locks instead of silently continuing with `PoisonError::into_inner` after a panic during a mutation.
 - Run one-shot `Store` reads without full OCC transaction tracking, so they don't pin `RecentWrites` and force concurrent commits to materialize written keys.
-- Remove the redundant `RwLock` inside `RecentWrites`, since every caller already holds the index lock in the matching mode.
 - Avoid quadratic savepoint cloning in `IndexTransaction::savepoint` and `rollback_to`, and coalesce deleted ranges in `Writes`.
 
 ## Disk Store

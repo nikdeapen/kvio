@@ -4,10 +4,9 @@ use crate::disk::{
     MapImage, PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
 };
 use crate::transact::Isolation;
-use crate::{Error, Index, IndexStore, KeyRange, KeyWrites, Store};
+use crate::{Error, Index, IndexRead, IndexStore, KeyRange, KeyWrites, Store};
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::RwLockReadGuard;
 
 /// A key-value store in a file.
 ///
@@ -277,7 +276,7 @@ impl DiskStore {
 
     /// Locks the tree for reading.
     #[cfg(test)]
-    pub(super) fn tree(&self) -> RwLockReadGuard<'_, Tree> {
+    pub(super) fn tree(&self) -> IndexRead<'_, Tree> {
         self.store.read()
     }
 
@@ -361,7 +360,7 @@ impl DiskStore {
 
     /// Makes an image of the changed pages without a map, as [DiskStore::image] does.
     fn pages_image(&self, latest: u64) -> Option<TreeImage> {
-        let tree: RwLockReadGuard<Tree> = self.store.read();
+        let tree: IndexRead<Tree> = self.store.read();
         if tree.version() == latest {
             return None;
         }
