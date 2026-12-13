@@ -25,7 +25,7 @@
 - Avoid blocking async executor threads with synchronous `StdFile` syscalls and the `std::thread::yield_now` spin loop in `Log::free`.
 - Document that `DiskStore` currently only builds on Unix, or add cross-platform file I/O support.
 - Distinguish mid-log corruption from normal end-of-log during recovery, and frame flushes so block-boundary zero padding doesn't trigger spurious multi-MiB reads.
-- Give `DiskStore::run_checkpoints` a graceful shutdown mechanism and refresh `latest` when manual checkpoints advance it.
+- Give `DiskStore::run_checkpoints` a graceful shutdown mechanism.
 - Validate extreme `DiskOptions` values such as `cache_bytes == 0` and `checkpoint_log_bytes == 0`.
 - Revisit the dropped-checkpoint header overwrite assumption in `StoreHeader` before backing `BlockFile` with truly asynchronous I/O.
 - Leave `DiskSnapshot` output buffers unmodified if a stored large-value read fails partway through `get_many_into` or `scan_into`.

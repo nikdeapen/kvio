@@ -334,10 +334,14 @@ impl DiskStore {
     /// - The error that failed the store.
     /// - An I/O error if a checkpoint can't be written.
     pub async fn run_checkpoints(&self) -> Result<Infallible, Error> {
+        let len: u64 = self.options.checkpoint_log_bytes;
         loop {
-            let latest: StoreHeader = self.checkpoints.latest();
-            let len: u64 = self.options.checkpoint_log_bytes;
-            self.log.grown(latest.log, latest.sequence, len).await?;
+            self.log
+                .grown(len, || {
+                    let latest: StoreHeader = self.checkpoints.latest();
+                    (latest.log, latest.sequence)
+                })
+                .await?;
             self.checkpoint().await?;
         }
     }

@@ -139,6 +139,33 @@ fn run_checkpoints_of_an_opened_store_waits_for_the_log_of_its_options() {
 }
 
 #[test]
+fn run_checkpoints_refreshes_latest_after_a_manual_checkpoint() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let mut task = pin!(store.run_checkpoints());
+    let flag: Arc<WakeFlag> = Arc::default();
+    assert_eq!(poll(task.as_mut(), &flag), Poll::Pending);
+    for number in 0..LOG_BLOCKS / 2 {
+        set(&store, number, Durability::Immediate);
+    }
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_eq!(facts(store.latest()), (1, LOG_BLOCKS / 2, LOG_BLOCKS / 2));
+    for number in LOG_BLOCKS / 2..LOG_BLOCKS {
+        set(&store, number, Durability::Immediate);
+    }
+    assert_eq!(poll(task.as_mut(), &Arc::default()), Poll::Pending);
+    assert_eq!(facts(store.latest()), (1, LOG_BLOCKS / 2, LOG_BLOCKS / 2));
+    for number in LOG_BLOCKS..LOG_BLOCKS + LOG_BLOCKS / 2 {
+        set(&store, number, Durability::Immediate);
+    }
+    assert_eq!(poll(task.as_mut(), &Arc::default()), Poll::Pending);
+    assert_eq!(
+        facts(store.latest()),
+        (2, LOG_BLOCKS + LOG_BLOCKS / 2, LOG_BLOCKS + LOG_BLOCKS / 2)
+    );
+}
+
+#[test]
 fn run_checkpoints_counts_the_records_that_are_yet_to_be_written() {
     let file: FaultFile = FaultFile::new();
     let store: DiskStore = create(&file);

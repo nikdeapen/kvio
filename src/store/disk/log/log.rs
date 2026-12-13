@@ -341,7 +341,7 @@ impl<F: BlockFile> Log<F> {
     /// Waits until the log is long after a checkpoint, with a record that the checkpoint lacks.
     ///
     /// # Note
-    /// - The checkpoint has the commits up to the `sequence` number, and the log from the `start`.
+    /// - The `latest` function gives the checkpoint's log start and sequence number on each poll.
     /// - The log is long once its records end `len` bytes after the start, or more.
     /// - The records count for their blocks in the file, or for their bytes until they're written.
     ///
@@ -349,18 +349,18 @@ impl<F: BlockFile> Log<F> {
     /// - The error that failed the log.
     pub(crate) fn grown(
         &self,
-        start: LogPosition,
-        sequence: u64,
         len: u64,
+        latest: impl Fn() -> (LogPosition, u64) + Send,
     ) -> impl Future<Output = Result<(), Error>> + Send {
-        let len: u64 = (start.block * BlockBuf::BLOCK_SIZE as u64).saturating_add(len);
         poll_fn(move |context| {
+            let (start, sequence): (LogPosition, u64) = latest();
+            let target: u64 = (start.block * BlockBuf::BLOCK_SIZE as u64).saturating_add(len);
             let mut state: MutexGuard<LogState> = self.state();
             self.check()?;
-            if state.appended > sequence && state.len() >= len {
+            if state.appended > sequence && state.len() >= target {
                 return Poll::Ready(Ok(()));
             }
-            state.add_grown(len, context.waker());
+            state.add_grown(target, context.waker());
             Poll::Pending
         })
     }
@@ -1089,7 +1089,7 @@ mod tests {
         let start: LogPosition = log.position();
         let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
         let mut context: Context = Context::from_waker(&waker);
-        let mut grown = pin!(log.grown(start, 1, 2 * BLOCK as u64));
+        let mut grown = pin!(log.grown(2 * BLOCK as u64, move || (start, 1)));
         assert!(grown.as_mut().poll(&mut context).is_pending());
         log.append(2, &[], &set(b"b", b"2")).unwrap();
         block_on(log.sync()).unwrap();
@@ -1111,7 +1111,7 @@ mod tests {
             .unwrap();
         let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
         let mut context: Context = Context::from_waker(&waker);
-        let mut grown = pin!(log.grown(start, 1, BLOCK as u64));
+        let mut grown = pin!(log.grown(BLOCK as u64, move || (start, 1)));
         assert!(grown.as_mut().poll(&mut context).is_pending());
         assert!(!flag.is_woken());
         log.append(2, &[], &set(b"b", b"2")).unwrap();
@@ -1126,8 +1126,8 @@ mod tests {
         let start: LogPosition = log.position();
         let (near_flag, near_waker): (Arc<WakeFlag>, Waker) = flagged();
         let (_, far_waker): (Arc<WakeFlag>, Waker) = flagged();
-        let mut near = pin!(log.grown(start, 0, BLOCK as u64));
-        let mut far = pin!(log.grown(start, 0, 2 * BLOCK as u64));
+        let mut near = pin!(log.grown(BLOCK as u64, move || (start, 0)));
+        let mut far = pin!(log.grown(2 * BLOCK as u64, move || (start, 0)));
         let mut context: Context = Context::from_waker(&near_waker);
         assert!(near.as_mut().poll(&mut context).is_pending());
         let mut context: Context = Context::from_waker(&far_waker);
@@ -1152,14 +1152,16 @@ mod tests {
         let log: Log<FaultFile> = Log::new(file.clone(), allocator, BlockId::new(1), SALT, 0);
         let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
         let mut context: Context = Context::from_waker(&waker);
-        let mut grown = pin!(log.grown(log.position(), 0, BLOCK as u64));
+        let start: LogPosition = log.position();
+        let mut grown = pin!(log.grown(BLOCK as u64, move || (start, 0)));
         assert!(grown.as_mut().poll(&mut context).is_pending());
         file.fail_from(0);
         log.append(1, &[], &set(b"a", b"1")).unwrap();
         assert_eq!(block_on(log.sync()), Err(FaultFile::FAILED));
         assert!(flag.is_woken());
         assert_eq!(block_on(grown), Err(FaultFile::FAILED));
-        let later = log.grown(log.position(), 0, BLOCK as u64);
+        let start: LogPosition = log.position();
+        let later = log.grown(BLOCK as u64, move || (start, 0));
         assert_eq!(block_on(later), Err(FaultFile::FAILED));
     }
 
@@ -1285,7 +1287,8 @@ mod tests {
         let log: Log<FaultFile> = new_fault_log(&file);
         let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
         let mut context: Context = Context::from_waker(&waker);
-        let mut grown = pin!(log.grown(log.position(), 0, BLOCK as u64));
+        let start: LogPosition = log.position();
+        let mut grown = pin!(log.grown(BLOCK as u64, move || (start, 0)));
         log.append(1, &[], &set(b"a", b"1")).unwrap();
         assert!(grown.as_mut().poll(&mut context).is_pending());
         drop_flush(&file, &log);
