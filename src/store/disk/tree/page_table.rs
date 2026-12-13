@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::mem;
 use std::slice;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The pages of a [Tree](crate::disk::Tree) by id, with where each one is in the file.
 ///
@@ -67,6 +67,9 @@ pub(crate) struct PageTable {
     /// # Note
     /// - A pick moves it while the table is shared. Early writes take turns, so one does at a time.
     early_hand: AtomicUsize,
+
+    /// Whether the last early pick found no page to write, and no page became eligible since.
+    early_stuck: AtomicBool,
 }
 
 /// A page of a [PageTable], with its copy in the file.
@@ -349,6 +352,11 @@ impl PageTable {
         self.clock
     }
 
+    /// Checks whether the last early pick found no page to write, and nothing changed since.
+    pub(crate) fn is_early_stuck(&self) -> bool {
+        self.early_stuck.load(Ordering::Relaxed)
+    }
+
     /// Gets the retired blocks, oldest first.
     pub(crate) fn retired(&self) -> &[BlockId] {
         &self.retired
@@ -438,6 +446,7 @@ impl PageTable {
         self.changed.set(id, is_changed == Some(true));
         // Only a page that leaves memory, or is as its copy now, lets a page be dropped.
         self.stuck &= is_changed == Some(true);
+        *self.early_stuck.get_mut() = false;
     }
 
     /// Marks the page with the `id` as changed.
@@ -455,6 +464,7 @@ impl PageTable {
                 self.place(id);
             }
         }
+        *self.early_stuck.get_mut() = false;
     }
 
     /// Removes the page with the `id`, and gives it.
@@ -683,6 +693,9 @@ impl PageTable {
     /// - It stops once it has at least `window` pages, and they count for at least the `bytes`.
     /// - So a window of a large cache is a part of the changed pages, not each of them.
     fn early_window(&self, bytes: usize, window: usize) -> Vec<(u64, PageId)> {
+        if self.early_stuck.load(Ordering::Relaxed) {
+            return Vec::default();
+        }
         let start: usize = self.early_hand.load(Ordering::Relaxed);
         let mut hand: usize = start;
         let mut pages: Vec<(u64, PageId)> = Vec::default();
@@ -697,6 +710,9 @@ impl PageTable {
                 len += slot.counted_len() - Slot::LEN;
                 pages.push((slot.used(), id));
             }
+        }
+        if pages.is_empty() {
+            self.early_stuck.store(true, Ordering::Relaxed);
         }
         self.early_hand.store(hand, Ordering::Relaxed);
         pages
@@ -1618,5 +1634,22 @@ mod tests {
             assert_eq!(table.memory_len(), table.pages_len(), "round: {round}");
         }
         assert!(drops > 1000 && leaves > 1000, "{drops} {leaves}");
+    }
+
+    #[test]
+    fn early_write_tracks_stuck_state() {
+        let mut table: PageTable = PageTable::default();
+        let empty: PageId = table.add(Page::Leaf(LeafPage::default()));
+        assert!(!table.is_early_stuck());
+        assert!(table.changed_pages(1024).is_empty());
+        assert!(table.is_early_stuck());
+        assert!(table.changed_pages(1024).is_empty());
+        if let Some(Page::Leaf(leaf)) = table.page_mut(empty) {
+            assert!(leaf.write(b"a", 1, Some(b"1".to_vec()), 1, &mut Vec::default()));
+        }
+        table.touch(empty);
+        assert!(!table.is_early_stuck());
+        assert_eq!(table.changed_pages(1024), [empty]);
+        assert!(!table.is_early_stuck());
     }
 }

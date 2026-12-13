@@ -883,7 +883,7 @@ impl Tree {
     pub(crate) fn early_images(&self, most: usize) -> usize {
         debug_assert!(most > 0);
 
-        if !self.is_over_cache() {
+        if !self.is_over_cache() || self.pages.is_early_stuck() {
             return 0;
         }
         (self.pages.memory_len() - self.low_mark()).div_ceil(most.max(1))
@@ -904,6 +904,9 @@ impl Tree {
         mut alloc: impl FnMut(u64) -> BlockId,
     ) -> Option<TreeImage> {
         let excess: usize = self.pages.memory_len().checked_sub(self.low_mark())?;
+        if excess == 0 {
+            return None;
+        }
         let pages: Vec<PageId> = self.pages.changed_pages(excess.min(most));
         if pages.is_empty() {
             return None;
