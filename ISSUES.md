@@ -8,7 +8,6 @@
 
 - Let gets scale with threads, since each one writes to the index's read lock, which every read shares.
 - Return the assigned sequence number from `Store::set_stamped`, or avoid discarding it on single-operation stamped writes.
-- Prevent cross-store `Savepoint` ID collisions, since `Savepoint::new` is public and each store starts its savepoint IDs at zero.
 - Prevent torn intra-transaction views when concurrent tasks share a `Transaction` across async page loads.
 - Bound `LaterWrites` memory growth under long-lived idle readers.
 - Pre-validate `LaterWrites` before taking the index's write lock in `try_commit`, and reduce work done under the exclusive write lock during `delete_range` and logging.

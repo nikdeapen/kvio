@@ -1055,4 +1055,17 @@ mod tests {
         write(&store, b"c", Some(b"2"));
         assert_eq!(kept_after(&point), Some(0));
     }
+
+    #[test]
+    fn savepoints_from_different_stores_do_not_collide() {
+        let first: IndexStore<MemoryIndex> = IndexStore::default();
+        let second: IndexStore<MemoryIndex> = IndexStore::default();
+        let tx_a: IndexTransaction<MemoryIndex> = begin(&first);
+        let tx_b: IndexTransaction<MemoryIndex> = begin(&second);
+        let sp_a: Savepoint = tx_a.savepoint();
+        let sp_b: Savepoint = tx_b.savepoint();
+        assert_ne!(sp_a, sp_b);
+        assert_eq!(tx_a.rollback_to(sp_b), Err(Error::UnknownSavepoint));
+        assert_eq!(tx_b.rollback_to(sp_a), Err(Error::UnknownSavepoint));
+    }
 }

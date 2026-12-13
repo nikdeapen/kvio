@@ -7,6 +7,9 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+/// The next savepoint id across every store in the process.
+static NEXT_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
+
 /// The committed entries of a store behind a lock, which its transactions share.
 ///
 /// # Note
@@ -19,7 +22,6 @@ pub(crate) struct IndexStore<I> {
     version: AtomicU64,
 
     recent: RecentWrites,
-    savepoints: AtomicU64,
 }
 
 /// The ranges and keys of a commit that is yet to be applied.
@@ -34,7 +36,6 @@ impl<I: Index> IndexStore<I> {
             version: AtomicU64::new(index.version()),
             index: RwLock::new(index),
             recent: RecentWrites::default(),
-            savepoints: AtomicU64::default(),
         }
     }
 }
@@ -167,9 +168,9 @@ impl<I: Index> IndexStore<I> {
         }
     }
 
-    /// Makes the id of a new savepoint. No two savepoints of the store share an id.
+    /// Makes the id of a new savepoint. No two savepoints in the process share an id.
     pub(super) fn next_savepoint_id(&self) -> u64 {
-        self.savepoints.fetch_add(1, Ordering::Relaxed)
+        NEXT_SAVEPOINT.fetch_add(1, Ordering::Relaxed)
     }
 }
 
