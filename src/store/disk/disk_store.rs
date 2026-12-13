@@ -2,12 +2,13 @@ use crate::disk::{
     BlockAllocator, BlockBuf, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions,
     DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log, LogPosition,
     LogReader, LogRecord, LogSegment, MapImage, PendingImage, StdFile, StoreFile, StoreHeader,
-    Tree, TreeImage,
+    Tree, TreeImage, ValueRun,
 };
 use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
 use crate::{
-    Direction, Error, Index, IndexRead, IndexStore, KeyRange, KeyValue, KeyWrites, ReadStop, Scan,
-    Snapshot, Store,
+    Bounds, Buffers, CountRange, Direction, Error, Exists, Get, GetMany, Index, IndexRead,
+    IndexStore, IndexValue, KeyRange, KeyValue, KeyWrites, PinnedVersion, ReadStop, Scan, ScanKeys,
+    Snapshot, Store, ValueRead,
 };
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -816,6 +817,217 @@ impl Store for DiskStore {
 
     async fn sync(&self) -> Result<(), Error> {
         self.log.sync().await
+    }
+}
+
+impl DiskStore {
+    //! Fast-Path Reads
+
+    /// Reads one `key` under a single read lock, pinning only when loading a stored large value.
+    async fn read_one(&self, key: &[u8], mut buffer: Option<&mut Vec<u8>>) -> Result<bool, Error> {
+        let fast: Option<ValueRead<(ValueRun, PinnedVersion<'_, Tree>)>> = {
+            let tree: IndexRead<Tree> = self.store.read();
+            match tree.get(key) {
+                Ok(entry) => Some(ValueRead::new(
+                    entry.map(|entry| entry.value),
+                    buffer.as_deref_mut(),
+                    |run| (run, PinnedVersion::new(&self.store, &tree)),
+                )),
+                Err(_) => None,
+            }
+        };
+        let read: ValueRead<(ValueRun, PinnedVersion<'_, Tree>)> = match fast {
+            Some(read) => read,
+            None => {
+                let attempt = || {
+                    let tree: IndexRead<Tree> = self.store.read();
+                    let entry = tree.get(key).map_err(ReadStop::Missing)?;
+                    Ok(ValueRead::new(
+                        entry.map(|entry| entry.value),
+                        buffer.as_deref_mut(),
+                        |run| (run, PinnedVersion::new(&self.store, &tree)),
+                    ))
+                };
+                self.store.retry(self.log.file(), attempt).await?
+            }
+        };
+        match (read, buffer) {
+            (ValueRead::Stored((run, pinned)), Some(buf)) => {
+                Tree::read_value(self.log.file(), run, buf).await?;
+                drop(pinned);
+                Ok(true)
+            }
+            (ValueRead::Stored(_), None) => Ok(true),
+            (ValueRead::Done(exists), _) => Ok(exists),
+        }
+    }
+}
+
+impl Get for DiskStore {
+    async fn get_into(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
+        self.read_one(key, Some(value)).await
+    }
+}
+
+impl Exists for DiskStore {
+    async fn exists(&self, key: &[u8]) -> Result<bool, Error> {
+        self.read_one(key, None).await
+    }
+}
+
+impl GetMany for DiskStore {
+    async fn get_many_into(
+        &self,
+        keys: &[&[u8]],
+        values: &mut Vec<Option<Vec<u8>>>,
+    ) -> Result<(), Error> {
+        if keys.is_empty() {
+            values.clear();
+            return Ok(());
+        }
+        {
+            let tree: IndexRead<Tree> = self.store.read();
+            let mut inline: Vec<Option<&[u8]>> = Vec::with_capacity(keys.len());
+            let mut fast: bool = true;
+            for key in keys {
+                match tree.get(key) {
+                    Ok(Some(entry)) => match entry.value {
+                        IndexValue::Bytes(bytes) => inline.push(Some(bytes)),
+                        IndexValue::Stored(_) => {
+                            fast = false;
+                            break;
+                        }
+                    },
+                    Ok(None) => inline.push(None),
+                    Err(_) => {
+                        fast = false;
+                        break;
+                    }
+                }
+            }
+            if fast {
+                for (index, found) in inline.into_iter().enumerate() {
+                    Buffers::set_value(values, index, found);
+                }
+                values.truncate(keys.len());
+                return Ok(());
+            }
+        }
+        self.snapshot().get_many_into(keys, values).await
+    }
+}
+
+impl Scan for DiskStore {
+    async fn scan_into(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        direction: Direction,
+        limit: usize,
+        entries: &mut Vec<KeyValue>,
+    ) -> Result<(), Error> {
+        if limit == 0 || Bounds::is_empty(start, end) {
+            entries.clear();
+            return Ok(());
+        }
+        {
+            let tree: IndexRead<Tree> = self.store.read();
+            let mut found: Vec<(&[u8], &[u8])> = Vec::with_capacity(limit.min(1024));
+            let mut fast: bool = true;
+            for item in tree.range(start, end, direction).take(limit) {
+                match item {
+                    Ok((key, entry)) => match entry.value {
+                        IndexValue::Bytes(bytes) => found.push((key, bytes)),
+                        IndexValue::Stored(_) => {
+                            fast = false;
+                            break;
+                        }
+                    },
+                    Err(_) => {
+                        fast = false;
+                        break;
+                    }
+                }
+            }
+            if fast {
+                let count: usize = found.len();
+                for (index, (key, value)) in found.into_iter().enumerate() {
+                    Buffers::set_entry(entries, index, key, value);
+                }
+                entries.truncate(count);
+                return Ok(());
+            }
+        }
+        self.snapshot()
+            .scan_into(start, end, direction, limit, entries)
+            .await
+    }
+}
+
+impl ScanKeys for DiskStore {
+    async fn scan_keys_into(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        direction: Direction,
+        limit: usize,
+        keys: &mut Vec<Vec<u8>>,
+    ) -> Result<(), Error> {
+        if limit == 0 || Bounds::is_empty(start, end) {
+            keys.clear();
+            return Ok(());
+        }
+        {
+            let tree: IndexRead<Tree> = self.store.read();
+            let mut found: Vec<&[u8]> = Vec::with_capacity(limit.min(1024));
+            let mut fast: bool = true;
+            for item in tree.range(start, end, direction).take(limit) {
+                match item {
+                    Ok((key, _)) => found.push(key),
+                    Err(_) => {
+                        fast = false;
+                        break;
+                    }
+                }
+            }
+            if fast {
+                let count: usize = found.len();
+                for (index, key) in found.into_iter().enumerate() {
+                    Buffers::set_key(keys, index, key);
+                }
+                keys.truncate(count);
+                return Ok(());
+            }
+        }
+        self.snapshot()
+            .scan_keys_into(start, end, direction, limit, keys)
+            .await
+    }
+}
+
+impl CountRange for DiskStore {
+    async fn count_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, Error> {
+        if Bounds::is_empty(start, end) {
+            return Ok(0);
+        }
+        {
+            let tree: IndexRead<Tree> = self.store.read();
+            let mut count: u64 = 0;
+            let mut fast: bool = true;
+            for item in tree.range(start, end, Direction::Forward) {
+                match item {
+                    Ok(_) => count += 1,
+                    Err(_) => {
+                        fast = false;
+                        break;
+                    }
+                }
+            }
+            if fast {
+                return Ok(count);
+            }
+        }
+        self.snapshot().count_range(start, end).await
     }
 }
 

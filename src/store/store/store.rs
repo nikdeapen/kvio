@@ -1,8 +1,5 @@
 use crate::transact::{Isolation, Transaction};
-use crate::{
-    CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan,
-    ScanKeys, Set, SetStamped, Snapshot,
-};
+use crate::{Delete, DeleteRange, Error, Read, Set, SetStamped, Snapshot};
 use std::ops::Bound;
 
 /// A key-value store.
@@ -13,7 +10,7 @@ use std::ops::Bound;
 ///   start with it.
 /// - Its [Read](crate::Read) operations run on a snapshot, and its [Write](crate::Write)
 ///   operations each run in their own transaction.
-pub trait Store: Sync {
+pub trait Store: Read + Sync {
     type Transaction<'a>: Transaction
     where
         Self: 'a;
@@ -43,28 +40,6 @@ pub trait Store: Sync {
 
     /// Makes every commit that ended before it started durable.
     fn sync(&self) -> impl Future<Output = Result<(), Error>> + Send;
-}
-
-impl<S: Store> Get for S {
-    async fn get_into(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
-        self.snapshot().get_into(key, value).await
-    }
-}
-
-impl<S: Store> GetMany for S {
-    async fn get_many_into(
-        &self,
-        keys: &[&[u8]],
-        values: &mut Vec<Option<Vec<u8>>>,
-    ) -> Result<(), Error> {
-        self.snapshot().get_many_into(keys, values).await
-    }
-}
-
-impl<S: Store> Exists for S {
-    async fn exists(&self, key: &[u8]) -> Result<bool, Error> {
-        self.snapshot().exists(key).await
-    }
 }
 
 impl<S: Store> Set for S {
@@ -101,41 +76,5 @@ impl<S: Store> DeleteRange for S {
         transaction.delete_range(start, end).await?;
         transaction.commit().await?;
         Ok(())
-    }
-}
-
-impl<S: Store> Scan for S {
-    async fn scan_into(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        direction: Direction,
-        limit: usize,
-        entries: &mut Vec<KeyValue>,
-    ) -> Result<(), Error> {
-        self.snapshot()
-            .scan_into(start, end, direction, limit, entries)
-            .await
-    }
-}
-
-impl<S: Store> ScanKeys for S {
-    async fn scan_keys_into(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        direction: Direction,
-        limit: usize,
-        keys: &mut Vec<Vec<u8>>,
-    ) -> Result<(), Error> {
-        self.snapshot()
-            .scan_keys_into(start, end, direction, limit, keys)
-            .await
-    }
-}
-
-impl<S: Store> CountRange for S {
-    async fn count_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, Error> {
-        self.snapshot().count_range(start, end).await
     }
 }

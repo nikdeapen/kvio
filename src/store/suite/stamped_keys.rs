@@ -1,7 +1,7 @@
 use crate::store::suite::block_on;
 use crate::transact::Transaction;
 use crate::{
-    CountRange, Delete, DeleteRange, Direction, Error, Get, KeyValue, Scan, Set, SetStamped, Store,
+    CountRange, Delete, DeleteRange, Direction, Error, KeyValue, Scan, Set, SetStamped, Store,
 };
 use std::ops::Bound;
 

@@ -8,7 +8,81 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::mem;
 use std::ops::Bound;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+
+/// Cache-line-padded pin delta for the tree's current version.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct PinShard(AtomicIsize);
+
+/// Tracks pinned versions with lock-free sharded counters for the current version.
+#[derive(Debug)]
+struct PinTable {
+    current: Box<[PinShard]>,
+    old: Mutex<BTreeMap<u64, usize>>,
+}
+
+impl PinTable {
+    /// Creates a pin table sized to the host core count.
+    fn new() -> Self {
+        let count: usize = std::thread::available_parallelism()
+            .map_or(8, |n| n.get().next_power_of_two())
+            .clamp(8, 64);
+        let current: Box<[PinShard]> = (0..count).map(|_| PinShard::default()).collect();
+        Self {
+            current,
+            old: Mutex::default(),
+        }
+    }
+
+    /// Gets the calling thread's shard index.
+    fn shard(&self) -> usize {
+        static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed);
+        }
+        SHARD.with(|index| *index) & (self.current.len() - 1)
+    }
+
+    /// Increments the pin count for the current version without locking.
+    fn pin_current(&self) {
+        self.current[self.shard()].0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Decrements the pin count for the current version without locking.
+    fn unpin_current(&self) {
+        self.current[self.shard()].0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Drains current-version shard deltas under exclusive tree access.
+    fn drain_current(&mut self) -> usize {
+        let mut total: isize = 0;
+        for shard in &mut self.current {
+            total += *shard.0.get_mut();
+            *shard.0.get_mut() = 0;
+        }
+        debug_assert!(total >= 0);
+        total as usize
+    }
+
+    /// Checks whether any version is currently pinned.
+    #[cfg(test)]
+    fn is_pinned(&self) -> bool {
+        let current: isize = self
+            .current
+            .iter()
+            .map(|shard| shard.0.load(Ordering::Relaxed))
+            .sum();
+        current > 0 || !self.old.lock().expect("tree pins lock poisoned").is_empty()
+    }
+}
+
+impl Default for PinTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// A B+tree of the committed entries of a store.
 ///
@@ -35,7 +109,7 @@ pub(crate) struct Tree {
     pages: PageTable,
 
     /// The number of pins of each pinned version.
-    pins: Mutex<BTreeMap<u64, usize>>,
+    pins: PinTable,
 
     /// The keys with old values kept for pins, each with the version at which one can drop.
     stale: BinaryHeap<Reverse<(u64, Vec<u8>)>>,
@@ -88,7 +162,7 @@ impl Tree {
             version,
             root: PageId::new(0),
             pages: PageTable::default(),
-            pins: Mutex::default(),
+            pins: PinTable::default(),
             stale: BinaryHeap::default(),
             stale_keys: HashSet::default(),
             shrunk: Vec::default(),
@@ -272,12 +346,16 @@ impl Index for Tree {
     }
 
     fn pin(&self) -> u64 {
-        *self.pins().entry(self.version).or_default() += 1;
+        self.pins.pin_current();
         self.version
     }
 
     fn unpin(&self, version: u64) {
-        let Ok(mut pins) = self.pins.lock() else {
+        if version == self.version {
+            self.pins.unpin_current();
+            return;
+        }
+        let Ok(mut pins) = self.pins.old.lock() else {
             return;
         };
         debug_assert!(pins.contains_key(&version));
@@ -391,18 +469,18 @@ impl Tree {
     /// Checks whether a version is pinned.
     #[cfg(test)]
     pub(crate) fn is_pinned(&self) -> bool {
-        !self.pins().is_empty()
-    }
-
-    /// Locks the pins.
-    fn pins(&self) -> MutexGuard<'_, BTreeMap<u64, usize>> {
-        self.pins.lock().expect("tree pins lock poisoned")
+        self.pins.is_pinned()
     }
 
     /// Gets the oldest version that a read can ask for once the commit with the `sequence` is made.
     fn horizon(&mut self, sequence: u64) -> u64 {
-        let pins: &BTreeMap<u64, usize> = self.pins.get_mut().expect("tree pins lock poisoned");
-        pins.first_key_value()
+        let current: usize = self.pins.drain_current();
+        let old: &mut BTreeMap<u64, usize> =
+            self.pins.old.get_mut().expect("tree pins lock poisoned");
+        if current > 0 {
+            *old.entry(self.version).or_default() += current;
+        }
+        old.first_key_value()
             .map_or(sequence, |(version, _)| *version)
     }
 }

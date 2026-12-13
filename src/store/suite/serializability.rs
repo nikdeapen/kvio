@@ -1,6 +1,6 @@
 use crate::store::suite::{History, Model, Operation, Random, Record, block_on};
 use crate::transact::Transaction;
-use crate::{Direction, Error, KeyValue, Scan, Snapshot, Store};
+use crate::{Direction, Error, KeyValue, Snapshot, Store};
 use std::ops::Bound;
 use std::thread::{self, ScopedJoinHandle};
 

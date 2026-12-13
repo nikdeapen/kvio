@@ -1,6 +1,6 @@
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
-use crate::{Get, Set, Snapshot, Store};
+use crate::{Set, Snapshot, Store};
 
 pub(crate) fn empty_store<S: Store>(store: &S) {
     assert_eq!(block_on(store.sync()), Ok(()));

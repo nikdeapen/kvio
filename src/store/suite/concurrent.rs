@@ -1,8 +1,6 @@
 use crate::store::suite::{Random, block_on};
 use crate::transact::Transaction;
-use crate::{
-    CountRange, Direction, Error, Get, GetMany, KeyValue, Scan, Set, SetStamped, Snapshot, Store,
-};
+use crate::{Direction, Error, Get, GetMany, KeyValue, Scan, Set, SetStamped, Snapshot, Store};
 use std::ops::Bound;
 use std::thread;
 

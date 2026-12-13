@@ -1,7 +1,10 @@
 use crate::memory::{Entry, MemoryIndex, MemorySnapshot, MemoryTransaction};
 use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
-use crate::{Error, IndexStore, Store};
+use crate::{
+    CountRange, Direction, Error, Exists, Get, GetMany, IndexStore, KeyValue, Scan, ScanKeys, Store,
+};
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 
 /// A key-value store held in memory.
@@ -64,6 +67,64 @@ impl Store for MemoryStore {
 
     async fn sync(&self) -> Result<(), Error> {
         Ok(())
+    }
+}
+
+impl Get for MemoryStore {
+    async fn get_into(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
+        self.snapshot().get_into(key, value).await
+    }
+}
+
+impl GetMany for MemoryStore {
+    async fn get_many_into(
+        &self,
+        keys: &[&[u8]],
+        values: &mut Vec<Option<Vec<u8>>>,
+    ) -> Result<(), Error> {
+        self.snapshot().get_many_into(keys, values).await
+    }
+}
+
+impl Exists for MemoryStore {
+    async fn exists(&self, key: &[u8]) -> Result<bool, Error> {
+        self.snapshot().exists(key).await
+    }
+}
+
+impl Scan for MemoryStore {
+    async fn scan_into(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        direction: Direction,
+        limit: usize,
+        entries: &mut Vec<KeyValue>,
+    ) -> Result<(), Error> {
+        self.snapshot()
+            .scan_into(start, end, direction, limit, entries)
+            .await
+    }
+}
+
+impl ScanKeys for MemoryStore {
+    async fn scan_keys_into(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        direction: Direction,
+        limit: usize,
+        keys: &mut Vec<Vec<u8>>,
+    ) -> Result<(), Error> {
+        self.snapshot()
+            .scan_keys_into(start, end, direction, limit, keys)
+            .await
+    }
+}
+
+impl CountRange for MemoryStore {
+    async fn count_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, Error> {
+        self.snapshot().count_range(start, end).await
     }
 }
 

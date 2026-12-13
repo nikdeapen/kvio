@@ -1,5 +1,5 @@
 use crate::store::suite::block_on;
-use crate::{Delete, Get, Set, Store};
+use crate::{Delete, Set, Store};
 
 pub(crate) fn get_missing<S: Store>(store: &S) {
     assert_eq!(block_on(store.get(b"key")), Ok(None));
