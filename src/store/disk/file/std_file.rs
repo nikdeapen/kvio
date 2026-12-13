@@ -30,9 +30,14 @@ impl StdFile {
             .write(true)
             .create_new(true)
             .open(path)?;
-        let file: Self = Self::locked(file)?;
-        Self::sync_dir(path)?;
-        Ok(file)
+        let created: Result<Self, Error> = Self::locked(file).and_then(|file| {
+            Self::sync_dir(path)?;
+            Ok(file)
+        });
+        if created.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        created
     }
 
     /// Opens the [StdFile] of the file at the `path`.

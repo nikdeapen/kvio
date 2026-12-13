@@ -26,7 +26,6 @@
 - Document that `DiskStore` currently only builds on Unix, or add cross-platform file I/O support.
 - Skip rewriting a checkpoint on clean `DiskStore::open` when the log has no commits, so opening an empty store doesn't inflate the file to 1 MiB.
 - Distinguish mid-log corruption from normal end-of-log during recovery, and frame flushes so block-boundary zero padding doesn't trigger spurious multi-MiB reads.
-- Remove the empty file if `DiskStore::create_with` fails or is cancelled after `StdFile::create`.
 - Give `DiskStore::run_checkpoints` a graceful shutdown mechanism and refresh `latest` when manual checkpoints advance it.
 - Validate extreme `DiskOptions` values such as `cache_bytes == 0` and `checkpoint_log_bytes == 0`.
 - Revisit the dropped-checkpoint header overwrite assumption in `StoreHeader` before backing `BlockFile` with truly asynchronous I/O.

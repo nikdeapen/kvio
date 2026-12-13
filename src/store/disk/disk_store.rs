@@ -36,6 +36,19 @@ pub struct DiskStore {
     options: DiskOptions,
 }
 
+/// A file that [DiskStore::create_with] created, which is removed on drop unless it is kept.
+struct CreatedFile<'a> {
+    path: Option<&'a Path>,
+}
+
+impl Drop for CreatedFile<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl DiskStore {
     //! Constants
 
@@ -65,8 +78,12 @@ impl DiskStore {
     /// # Errors
     /// - An I/O error with `AlreadyExists` if there is a file at the `path`.
     pub async fn create_with(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self, Error> {
-        let file: StdFile = StdFile::create(path.as_ref())?;
-        Self::create_in_with(StoreFile::Std(file), options).await
+        let path: &Path = path.as_ref();
+        let file: StdFile = StdFile::create(path)?;
+        let mut created: CreatedFile<'_> = CreatedFile { path: Some(path) };
+        let store: Self = Self::create_in_with(StoreFile::Std(file), options).await?;
+        created.path = None;
+        Ok(store)
     }
 
     /// Creates the [DiskStore] in the `file`, which has no blocks, with the default options.
@@ -1159,6 +1176,29 @@ mod tests {
         let path: TempPath = TempPath::new("open_a_missing_file");
         let missing: Error = open(&path).unwrap_err();
         assert_eq!(kind(missing), Some(ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn created_file_guard_removes_file_unless_kept() {
+        let path: TempPath = TempPath::new("created_file_guard_removes_file_unless_kept");
+        std::fs::write(path.path(), b"1").unwrap();
+        {
+            let _guard: CreatedFile<'_> = CreatedFile {
+                path: Some(path.path()),
+            };
+        }
+        assert!(!path.path().exists());
+        std::fs::write(path.path(), b"2").unwrap();
+        {
+            let mut guard: CreatedFile<'_> = CreatedFile {
+                path: Some(path.path()),
+            };
+            guard.path = None;
+        }
+        assert_eq!(std::fs::read(path.path()).unwrap(), b"2");
+        let existing: Error = block_on(DiskStore::create(path.path())).unwrap_err();
+        assert_eq!(kind(existing), Some(ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(path.path()).unwrap(), b"2");
     }
 
     #[test]
