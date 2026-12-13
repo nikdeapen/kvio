@@ -1,9 +1,11 @@
 use crate::disk::{
-    BlockChain, BlockFile, BlockId, ImageSave, InnerPage, LeafPage, LoadedPage, MissingPage, Page,
-    PageId, PageImage, PageTable, StoreFile, TreeImage, TreeRange, ValueImage, ValueRun,
+    BlockChain, BlockFile, BlockId, ImageSave, InnerPage, LeafEntry, LeafPage, LoadedPage,
+    MissingPage, Page, PageId, PageImage, PageTable, StoreFile, TreeImage, TreeRange, ValueImage,
+    ValueRun,
 };
 use crate::{Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::mem;
 use std::ops::Bound;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -35,8 +37,11 @@ pub(crate) struct Tree {
     /// The number of pins of each pinned version.
     pins: Mutex<BTreeMap<u64, usize>>,
 
-    /// The keys with old values kept for pins, each with the version that wrote over them.
-    stale: VecDeque<(u64, Vec<u8>)>,
+    /// The keys with old values kept for pins, each with the version at which one can drop.
+    stale: BinaryHeap<Reverse<(u64, Vec<u8>)>>,
+
+    /// The keys queued in `stale`.
+    stale_keys: HashSet<Vec<u8>>,
 
     /// The pages that wait to merge with a sibling that is yet to be read.
     ///
@@ -84,7 +89,8 @@ impl Tree {
             root: PageId::new(0),
             pages: PageTable::default(),
             pins: Mutex::default(),
-            stale: VecDeque::default(),
+            stale: BinaryHeap::default(),
+            stale_keys: HashSet::default(),
             shrunk: Vec::default(),
             cache_bytes: usize::MAX,
         }
@@ -385,15 +391,13 @@ impl Tree {
         let is_added: bool = leaf.get(key).is_none();
         let mut retired: Vec<BlockId> = Vec::default();
         let is_written: bool = leaf.write(key, version, value, horizon, &mut retired);
-        let is_stale: bool = leaf
-            .get(key)
-            .is_some_and(|entry| entry.stale_version().is_some());
+        let stale: Option<u64> = leaf.get(key).and_then(LeafEntry::stale_version);
         self.pages.retire(retired);
         if !is_written {
             return;
         }
-        if is_stale {
-            self.stale.push_back((version, key.to_vec()));
+        if let Some(stale) = stale {
+            self.queue_stale(stale, key);
         }
         self.touch(&steps, id);
         self.balance(steps, id, key, is_added);
@@ -414,12 +418,22 @@ impl Tree {
         }
     }
 
+    /// Queues the `key` to prune at the `version`, unless it is already queued.
+    fn queue_stale(&mut self, version: u64, key: &[u8]) {
+        if !self.stale_keys.contains(key) {
+            let key: Vec<u8> = key.to_vec();
+            self.stale_keys.insert(key.clone());
+            self.stale.push(Reverse((version, key)));
+        }
+    }
+
     /// Drops the old values of keys that were kept for pins no read from the `horizon` on has.
     fn sweep(&mut self, horizon: u64) {
-        while let Some((version, _)) = self.stale.front()
+        while let Some(Reverse((version, _))) = self.stale.peek()
             && *version <= horizon
         {
-            if let Some((_, key)) = self.stale.pop_front() {
+            if let Some(Reverse((_, key))) = self.stale.pop() {
+                self.stale_keys.remove(&key);
                 self.prune(&key, horizon);
             }
         }
@@ -434,11 +448,18 @@ impl Tree {
             return;
         };
         let mut retired: Vec<BlockId> = Vec::default();
-        let is_pruned: bool = match self.pages.page_mut(id) {
-            Some(Page::Leaf(leaf)) => leaf.prune(key, horizon, &mut retired),
-            _ => false,
+        let (is_pruned, next_stale): (bool, Option<u64>) = match self.pages.page_mut(id) {
+            Some(Page::Leaf(leaf)) => {
+                let is_pruned: bool = leaf.prune(key, horizon, &mut retired);
+                let next_stale: Option<u64> = leaf.get(key).and_then(LeafEntry::stale_version);
+                (is_pruned, next_stale)
+            }
+            _ => (false, None),
         };
         self.pages.retire(retired);
+        if let Some(version) = next_stale {
+            self.queue_stale(version, key);
+        }
         if is_pruned {
             self.touch(&steps, id);
             self.balance(steps, id, key, false);
@@ -980,20 +1001,18 @@ impl Tree {
     /// # Note
     /// - A leaf that was read can have old values that no read can see now.
     fn add_stale(&mut self, leaf: &LeafPage) {
-        let version: u64 = self.version;
-        let stale = leaf
-            .entries()
-            .iter()
-            .filter(|entry| entry.stale_version().is_some());
-        self.stale
-            .extend(stale.map(|entry| (version, entry.key.clone())));
+        for entry in leaf.entries() {
+            if let Some(version) = entry.stale_version() {
+                self.queue_stale(version, &entry.key);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{BlockAllocator, FreeMap, LeafEntry, MapImage, MemoryFile, StoreHeader};
+    use crate::disk::{BlockAllocator, FreeMap, MapImage, MemoryFile, StoreHeader};
     use crate::store::suite::{Random, block_on};
     use crate::{Bounds, Committed, IndexValue};
 
@@ -2281,6 +2300,34 @@ mod tests {
         assert!(tree.pages.peek(cold).is_none());
         assert!(others.iter().all(|id| tree.pages.peek(*id).is_some()));
         tree.release(hot_time);
+    }
+
+    #[test]
+    fn reloading_a_leaf_doesnt_duplicate_stale_keys() {
+        let (mut tree, mut model, mut file, _): (Tree, Model, TestFile, Vec<Vec<u8>>) =
+            two_levels();
+        load_range(&mut tree, &file.file, Bound::Unbounded, Bound::Unbounded);
+        let pin: u64 = tree.pin();
+        apply(
+            &mut tree,
+            &mut model,
+            2,
+            [(key(0), Some(vec![9; 100]))].into(),
+        );
+        checkpoint(&mut file, &mut tree, &model);
+        assert_eq!(tree.stale.len(), 1);
+        for _ in 0..10 {
+            tree.set_cache_bytes(0);
+            tree.set_cache_bytes(usize::MAX);
+            while let Err(missing) = tree.get(&key(0)) {
+                load(&mut tree, &file.file, missing);
+            }
+        }
+        assert_eq!(tree.stale.len(), 1);
+        tree.unpin(pin);
+        apply(&mut tree, &mut model, 3, KeyWrites::default());
+        assert!(tree.stale.is_empty());
+        assert!(tree.stale_keys.is_empty());
     }
 
     #[test]
