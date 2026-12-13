@@ -1,5 +1,6 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::slice::ChunksExactMut;
 
@@ -129,13 +130,23 @@ impl BlockChain {
         let len: u64 = file.blocks().await?;
         let mut bytes: Vec<u8> = Vec::default();
         let mut blocks: Vec<BlockId> = Vec::default();
+        let mut seen: HashSet<BlockId> = HashSet::default();
         let mut next: u64 = first.index();
         while next != Self::END {
-            if next >= len || blocks.len() as u64 >= len {
+            if next >= len {
                 return Err(Self::CORRUPT);
             }
-            blocks.push(BlockId::new(next));
-            let block: BlockBuf = file.read(BlockId::new(next), BlockBuf::new(1)).await?;
+            let id: BlockId = BlockId::new(next);
+            if !blocks.is_empty() {
+                if seen.is_empty() {
+                    seen.insert(blocks[0]);
+                }
+                if !seen.insert(id) {
+                    return Err(Self::CORRUPT);
+                }
+            }
+            blocks.push(id);
+            let block: BlockBuf = file.read(id, BlockBuf::new(1)).await?;
             next = Self::part(block.as_bytes(), &mut bytes).ok_or(Self::CORRUPT)?;
         }
         Ok((bytes, blocks))

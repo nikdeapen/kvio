@@ -2,6 +2,7 @@ use crate::Error;
 use crate::disk::{
     BlockChain, BlockChange, BlockFile, BlockId, BlockRuns, Encoding, MapParts, StoreHeader,
 };
+use std::collections::HashSet;
 use std::ops::Range;
 
 /// The free blocks of a store's file once a checkpoint is on disk.
@@ -62,7 +63,7 @@ impl FreeMap {
             first.is_none_or(|first| first.start >= StoreHeader::END)
                 && runs.last().is_none_or(|last| last.end <= end)
         };
-        self.len <= BlockId::MAX_INDEX + 1
+        (StoreHeader::END..=BlockId::MAX_INDEX + 1).contains(&self.len)
             && is_within(&self.free, self.len.saturating_sub(1))
             && is_within(&self.freed, self.len)
             && self.freed.runs().all(|run| !self.free.is_overlapping(&run))
@@ -145,14 +146,15 @@ impl FreeMap {
         file: &impl BlockFile,
         last: BlockId,
     ) -> Result<Vec<(Vec<u8>, Vec<BlockId>)>, Error> {
-        let blocks: u64 = file.blocks().await?;
         let mut parts: Vec<(Vec<u8>, Vec<BlockId>)> = Vec::default();
+        let mut seen: HashSet<BlockId> = HashSet::default();
         let mut next: u64 = last.index();
         while next != Self::NO_PART {
-            if parts.len() as u64 >= blocks {
+            let first: BlockId = BlockId::new(next);
+            if !seen.insert(first) {
                 return Err(BlockChain::CORRUPT);
             }
-            let part: (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, BlockId::new(next)).await?;
+            let part: (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
             next = Self::before(&part.0).ok_or(BlockChain::CORRUPT)?;
             parts.push(part);
         }
@@ -395,6 +397,8 @@ mod tests {
                 false,
             ),
             ("parts that loop", part(4, 20, &[], &[]), false),
+            ("a length in the header", part(u64::MAX, 0, &[], &[]), false),
+            ("a length of one block", part(u64::MAX, 1, &[], &[]), false),
             (
                 "a length past the last block",
                 part(2, u64::MAX, &[], &[]),
