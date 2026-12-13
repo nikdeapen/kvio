@@ -5,6 +5,7 @@ use crate::disk::{
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexRead, IndexStore, KeyRange, KeyWrites, Store};
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// A key-value store in a file.
@@ -134,6 +135,47 @@ impl DiskStore {
         options.validate()?;
         let file: StdFile = StdFile::open_async(path.as_ref().to_path_buf()).await?;
         Self::open_in_with(StoreFile::Std(file), options).await
+    }
+
+    /// Opens the [DiskStore] at the `path`, or creates a new one if no file exists there.
+    ///
+    /// # Note
+    /// - Uses the default options.
+    /// - Returns [Error::UnknownFormat] rather than overwriting an existing non-store file.
+    ///
+    /// # Errors
+    /// - The errors of [DiskStore::open] or [DiskStore::create].
+    pub async fn open_or_create(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_or_create_with(path, DiskOptions::default()).await
+    }
+
+    /// Opens the [DiskStore] at the `path` with the `options`, or creates a new one if missing.
+    ///
+    /// # Note
+    /// - Returns [Error::UnknownFormat] rather than overwriting an existing non-store file.
+    ///
+    /// # Errors
+    /// - [Error::InvalidOptions] if the `options` aren't valid.
+    /// - The errors of [DiskStore::open_with] or [DiskStore::create_with].
+    pub async fn open_or_create_with(
+        path: impl AsRef<Path>,
+        options: DiskOptions,
+    ) -> Result<Self, Error> {
+        options.validate()?;
+        let path: &Path = path.as_ref();
+        match Self::open_with(path, options).await {
+            Err(Error::Io {
+                kind: ErrorKind::NotFound,
+                ..
+            }) => match Self::create_with(path, options).await {
+                Err(Error::Io {
+                    kind: ErrorKind::AlreadyExists,
+                    ..
+                }) => Self::open_with(path, options).await,
+                result => result,
+            },
+            result => result,
+        }
     }
 
     /// Opens the [DiskStore] in the `file`, with the default options.
@@ -1427,6 +1469,41 @@ mod tests {
             block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap_err(),
             Error::Corrupt
         );
+    }
+
+    #[test]
+    fn open_or_create_creates_then_reopens_and_rejects_bad_files() {
+        let path: TempPath =
+            TempPath::new("open_or_create_creates_then_reopens_and_rejects_bad_files");
+        let invalid: DiskOptions = DiskOptions {
+            cache_bytes: 0,
+            ..DiskOptions::default()
+        };
+        assert_eq!(
+            block_on(DiskStore::open_or_create_with(path.path(), invalid)).unwrap_err(),
+            Error::InvalidOptions
+        );
+        assert!(!path.path().exists());
+
+        let store: DiskStore = block_on(DiskStore::open_or_create(path.path())).unwrap();
+        assert_eq!(block_on(store.set(b"k", b"v")), Ok(()));
+        assert_eq!(
+            block_on(DiskStore::open_or_create(path.path())).unwrap_err(),
+            Error::FileInUse
+        );
+        assert_eq!(block_on(store.close()), Ok(()));
+
+        let store: DiskStore = block_on(DiskStore::open_or_create(path.path())).unwrap();
+        assert_eq!(block_on(store.get(b"k")), Ok(Some(b"v".to_vec())));
+        assert_eq!(block_on(store.close()), Ok(()));
+
+        let non_store: TempPath = TempPath::new("open_or_create_non_store");
+        std::fs::write(non_store.path(), b"not a store").unwrap();
+        assert_eq!(
+            block_on(DiskStore::open_or_create(non_store.path())).unwrap_err(),
+            Error::UnknownFormat
+        );
+        assert_eq!(std::fs::read(non_store.path()).unwrap(), b"not a store");
     }
 
     #[test]
