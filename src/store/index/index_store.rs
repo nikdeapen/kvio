@@ -1,9 +1,8 @@
-use crate::store::index::RecentWrites;
+use crate::store::index::{RecentWrites, ShardedReadGuard, ShardedRwLock, ShardedWriteGuard};
 use crate::transact::Isolation;
 use crate::{Error, HeldUses, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The next savepoint id across every store in the process.
 static NEXT_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
@@ -17,12 +16,12 @@ struct State<I> {
 
 /// A shared read guard for the index of an [IndexStore].
 pub(crate) struct IndexRead<'a, I> {
-    guard: RwLockReadGuard<'a, State<I>>,
+    guard: ShardedReadGuard<'a, State<I>>,
 }
 
 /// An exclusive write guard for the index of an [IndexStore].
 pub(crate) struct IndexWrite<'a, I> {
-    guard: RwLockWriteGuard<'a, State<I>>,
+    guard: ShardedWriteGuard<'a, State<I>>,
 }
 
 impl<I> Deref for IndexRead<'_, I> {
@@ -77,7 +76,7 @@ impl<I> IndexWrite<'_, I> {
 /// - The index's version is kept beside the lock as well, so a transaction begins without it.
 #[derive(Debug)]
 pub(crate) struct IndexStore<I> {
-    state: RwLock<State<I>>,
+    state: ShardedRwLock<State<I>>,
 
     /// The version of the index, as of the last commit applied to it.
     version: AtomicU64,
@@ -97,7 +96,7 @@ impl<I: Index> IndexStore<I> {
             recent: RecentWrites::default(),
         };
         Self {
-            state: RwLock::new(state),
+            state: ShardedRwLock::new(state),
             version,
         }
     }
@@ -115,25 +114,25 @@ impl<I: Index> IndexStore<I> {
     /// Locks the index for reading.
     pub(crate) fn read(&self) -> IndexRead<'_, I> {
         IndexRead {
-            guard: self.state.read().expect("index lock poisoned"),
+            guard: self.state.read(),
         }
     }
 
     /// Locks the index for reading, unless the lock is poisoned.
     pub(crate) fn try_read(&self) -> Option<IndexRead<'_, I>> {
-        self.state.read().ok().map(|guard| IndexRead { guard })
+        self.state.try_read().map(|guard| IndexRead { guard })
     }
 
     /// Locks the index for writing.
     pub(crate) fn write(&self) -> IndexWrite<'_, I> {
         IndexWrite {
-            guard: self.state.write().expect("index lock poisoned"),
+            guard: self.state.write(),
         }
     }
 
     /// Locks the index for writing, unless the lock is poisoned.
     pub(crate) fn try_write(&self) -> Option<IndexWrite<'_, I>> {
-        self.state.write().ok().map(|guard| IndexWrite { guard })
+        self.state.try_write().map(|guard| IndexWrite { guard })
     }
 }
 
