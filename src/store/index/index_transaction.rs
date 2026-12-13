@@ -694,8 +694,21 @@ impl<I: Index> IndexTransaction<'_, I> {
         access: &mut AccessSet,
         log: &mut impl FnMut(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
     ) -> Result<u64, ReadStop<I::Missing>> {
+        if access.conflicted {
+            return Err(ReadStop::Failed(Error::Conflict));
+        }
+        if let Some(later) = &access.later {
+            match later.check(&access.reads) {
+                Some(later) => access.later = Some(later),
+                None => {
+                    access.later = None;
+                    access.conflicted = true;
+                    return Err(ReadStop::Failed(Error::Conflict));
+                }
+            }
+        }
         let mut index: RwLockWriteGuard<I> = store.write();
-        if access.conflicted || access.later.is_some() {
+        if access.later.is_some() {
             Self::validate(store, access, &*index)?;
         }
         let sequence: u64 = index.version() + 1;
@@ -1067,5 +1080,18 @@ mod tests {
         assert_ne!(sp_a, sp_b);
         assert_eq!(tx_a.rollback_to(sp_b), Err(Error::UnknownSavepoint));
         assert_eq!(tx_b.rollback_to(sp_a), Err(Error::UnknownSavepoint));
+    }
+
+    #[test]
+    fn commit_detects_earlier_conflict_without_locking_the_index() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        let transaction: IndexTransaction<MemoryIndex> = begin(&store);
+        assert_eq!(block_on(transaction.get(b"a")), Ok(None));
+        assert_eq!(block_on(transaction.set(b"b", b"1")), Ok(()));
+        write(&store, b"a", Some(b"1"));
+        let _guard = store.read();
+        let result: Result<u64, Error> =
+            std::thread::scope(|scope| scope.spawn(|| commit(transaction)).join().unwrap());
+        assert_eq!(result, Err(Error::Conflict));
     }
 }

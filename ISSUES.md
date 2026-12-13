@@ -10,7 +10,6 @@
 - Return the assigned sequence number from `Store::set_stamped`, or avoid discarding it on single-operation stamped writes.
 - Prevent torn intra-transaction views when concurrent tasks share a `Transaction` across async page loads.
 - Bound `LaterWrites` memory growth under long-lived idle readers.
-- Pre-validate `LaterWrites` before taking the index's write lock in `try_commit`, and reduce work done under the exclusive write lock during `delete_range` and logging.
 - Handle poisoned locks instead of silently continuing with `PoisonError::into_inner` after a panic during a mutation.
 - Run one-shot `Store` reads without full OCC transaction tracking, so they don't pin `RecentWrites` and force concurrent commits to materialize written keys.
 - Avoid three separate index write locks per missing page in `IndexStore::retry` and `HeldUses`.
