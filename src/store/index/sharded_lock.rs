@@ -1,20 +1,27 @@
-use std::array;
 use std::cell::UnsafeCell;
 use std::fmt::{Debug, Formatter};
+use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
-/// The number of reader lock shards.
-const SHARDS: usize = 64;
+/// The maximum number of reader lock shards.
+const MAX_SHARDS: usize = 64;
 
-/// Gets the calling thread's shard index.
-fn shard_index() -> usize {
+/// Picks the shard count for the current host as a power of two in `8..=MAX_SHARDS`.
+fn shard_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(8, |count| count.get().next_power_of_two())
+        .clamp(8, MAX_SHARDS)
+}
+
+/// Gets the calling thread's shard index for a table of `len` power-of-two shards.
+fn shard_index(len: usize) -> usize {
     static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
-        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed);
     }
-    SHARD.with(|index| *index)
+    SHARD.with(|index| *index) & (len - 1)
 }
 
 /// One reader-writer lock shard on its own cache line.
@@ -56,9 +63,41 @@ impl<T> Deref for ShardedReadGuard<'_, T> {
     }
 }
 
+/// Holds initialized shard write guards without zero-initializing unused slots.
+struct ShardWriteGuards<'a> {
+    guards: [MaybeUninit<RwLockWriteGuard<'a, ()>>; MAX_SHARDS],
+    acquired: usize,
+}
+
+impl<'a> ShardWriteGuards<'a> {
+    /// Creates an empty guard set without zeroing storage.
+    fn new() -> Self {
+        Self {
+            guards: [const { MaybeUninit::uninit() }; MAX_SHARDS],
+            acquired: 0,
+        }
+    }
+
+    /// Stores one newly acquired shard write guard.
+    fn push(&mut self, guard: RwLockWriteGuard<'a, ()>) {
+        debug_assert!(self.acquired < MAX_SHARDS);
+        self.guards[self.acquired].write(guard);
+        self.acquired += 1;
+    }
+}
+
+impl Drop for ShardWriteGuards<'_> {
+    fn drop(&mut self) {
+        for guard in self.guards[..self.acquired].iter_mut().rev() {
+            // Safety: Entries in `0..self.acquired` were initialized by `push`.
+            unsafe { guard.assume_init_drop() };
+        }
+    }
+}
+
 /// An exclusive write guard for a [ShardedRwLock].
 pub(super) struct ShardedWriteGuard<'a, T> {
-    _guards: [Option<RwLockWriteGuard<'a, ()>>; SHARDS],
+    _guards: ShardWriteGuards<'a>,
     _writer: MutexGuard<'a, ()>,
     poisoned: &'a AtomicBool,
     panicking: bool,
@@ -97,7 +136,8 @@ impl<T> ShardedRwLock<T> {
 
     /// Creates a [ShardedRwLock] holding the `value`.
     pub(super) fn new(value: T) -> Self {
-        let shards: Box<[Shard]> = (0..SHARDS)
+        let count: usize = shard_count();
+        let shards: Box<[Shard]> = (0..count)
             .map(|_| Shard(RwLock::new(())))
             .collect::<Vec<Shard>>()
             .into_boxed_slice();
@@ -123,7 +163,7 @@ impl<T> ShardedRwLock<T> {
 
     /// Locks for reading, unless the lock is poisoned.
     pub(super) fn try_read(&self) -> Option<ShardedReadGuard<'_, T>> {
-        let shard: &Shard = &self.shards[shard_index()];
+        let shard: &Shard = &self.shards[shard_index(self.shards.len())];
         let guard: RwLockReadGuard<'_, ()> = shard.0.read().ok()?;
         if self.poisoned.load(Ordering::Acquire) {
             return None;
@@ -148,9 +188,9 @@ impl<T> ShardedRwLock<T> {
         if self.poisoned.load(Ordering::Acquire) {
             return None;
         }
-        let mut guards: [Option<RwLockWriteGuard<'_, ()>>; SHARDS] = array::from_fn(|_| None);
-        for (slot, shard) in guards.iter_mut().zip(self.shards.iter()) {
-            *slot = Some(shard.0.write().ok()?);
+        let mut guards: ShardWriteGuards<'_> = ShardWriteGuards::new();
+        for shard in &self.shards {
+            guards.push(shard.0.write().ok()?);
         }
         Some(ShardedWriteGuard {
             _guards: guards,
@@ -168,7 +208,7 @@ impl<T: Debug> Debug for ShardedRwLock<T> {
         if self.poisoned.load(Ordering::Acquire) {
             debug.field("data", &"<poisoned>");
         } else {
-            let shard: &Shard = &self.shards[shard_index()];
+            let shard: &Shard = &self.shards[shard_index(self.shards.len())];
             match shard.0.try_read() {
                 Ok(_guard) => {
                     if self.poisoned.load(Ordering::Acquire) {

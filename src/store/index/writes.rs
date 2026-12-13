@@ -403,6 +403,9 @@ impl Writes {
 
     /// Gets a part of the `index` to load, which the commit with the `sequence` number needs.
     pub(super) fn missing<I: Index>(&self, index: &I, sequence: u64) -> Option<I::Missing> {
+        if self.stamped.is_empty() && self.ranges.is_empty() {
+            return index.missing(&[], self.keys.keys().map(Vec::as_slice));
+        }
         let stamped: Vec<Vec<u8>> = self
             .stamped
             .iter()
@@ -438,20 +441,27 @@ impl Writes {
     /// - The ranges are deleted first, then the keys are written.
     /// - A stamped key is left out if a range or single-key write after it overrides it.
     pub(super) fn into_parts(mut self, sequence: u64) -> (Vec<KeyRange>, KeyWrites) {
-        for (index, stamped) in self.stamped.into_iter().enumerate() {
-            let key: Vec<u8> = stamped.key(sequence);
-            let is_deleted: bool = self.stamped_ranges[stamped.ranges..]
-                .iter()
-                .any(|range| Self::is_in_range(range, &key));
-            let is_overwritten: bool = self
-                .after_stamped
-                .get(&key)
-                .is_some_and(|after| *after > index);
-            if !is_deleted && !is_overwritten {
-                self.keys.insert(key, Some(stamped.value));
+        if !self.stamped.is_empty() {
+            for (index, stamped) in self.stamped.into_iter().enumerate() {
+                let key: Vec<u8> = stamped.key(sequence);
+                let is_deleted: bool = self.stamped_ranges[stamped.ranges..]
+                    .iter()
+                    .any(|range| Self::is_in_range(range, &key));
+                let is_overwritten: bool = self
+                    .after_stamped
+                    .get(&key)
+                    .is_some_and(|after| *after > index);
+                if !is_deleted && !is_overwritten {
+                    self.keys.insert(key, Some(stamped.value));
+                }
             }
         }
-        (self.ranges.into_key_ranges(), self.keys)
+        let ranges: Vec<KeyRange> = if self.ranges.is_empty() {
+            Vec::default()
+        } else {
+            self.ranges.into_key_ranges()
+        };
+        (ranges, self.keys)
     }
 }
 
