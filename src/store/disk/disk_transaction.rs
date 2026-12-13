@@ -55,6 +55,8 @@ impl Set for DiskTransaction<'_> {
 }
 
 impl SetStamped for DiskTransaction<'_> {
+    type Output = ();
+
     async fn set_stamped(&self, prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<(), Error> {
         self.transaction.set_stamped(prefix, suffix, value).await
     }

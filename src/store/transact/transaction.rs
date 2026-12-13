@@ -1,5 +1,5 @@
 use crate::transact::{Durability, Isolation, Savepoint};
-use crate::{Error, Read, Write};
+use crate::{Error, Read, SetStamped, Write};
 
 /// A transaction on a [Store](crate::Store).
 ///
@@ -11,7 +11,7 @@ use crate::{Error, Read, Write};
 /// - Dropping it without committing discards its writes.
 /// - A commit that writes gets a higher sequence number than every commit before it.
 /// - A commit that wrote nothing gets the sequence number of the last commit it saw.
-pub trait Transaction: Read + Write + Send + Sync {
+pub trait Transaction: Read + Write + SetStamped<Output = ()> + Send + Sync {
     /// Gets the transaction's isolation level.
     fn isolation(&self) -> Isolation;
 

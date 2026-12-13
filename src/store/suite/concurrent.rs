@@ -186,9 +186,12 @@ pub(crate) fn stamped_sets_do_not_conflict<S: Store>(store: &S) {
 
     // Each commit has a number of its own, so each set makes a key of its own.
     run(|index| {
+        let mut last: u64 = 0;
         for _ in 0..SETS {
-            let set: Result<(), Error> = block_on(store.set_stamped(b"log/", b"", b"value"));
-            assert_eq!(set, Ok(()), "thread: {index}");
+            let set: Result<u64, Error> = block_on(store.set_stamped(b"log/", b"", b"value"));
+            let sequence: u64 = set.unwrap_or_else(|error| panic!("thread {index}: {error}"));
+            assert!(sequence > last, "thread: {index}");
+            last = sequence;
         }
     });
     let counted: Result<u64, Error> =

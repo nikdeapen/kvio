@@ -1,8 +1,7 @@
 use crate::store::suite::block_on;
 use crate::transact::Transaction;
 use crate::{
-    CountRange, Delete, DeleteRange, Direction, Error, Get, KeyValue, Scan, Set, SetStamped,
-    Snapshot, Store,
+    CountRange, Delete, DeleteRange, Direction, Error, Get, KeyValue, Scan, Set, SetStamped, Store,
 };
 use std::ops::Bound;
 
@@ -137,14 +136,14 @@ pub(crate) fn delete_range_before_keeps_it<S: Store>(store: &S) {
 pub(crate) fn conflicts_with_scan<S: Store>(store: &S) {
     let transaction: S::Transaction<'_> = store.begin();
     assert_eq!(scan_log(&transaction), Ok(Vec::default()));
-    assert_eq!(block_on(store.set_stamped(b"log/", b"", b"value")), Ok(()));
+    assert!(block_on(store.set_stamped(b"log/", b"", b"value")).is_ok());
     assert_eq!(block_on(transaction.set(b"other", b"value")), Ok(()));
     assert_eq!(block_on(transaction.commit()), Err(Error::Conflict));
 }
 
 pub(crate) fn on_the_store<S: Store>(store: &S) {
-    assert_eq!(block_on(store.set_stamped(b"log/", b"", b"value")), Ok(()));
-    let sequence: u64 = store.snapshot().sequence();
+    let sequence: u64 = block_on(store.set_stamped(b"log/", b"", b"value")).expect("set stamped");
+    assert_eq!(sequence, store.sequence());
     let expected: Vec<KeyValue> = vec![(stamped(b"log/", sequence, b""), b"value".to_vec())];
     assert_eq!(scan_log(store), Ok(expected));
 }

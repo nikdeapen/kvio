@@ -790,6 +790,8 @@ impl<I: Index> Set for IndexTransaction<'_, I> {
 }
 
 impl<I: Index> SetStamped for IndexTransaction<'_, I> {
+    type Output = ();
+
     async fn set_stamped(&self, prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<(), Error> {
         self.access().writes.add_set_stamped(prefix, suffix, value);
         Ok(())

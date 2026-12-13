@@ -672,7 +672,7 @@ mod tests {
         assert_eq!(block_on(store.delete(b"a")), Ok(()));
         let range: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Excluded(b"b"), Bound::Included(b"c"));
         assert_eq!(block_on(store.delete_range(range.0, range.1)), Ok(()));
-        assert_eq!(block_on(store.set_stamped(b"s", b"", b"2")), Ok(()));
+        assert!(block_on(store.set_stamped(b"s", b"", b"2")).is_ok());
         let transaction: DiskTransaction<'_> = store.begin();
         assert_eq!(block_on(transaction.set(b"e", b"3")), Ok(()));
         assert!(block_on(transaction.commit_with_durability(Durability::Deferred)).is_ok());

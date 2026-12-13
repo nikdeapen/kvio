@@ -624,11 +624,8 @@ fn a_stamped_key_reads_its_leaf() {
     let file: FaultFile = FaultFile::new();
     let _: Model = create_closed(&file, 0..3000);
     let store: DiskStore = open(&file);
-    assert_eq!(
-        block_on(store.set_stamped(&key(1500), b"", b"stamped")),
-        Ok(())
-    );
-    let stamped: Vec<u8> = [key(1500), key(store.sequence())].concat();
+    let sequence: u64 = block_on(store.set_stamped(&key(1500), b"", b"stamped")).unwrap();
+    let stamped: Vec<u8> = [key(1500), key(sequence)].concat();
     assert_eq!(block_on(store.get(&stamped)), Ok(Some(b"stamped".to_vec())));
     let (low, high): (Vec<u8>, Vec<u8>) = (key(1500), key(1501));
     let after = (

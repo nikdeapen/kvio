@@ -77,11 +77,12 @@ impl<S: Store> Set for S {
 }
 
 impl<S: Store> SetStamped for S {
-    async fn set_stamped(&self, prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<(), Error> {
+    type Output = u64;
+
+    async fn set_stamped(&self, prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<u64, Error> {
         let transaction: S::Transaction<'_> = self.begin();
         transaction.set_stamped(prefix, suffix, value).await?;
-        transaction.commit().await?;
-        Ok(())
+        transaction.commit().await
     }
 }
 
