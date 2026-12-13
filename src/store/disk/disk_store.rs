@@ -3,7 +3,7 @@ use crate::disk::{
     DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log, LogPosition, LogReader, LogRecord,
     LogSegment, MapImage, PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
 };
-use crate::transact::Isolation;
+use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
 use crate::{Error, Index, IndexRead, IndexStore, KeyRange, KeyWrites, Store};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -406,6 +406,28 @@ impl DiskStore {
     /// - Calling it more than once has no further effect.
     pub fn stop_checkpoints(&self) {
         self.log.stop_grown();
+    }
+
+    /// Runs `action` in a transaction, retrying on [Error::Conflict].
+    pub async fn transact<'s, T, F, Fut>(&'s self, action: F) -> Result<T, Error>
+    where
+        F: FnMut(TransactGuard<DiskTransaction<'s>>) -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        transact::run(self, action).await
+    }
+
+    /// Runs `action` in a transaction with `options`, retrying on [Error::Conflict].
+    pub async fn transact_with<'s, T, F, Fut>(
+        &'s self,
+        options: TransactOptions,
+        action: F,
+    ) -> Result<T, Error>
+    where
+        F: FnMut(TransactGuard<DiskTransaction<'s>>) -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        transact::run_with(self, options, action).await
     }
 
     /// Makes an image of the changed pages, unless there were no commits after the `latest` one.

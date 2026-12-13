@@ -385,3 +385,32 @@ fn file_lock_blocks_another_process() {
     let reopened: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
     block_on(reopened.close()).unwrap();
 }
+
+#[test]
+fn transact_retries_concurrent_updates_on_disk_store() {
+    let temp: TempPath = TempPath::new("transact_retries_concurrent_updates_on_disk_store");
+    let store: DiskStore = block_on(DiskStore::open_or_create(temp.path())).unwrap();
+    block_on(store.set(b"counter", &0u64.to_be_bytes())).unwrap();
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            let store: &DiskStore = &store;
+            scope.spawn(move || {
+                for _ in 0..20 {
+                    let next: u64 = block_on(store.transact(async |tx| {
+                        let raw: Vec<u8> = tx.get(b"counter").await?.unwrap();
+                        let value: u64 = u64::from_be_bytes(raw.try_into().unwrap()) + 1;
+                        tx.set(b"counter", &value.to_be_bytes()).await?;
+                        Ok(value)
+                    }))
+                    .unwrap();
+                    assert!(next >= 1);
+                }
+            });
+        }
+    });
+    block_on(store.close()).unwrap();
+    let reopened: DiskStore = block_on(DiskStore::open_or_create(temp.path())).unwrap();
+    let raw: Vec<u8> = block_on(reopened.get(b"counter")).unwrap().unwrap();
+    assert_eq!(u64::from_be_bytes(raw.try_into().unwrap()), 80);
+    block_on(reopened.close()).unwrap();
+}

@@ -1,5 +1,5 @@
 use crate::memory::{Entry, MemoryIndex, MemorySnapshot, MemoryTransaction};
-use crate::transact::Isolation;
+use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
 use crate::{Error, IndexStore, Store};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,6 +20,28 @@ impl MemoryStore {
     /// Creates the [MemoryStore].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Runs `action` in a transaction, retrying on [Error::Conflict].
+    pub async fn transact<'s, T, F, Fut>(&'s self, action: F) -> Result<T, Error>
+    where
+        F: FnMut(TransactGuard<MemoryTransaction<'s>>) -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        transact::run(self, action).await
+    }
+
+    /// Runs `action` in a transaction with `options`, retrying on [Error::Conflict].
+    pub async fn transact_with<'s, T, F, Fut>(
+        &'s self,
+        options: TransactOptions,
+        action: F,
+    ) -> Result<T, Error>
+    where
+        F: FnMut(TransactGuard<MemoryTransaction<'s>>) -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        transact::run_with(self, options, action).await
     }
 }
 
