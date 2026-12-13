@@ -23,7 +23,7 @@ The stores are async and run on any executor. A `MemoryStore` keeps its entries 
 
 ```rust
 use kvio::memory::{MemorySnapshot, MemoryStore, MemoryTransaction};
-use kvio::transact::{Durability, Savepoint, Transaction};
+use kvio::transact::{Durability, Isolation, Savepoint, Transaction};
 use kvio::{
     CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan,
     ScanKeys, Set, SetStamped, Store,
@@ -36,12 +36,20 @@ async fn usage() -> Result<(), Error> {
     // Set a key. Internally, this happens inside a transaction.
     store.set(b"apple", b"red").await?;
 
-    // A transaction commits all of its writes or none.
-    let transaction: MemoryTransaction = store.begin();
-    if transaction.get(b"apple").await?.is_some() {
-        transaction.set(b"cherry", b"red").await?;
-    }
-    transaction.commit().await?;
+    // A transaction can retry conflicts automatically with `transact`.
+    store
+        .transact(async |tx| {
+            if tx.get(b"apple").await?.is_some() {
+                tx.set(b"cherry", b"red").await?;
+            }
+            Ok(())
+        })
+        .await?;
+
+    // A transaction can also use `Isolation::Snapshot` for non-conflicting snapshot reads.
+    let snapshot_tx: MemoryTransaction = store.begin_with_isolation(Isolation::Snapshot);
+    assert_eq!(snapshot_tx.get(b"cherry").await?, Some(b"red".to_vec()));
+    snapshot_tx.commit().await?;
 
     // A snapshot reads the store as it was when the snapshot was taken.
     let snapshot: MemorySnapshot = store.snapshot();
@@ -94,13 +102,13 @@ async fn usage() -> Result<(), Error> {
 A `DiskStore` keeps its entries in a file, and works the same way.
 
 ```rust
-use kvio::disk::{DiskOptions, DiskStore, DiskTransaction};
+use kvio::disk::{DiskOptions, DiskStats, DiskStore, DiskTransaction};
 use kvio::transact::{Durability, Transaction};
 use kvio::{Error, Get, Set, Store};
 
 async fn usage() -> Result<(), Error> {
-    // Create a store in a new file. A file is open in one store at a time.
-    let store: DiskStore = DiskStore::create("fruit.kvio").await?;
+    // Open an existing store, or create a new file. A file is open in one store at a time.
+    let store: DiskStore = DiskStore::open_or_create("fruit.kvio").await?;
 
     // An immediate commit is durable once it returns.
     store.set(b"apple", b"red").await?;
@@ -109,6 +117,11 @@ async fn usage() -> Result<(), Error> {
     let transaction: DiskTransaction = store.begin();
     transaction.set(b"plum", b"purple").await?;
     transaction.commit_with_durability(Durability::Deferred).await?;
+
+    // Inspect runtime statistics or write a consistent online backup to a new file.
+    let stats: DiskStats = store.stats();
+    assert!(stats.sequence >= stats.durable_sequence);
+    let _backup_sequence: u64 = store.backup("fruit-backup.kvio").await?;
 
     // A checkpoint writes the changed pages while commits go on, and frees the log before them.
     store.checkpoint().await?;
@@ -124,12 +137,13 @@ async fn usage() -> Result<(), Error> {
         cache_bytes: 16 * 1024 * 1024,
         ..DiskOptions::default()
     };
-    let store: DiskStore = DiskStore::open_with("fruit.kvio", options).await?;
+    let store: DiskStore = DiskStore::open_or_create_with("fruit.kvio", options).await?;
     assert_eq!(store.get(b"apple").await?, Some(b"red".to_vec()));
 
     Ok(())
 }
 ```
 
-A task that runs `DiskStore::run_checkpoints` writes a checkpoint each time the log is long.
+A task that runs `DiskStore::run_checkpoints` writes a checkpoint each time the log is long, and
+stops cleanly when `DiskStore::stop_checkpoints` is called.
 `DiskStore` currently builds on Unix targets only.
