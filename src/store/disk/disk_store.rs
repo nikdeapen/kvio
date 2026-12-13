@@ -610,7 +610,8 @@ mod tests {
     use crate::store::suite::block_on;
     use crate::transact::{Durability, Transaction};
     use crate::{
-        Delete, DeleteRange, Direction, Exists, Get, KeyValue, Scan, ScanKeys, Set, SetStamped,
+        Delete, DeleteRange, Direction, Exists, Get, GetMany, KeyValue, Scan, ScanKeys, Set,
+        SetStamped,
     };
     use std::io::ErrorKind;
     use std::ops::Bound;
@@ -1214,6 +1215,18 @@ mod tests {
         assert_eq!(block_on(store.get(b"b")), Ok(Some(b"2".to_vec())));
         let keys = block_on(store.scan_keys(all.0, all.1, Direction::Forward, 10));
         assert_eq!(keys, Ok(vec![b"a".to_vec(), b"b".to_vec()]));
+        let snapshot: DiskSnapshot<'_> = store.snapshot();
+        let mut values: Vec<Option<Vec<u8>>> = vec![Some(b"keep".to_vec())];
+        let failed: Error =
+            block_on(snapshot.get_many_into(&[b"b", b"a"], &mut values)).unwrap_err();
+        assert_eq!(kind(failed), Some(ErrorKind::InvalidData));
+        assert_eq!(values, vec![Some(b"keep".to_vec())]);
+        let mut scanned: Vec<KeyValue> = vec![entry(b"keep", b"value")];
+        let failed: Error =
+            block_on(snapshot.scan_into(all.0, all.1, Direction::Forward, 10, &mut scanned))
+                .unwrap_err();
+        assert_eq!(kind(failed), Some(ErrorKind::InvalidData));
+        assert_eq!(scanned, vec![entry(b"keep", b"value")]);
     }
 
     #[test]

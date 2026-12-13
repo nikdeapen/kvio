@@ -165,11 +165,25 @@ impl GetMany for DiskSnapshot<'_> {
         keys: &[&[u8]],
         values: &mut Vec<Option<Vec<u8>>>,
     ) -> Result<(), Error> {
-        values.resize(keys.len(), None);
-        for (key, value) in keys.iter().zip(values.iter_mut()) {
-            let mut buffer: Vec<u8> = value.take().unwrap_or_default();
+        let mut staged: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let mut buffer: Vec<u8> = Vec::default();
             let exists: bool = self.read(key, Some(&mut buffer)).await?;
-            *value = exists.then_some(buffer);
+            staged.push(exists.then_some(buffer));
+        }
+        if values.capacity() == 0 {
+            *values = staged;
+        } else {
+            values.resize(staged.len(), None);
+            for (slot, found) in values.iter_mut().zip(staged) {
+                match (slot, found) {
+                    (Some(existing), Some(bytes)) if existing.capacity() >= bytes.len() => {
+                        existing.clear();
+                        existing.extend_from_slice(&bytes);
+                    }
+                    (slot, found) => *slot = found,
+                }
+            }
         }
         Ok(())
     }
@@ -190,14 +204,23 @@ impl Scan for DiskSnapshot<'_> {
         limit: usize,
         entries: &mut Vec<KeyValue>,
     ) -> Result<(), Error> {
+        let mut staged: Vec<KeyValue> = Vec::default();
         let (count, stored): (usize, Vec<(usize, ValueRun)>) = self
             .scan_with(start, end, direction, limit, |index, key, value| {
-                Buffers::set_entry(entries, index, key, value)
+                Buffers::set_entry(&mut staged, index, key, value)
             })
             .await?;
-        entries.truncate(count);
+        staged.truncate(count);
         for (index, run) in stored {
-            Tree::read_value(self.file, run, &mut entries[index].1).await?;
+            Tree::read_value(self.file, run, &mut staged[index].1).await?;
+        }
+        if entries.capacity() == 0 {
+            *entries = staged;
+        } else {
+            for (index, (key, value)) in staged.into_iter().enumerate() {
+                Buffers::set_entry(entries, index, &key, &value);
+            }
+            entries.truncate(count);
         }
         Ok(())
     }
@@ -212,12 +235,21 @@ impl ScanKeys for DiskSnapshot<'_> {
         limit: usize,
         keys: &mut Vec<Vec<u8>>,
     ) -> Result<(), Error> {
+        let mut staged: Vec<Vec<u8>> = Vec::default();
         let (count, _): (usize, Vec<(usize, ValueRun)>) = self
             .scan_with(start, end, direction, limit, |index, key, _| {
-                Buffers::set_key(keys, index, key)
+                Buffers::set_key(&mut staged, index, key)
             })
             .await?;
-        keys.truncate(count);
+        staged.truncate(count);
+        if keys.capacity() == 0 {
+            *keys = staged;
+        } else {
+            for (index, key) in staged.into_iter().enumerate() {
+                Buffers::set_key(keys, index, &key);
+            }
+            keys.truncate(count);
+        }
         Ok(())
     }
 }

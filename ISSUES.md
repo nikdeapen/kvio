@@ -28,7 +28,6 @@
 - Give `DiskStore::run_checkpoints` a graceful shutdown mechanism.
 - Validate extreme `DiskOptions` values such as `cache_bytes == 0` and `checkpoint_log_bytes == 0`.
 - Revisit the dropped-checkpoint header overwrite assumption in `StoreHeader` before backing `BlockFile` with truly asynchronous I/O.
-- Leave `DiskSnapshot` output buffers unmodified if a stored large-value read fails partway through `get_many_into` or `scan_into`.
 
 ## Tests
 
