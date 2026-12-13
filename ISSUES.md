@@ -3,7 +3,6 @@
 ## Store
 
 - Let gets scale with threads, since each one writes to the index's read lock, which every read shares.
-- Bound `LaterWrites` memory growth under long-lived idle readers.
 
 ## Disk Store
 

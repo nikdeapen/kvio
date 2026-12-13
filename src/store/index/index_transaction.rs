@@ -1139,4 +1139,20 @@ mod tests {
             std::thread::scope(|scope| scope.spawn(|| commit(transaction)).join().unwrap());
         assert_eq!(result, Err(Error::Conflict));
     }
+
+    #[test]
+    fn idle_reader_conflicts_when_later_writes_exceed_budget() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        store.write().split_mut().1.set_max_bytes(256);
+        let idle: IndexTransaction<MemoryIndex> = begin(&store);
+        assert_eq!(block_on(idle.get(b"a")), Ok(None));
+        for i in 0u8..20 {
+            let key: Vec<u8> = vec![b'k', i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            write(&store, &key, Some(b"1"));
+        }
+        assert!(store.read().recent().retained_bytes() <= 256);
+        assert_eq!(block_on(idle.get(b"z")), Err(Error::Conflict));
+        assert_eq!(block_on(idle.set(b"z", b"1")), Ok(()));
+        assert_eq!(commit(idle), Err(Error::Conflict));
+    }
 }

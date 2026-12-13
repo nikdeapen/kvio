@@ -1,7 +1,21 @@
 use crate::store::index::Reads;
 use std::fmt::{Debug, Formatter};
-use std::iter;
-use std::sync::{Arc, OnceLock};
+use std::mem;
+use std::sync::{Arc, RwLock};
+
+/// The link from one [LaterWrites] point to the next commit.
+#[derive(Default)]
+enum Link {
+    /// No commit has happened after this point yet.
+    #[default]
+    End,
+
+    /// The next commit wrote these sorted keys, followed by the writes after it.
+    Commit(Vec<Vec<u8>>, Arc<LaterWrites>),
+
+    /// This point's history was evicted to bound memory, so validation must conflict.
+    Evicted,
+}
 
 /// The keys that the commits of a store wrote after a point, which reads at the point check.
 ///
@@ -9,12 +23,12 @@ use std::sync::{Arc, OnceLock};
 /// - It starts with no commits. Each commit adds its keys to the writes after the last commit.
 /// - A transaction's reads still match if no commit since their last check wrote a key of them.
 /// - So a check reads nothing from the index, and takes as long as the commits since wrote keys.
+/// - Old points can be evicted to bound memory, in which case checks from them conflict.
 /// - A commit's keys are dropped with the last holder of the writes after a point before it.
 /// - They are dropped one commit at a time, so that many commits don't fill the stack.
 #[derive(Default)]
 pub(super) struct LaterWrites {
-    /// The keys that the next commit wrote in key order, with the writes after that commit.
-    next: OnceLock<(Vec<Vec<u8>>, Arc<LaterWrites>)>,
+    next: RwLock<Link>,
 }
 
 impl LaterWrites {
@@ -26,18 +40,47 @@ impl LaterWrites {
     /// - The `keys` are in key order.
     ///
     /// # Panics
-    /// - If the next commit was added already.
+    /// - If the next commit was added or evicted already.
     pub(super) fn add(&self, keys: Vec<Vec<u8>>) -> Arc<Self> {
-        debug_assert!(self.next.get().is_none());
         debug_assert!(keys.is_sorted());
 
-        let next: &(Vec<Vec<u8>>, Arc<Self>) = self.next.get_or_init(|| (keys, Arc::default()));
-        next.1.clone()
+        let next: Arc<Self> = Arc::default();
+        let mut guard = self.next.write().expect("later writes lock poisoned");
+        debug_assert!(matches!(*guard, Link::End));
+        *guard = Link::Commit(keys, next.clone());
+        next
+    }
+
+    /// Evicts this point's commit keys and link to later commits, freeing their memory.
+    ///
+    /// # Note
+    /// - Any transaction validating from this point will conflict.
+    pub(super) fn evict(&self) {
+        let old: Link = {
+            let mut guard = self.next.write().expect("later writes lock poisoned");
+            mem::replace(&mut *guard, Link::Evicted)
+        };
+        drop(old);
     }
 
     /// Gets the number of commits that added their keys.
     pub(super) fn commits(&self) -> usize {
-        iter::successors(self.next.get(), |(_, later)| later.next.get()).count()
+        let mut count: usize = 0;
+        let mut current: Option<Arc<Self>> = self.next_node();
+        while let Some(node) = current {
+            count += 1;
+            current = node.next_node();
+        }
+        count
+    }
+
+    /// Gets the next node in the chain, if a commit was added and not evicted.
+    fn next_node(&self) -> Option<Arc<Self>> {
+        let guard = self.next.read().expect("later writes lock poisoned");
+        match &*guard {
+            Link::Commit(_, later) => Some(later.clone()),
+            Link::End | Link::Evicted => None,
+        }
     }
 }
 
@@ -47,24 +90,41 @@ impl LaterWrites {
     /// Checks that no commit wrote a key of the `reads`, and gives the writes after the last one.
     ///
     /// # Note
-    /// - It gives nothing if a commit wrote a key of the `reads`.
+    /// - It gives nothing if a commit wrote a key of the `reads`, or if history was evicted.
     pub(super) fn check(self: &Arc<Self>, reads: &Reads) -> Option<Arc<Self>> {
-        let mut last: &Arc<Self> = self;
-        while let Some((keys, later)) = last.next.get() {
-            if reads.has_any(keys) {
-                return None;
-            }
-            last = later;
+        let mut last: Arc<Self> = self.clone();
+        loop {
+            let next: Arc<Self> = {
+                let guard = last.next.read().expect("later writes lock poisoned");
+                match &*guard {
+                    Link::End => return Some(last.clone()),
+                    Link::Evicted => return None,
+                    Link::Commit(keys, later) => {
+                        if reads.has_any(keys) {
+                            return None;
+                        }
+                        later.clone()
+                    }
+                }
+            };
+            last = next;
         }
-        Some(last.clone())
     }
 }
 
 impl Drop for LaterWrites {
     fn drop(&mut self) {
-        let mut next: Option<(Vec<Vec<u8>>, Arc<Self>)> = self.next.take();
-        while let Some((_, later)) = next {
-            next = Arc::into_inner(later).and_then(|mut later| later.next.take());
+        let Ok(link) = self.next.get_mut() else {
+            return;
+        };
+        let mut next: Link = mem::replace(link, Link::End);
+        while let Link::Commit(_, later) = next {
+            next = Arc::into_inner(later).map_or(Link::End, |mut later| {
+                later
+                    .next
+                    .get_mut()
+                    .map_or(Link::End, |link| mem::replace(link, Link::End))
+            });
         }
     }
 }
