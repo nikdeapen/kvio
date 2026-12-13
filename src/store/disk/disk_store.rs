@@ -1237,6 +1237,32 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_reads_do_not_hold_recent_writes() {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore = block_on(DiskStore::create_in_with(
+            StoreFile::Fault(file.clone()),
+            DiskOptions::SMALL_CACHE,
+        ))
+        .unwrap();
+        for i in 0..400u32 {
+            assert_eq!(block_on(store.set(&i.to_be_bytes(), &[1; 100])), Ok(()));
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        let target: [u8; 4] = 0u32.to_be_bytes();
+        let Err(missing) = Index::get(&*store.tree(), &target) else {
+            panic!("expected key 0 leaf to be evicted");
+        };
+        file.stall_reads_at(Some(missing.block));
+        let mut get = std::pin::pin!(store.get(&target));
+        let mut context: std::task::Context =
+            std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(get.as_mut().poll(&mut context).is_pending());
+        assert!(!store.store.has_later_holders());
+        file.stall_reads_at(None);
+        assert_eq!(block_on(get), Ok(Some(vec![1; 100])));
+    }
+
+    #[test]
     fn created_file_guard_removes_file_unless_kept() {
         let path: TempPath = TempPath::new("created_file_guard_removes_file_unless_kept");
         std::fs::write(path.path(), b"1").unwrap();

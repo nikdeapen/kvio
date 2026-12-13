@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::iter;
 use std::ops::Bound;
+use std::sync::Arc;
 
 /// The committed entries of a [MemoryStore](crate::memory::MemoryStore), in a map.
 ///
@@ -12,12 +13,12 @@ use std::ops::Bound;
 #[derive(Debug, Default)]
 pub(crate) struct MemoryIndex {
     version: u64,
-    entries: BTreeMap<Vec<u8>, Entry>,
+    entries: Arc<BTreeMap<Vec<u8>, Entry>>,
 }
 
 /// A committed value.
-#[derive(Debug)]
-struct Entry {
+#[derive(Clone, Debug)]
+pub(super) struct Entry {
     version: u64,
     value: Vec<u8>,
 }
@@ -25,12 +26,26 @@ struct Entry {
 impl Entry {
     //! Properties
 
+    /// Gets the value bytes.
+    pub(super) fn value(&self) -> &[u8] {
+        &self.value
+    }
+
     /// Gets the entry as an [IndexEntry].
     fn to_index_entry(&self) -> IndexEntry<'_, Infallible> {
         IndexEntry {
             version: self.version,
             value: IndexValue::Bytes(&self.value),
         }
+    }
+}
+
+impl MemoryIndex {
+    //! Snapshots
+
+    /// Gets the version and a shared handle to the current entries in O(1) time.
+    pub(super) fn snapshot(&self) -> (u64, Arc<BTreeMap<Vec<u8>, Entry>>) {
+        (self.version, self.entries.clone())
     }
 }
 
@@ -127,20 +142,24 @@ impl MemoryIndex {
 
     /// Deletes the keys in each of the `ranges`.
     fn delete_ranges(&mut self, ranges: Vec<KeyRange>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let entries: &mut BTreeMap<Vec<u8>, Entry> = Arc::make_mut(&mut self.entries);
         for range in ranges {
-            let deleted: Vec<Vec<u8>> = self
-                .entries
-                .range(range)
-                .map(|(key, _)| key.clone())
-                .collect();
+            let deleted: Vec<Vec<u8>> = entries.range(range).map(|(key, _)| key.clone()).collect();
             for key in deleted {
-                self.entries.remove(&key);
+                entries.remove(&key);
             }
         }
     }
 
     /// Writes each of the `keys` at the current version. A key without a value is deleted.
     fn write_keys(&mut self, keys: KeyWrites) {
+        if keys.is_empty() {
+            return;
+        }
+        let entries: &mut BTreeMap<Vec<u8>, Entry> = Arc::make_mut(&mut self.entries);
         for (key, value) in keys {
             match value {
                 Some(value) => {
@@ -148,10 +167,10 @@ impl MemoryIndex {
                         version: self.version,
                         value,
                     };
-                    self.entries.insert(key, entry);
+                    entries.insert(key, entry);
                 }
                 None => {
-                    self.entries.remove(&key);
+                    entries.remove(&key);
                 }
             }
         }

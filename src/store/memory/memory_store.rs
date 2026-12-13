@@ -1,7 +1,8 @@
-use crate::memory::{MemoryIndex, MemorySnapshot, MemoryTransaction};
+use crate::memory::{Entry, MemoryIndex, MemorySnapshot, MemoryTransaction};
 use crate::transact::Isolation;
 use crate::{Error, IndexStore, Store};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A key-value store held in memory.
 ///
@@ -31,7 +32,7 @@ impl Store for MemoryStore {
     }
 
     fn snapshot(&self) -> MemorySnapshot {
-        let (sequence, values): (u64, BTreeMap<Vec<u8>, Vec<u8>>) = self.store.entries();
+        let (sequence, values): (u64, Arc<BTreeMap<Vec<u8>, Entry>>) = self.store.read().snapshot();
         MemorySnapshot::new(sequence, values)
     }
 

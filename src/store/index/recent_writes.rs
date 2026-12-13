@@ -24,6 +24,12 @@ impl RecentWrites {
         self.later.clone()
     }
 
+    /// Checks whether any transaction holds the writes after the last commit.
+    #[cfg(test)]
+    pub(super) fn is_held(&self) -> bool {
+        Arc::strong_count(&self.later) > 1
+    }
+
     /// Adds the keys that a commit wrote, if a transaction holds the writes after the last commit.
     ///
     /// # Note

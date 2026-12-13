@@ -11,8 +11,8 @@ use std::ops::Bound;
 /// - A key can be any bytes, and so can a value. Both can be empty.
 /// - Keys are ordered by their bytes as unsigned numbers. A key comes before the longer keys that
 ///   start with it.
-/// - Its [Read](crate::Read) and [Write](crate::Write) operations each run in their own
-///   transaction.
+/// - Its [Read](crate::Read) operations run on a snapshot, and its [Write](crate::Write)
+///   operations each run in their own transaction.
 pub trait Store: Sync {
     type Transaction<'a>: Transaction
     where
@@ -47,10 +47,7 @@ pub trait Store: Sync {
 
 impl<S: Store> Get for S {
     async fn get_into(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
-        let transaction: S::Transaction<'_> = self.begin();
-        let exists: bool = transaction.get_into(key, value).await?;
-        transaction.commit().await?;
-        Ok(exists)
+        self.snapshot().get_into(key, value).await
     }
 }
 
@@ -60,19 +57,13 @@ impl<S: Store> GetMany for S {
         keys: &[&[u8]],
         values: &mut Vec<Option<Vec<u8>>>,
     ) -> Result<(), Error> {
-        let transaction: S::Transaction<'_> = self.begin();
-        transaction.get_many_into(keys, values).await?;
-        transaction.commit().await?;
-        Ok(())
+        self.snapshot().get_many_into(keys, values).await
     }
 }
 
 impl<S: Store> Exists for S {
     async fn exists(&self, key: &[u8]) -> Result<bool, Error> {
-        let transaction: S::Transaction<'_> = self.begin();
-        let exists: bool = transaction.exists(key).await?;
-        transaction.commit().await?;
-        Ok(exists)
+        self.snapshot().exists(key).await
     }
 }
 
@@ -121,12 +112,9 @@ impl<S: Store> Scan for S {
         limit: usize,
         entries: &mut Vec<KeyValue>,
     ) -> Result<(), Error> {
-        let transaction: S::Transaction<'_> = self.begin();
-        transaction
+        self.snapshot()
             .scan_into(start, end, direction, limit, entries)
-            .await?;
-        transaction.commit().await?;
-        Ok(())
+            .await
     }
 }
 
@@ -139,20 +127,14 @@ impl<S: Store> ScanKeys for S {
         limit: usize,
         keys: &mut Vec<Vec<u8>>,
     ) -> Result<(), Error> {
-        let transaction: S::Transaction<'_> = self.begin();
-        transaction
+        self.snapshot()
             .scan_keys_into(start, end, direction, limit, keys)
-            .await?;
-        transaction.commit().await?;
-        Ok(())
+            .await
     }
 }
 
 impl<S: Store> CountRange for S {
     async fn count_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, Error> {
-        let transaction: S::Transaction<'_> = self.begin();
-        let count: u64 = transaction.count_range(start, end).await?;
-        transaction.commit().await?;
-        Ok(count)
+        self.snapshot().count_range(start, end).await
     }
 }

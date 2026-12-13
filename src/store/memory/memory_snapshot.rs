@@ -1,25 +1,27 @@
+use crate::memory::Entry;
 use crate::{
     Bounds, Buffers, CountRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan, ScanKeys,
     Snapshot,
 };
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 /// A view of a [MemoryStore](crate::memory::MemoryStore) as it was at one moment.
 ///
 /// # Note
-/// - It holds a copy of the store's entries.
+/// - It shares the store's entries until a later commit copies them on write.
 #[derive(Debug)]
 pub struct MemorySnapshot {
     sequence: u64,
-    values: BTreeMap<Vec<u8>, Vec<u8>>,
+    values: Arc<BTreeMap<Vec<u8>, Entry>>,
 }
 
 impl MemorySnapshot {
     //! Construction
 
     /// Creates the [MemorySnapshot].
-    pub(super) fn new(sequence: u64, values: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+    pub(super) fn new(sequence: u64, values: Arc<BTreeMap<Vec<u8>, Entry>>) -> Self {
         Self { sequence, values }
     }
 }
@@ -51,8 +53,8 @@ impl MemorySnapshot {
         }
         let values = self.values.range::<[u8], _>((start, end));
         let mut count: usize = 0;
-        let mut visit_next = |(key, value): (&Vec<u8>, &Vec<u8>)| {
-            visit(count, key, value);
+        let mut visit_next = |(key, entry): (&Vec<u8>, &Entry)| {
+            visit(count, key, entry.value());
             count += 1;
         };
         match direction {
@@ -65,7 +67,7 @@ impl MemorySnapshot {
 
 impl Get for MemorySnapshot {
     async fn get_into(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
-        let bytes: Option<&[u8]> = self.values.get(key).map(Vec::as_slice);
+        let bytes: Option<&[u8]> = self.values.get(key).map(Entry::value);
         Ok(Buffers::set_bytes(value, bytes))
     }
 }
@@ -78,7 +80,7 @@ impl GetMany for MemorySnapshot {
     ) -> Result<(), Error> {
         values.truncate(keys.len());
         for (index, key) in keys.iter().enumerate() {
-            let value: Option<&[u8]> = self.values.get(*key).map(Vec::as_slice);
+            let value: Option<&[u8]> = self.values.get(*key).map(Entry::value);
             Buffers::set_value(values, index, value);
         }
         Ok(())

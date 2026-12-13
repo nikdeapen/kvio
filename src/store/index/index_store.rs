@@ -1,9 +1,7 @@
 use crate::store::index::RecentWrites;
 use crate::transact::Isolation;
-use crate::{Direction, Error, HeldUses, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
-use std::collections::BTreeMap;
-use std::convert::Infallible;
-use std::ops::{Bound, Deref, DerefMut};
+use crate::{Error, HeldUses, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -139,6 +137,12 @@ impl<I: Index> IndexStore<I> {
     pub(crate) fn sequence(&self) -> u64 {
         self.version.load(Ordering::Acquire)
     }
+
+    /// Checks whether any transaction holds recent commit writes.
+    #[cfg(test)]
+    pub(crate) fn has_later_holders(&self) -> bool {
+        self.read().recent().is_held()
+    }
 }
 
 impl<I: Index> IndexStore<I> {
@@ -162,20 +166,6 @@ impl<I: Index> IndexStore<I> {
     ) {
         index.apply(sequence, ranges, keys);
         self.version.store(sequence, Ordering::Release);
-    }
-}
-
-impl<I: Index<Missing = Infallible, Stored = Infallible>> IndexStore<I> {
-    //! Copies
-
-    /// Gets the sequence number of the last commit, with a copy of every key and its value.
-    pub(crate) fn entries(&self) -> (u64, BTreeMap<Vec<u8>, Vec<u8>>) {
-        let index: IndexRead<I> = self.read();
-        let entries = index.range(Bound::Unbounded, Bound::Unbounded, Direction::Forward);
-        let entries: BTreeMap<Vec<u8>, Vec<u8>> = entries
-            .map(|Ok((key, entry))| (key.to_vec(), entry.value.bytes().to_vec()))
-            .collect();
-        (index.version(), entries)
     }
 }
 
