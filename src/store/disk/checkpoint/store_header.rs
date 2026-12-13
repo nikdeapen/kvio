@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding, LogPosition};
+use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding, LogPosition, LogSegment};
 
 /// The header of a store's file, which names its tree's root page, its free-block map and its log.
 ///
@@ -139,23 +139,38 @@ impl StoreHeader {
     /// Decodes the header's `numbers`.
     fn decode_numbers(mut numbers: &[u8]) -> Option<Self> {
         let mut number = || Encoding::take_number(&mut numbers);
-        Some(Self {
+        let header: Self = Self {
             number: number()?,
             sequence: number()?,
             root: Self::block(number()?)?,
             map: Self::block(number()?)?,
             log: LogPosition {
-                segment: Self::block(number()?)?,
+                segment: Self::segment(number()?)?,
                 block: number()?,
                 sequence: number()?,
             },
             salt: number()?,
-        })
+        };
+        let valid: bool = header.log.sequence <= header.sequence
+            && header
+                .log
+                .block
+                .checked_mul(BlockBuf::BLOCK_SIZE as u64)
+                .is_some();
+        valid.then_some(header)
     }
 
-    /// Gets the block with the `index`, if a file can have it.
+    /// Gets the block with the `index`, if a file can have it past the header.
     fn block(index: u64) -> Option<BlockId> {
-        (index <= BlockId::MAX_INDEX).then(|| BlockId::new(index))
+        (Self::END..=BlockId::MAX_INDEX)
+            .contains(&index)
+            .then(|| BlockId::new(index))
+    }
+
+    /// Gets the first block of a log segment with the `index`, if the whole segment fits.
+    fn segment(index: u64) -> Option<BlockId> {
+        let end: u64 = index.checked_add(LogSegment::BLOCKS)?;
+        (index >= Self::END && end <= BlockId::MAX_INDEX + 1).then(|| BlockId::new(index))
     }
 }
 
@@ -244,13 +259,22 @@ mod tests {
     #[test]
     fn decode_a_block_past_the_max() {
         let mut header: StoreHeader = header(0);
-        header.log.segment = BlockId::new(BlockId::MAX_INDEX);
+        header.log.segment = BlockId::new(BlockId::MAX_INDEX + 1 - LogSegment::BLOCKS);
         let mut bytes: Vec<u8> = header.encode();
         assert_eq!(StoreHeader::decode(&bytes, 0), Some(header));
-        bytes[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
-        let checksum: u32 = crc32c::crc32c(&bytes[..72]);
-        bytes[72..].copy_from_slice(&checksum.to_le_bytes());
-        assert_eq!(StoreHeader::decode(&bytes, 0), None);
+        let recheck = |bytes: &mut [u8], at: usize, value: u64| {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            let checksum: u32 = crc32c::crc32c(&bytes[..72]);
+            bytes[72..].copy_from_slice(&checksum.to_le_bytes());
+            StoreHeader::decode(bytes, 0)
+        };
+        assert_eq!(recheck(&mut bytes.clone(), 40, u64::MAX), None);
+        assert_eq!(recheck(&mut bytes.clone(), 40, BlockId::MAX_INDEX), None);
+        assert_eq!(recheck(&mut bytes.clone(), 24, 0), None);
+        assert_eq!(recheck(&mut bytes.clone(), 32, 1), None);
+        assert_eq!(recheck(&mut bytes.clone(), 40, 1), None);
+        assert_eq!(recheck(&mut bytes.clone(), 48, u64::MAX), None);
+        assert_eq!(recheck(&mut bytes, 56, header.sequence + 1), None);
     }
 
     #[test]

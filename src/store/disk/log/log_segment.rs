@@ -74,10 +74,11 @@ impl LogSegment {
             crc32c::crc32c(header) == u32::from_le_bytes(*checksum) && mark == Self::MARK;
         let mut take = || Encoding::take_number(&mut numbers);
         let (found_salt, found_number, next): (u64, u64, u64) = (take()?, take()?, take()?);
+        let end: u64 = next.checked_add(Self::BLOCKS)?;
         let segment: Self = Self {
             salt,
             number,
-            next: (next <= BlockId::MAX_INDEX).then(|| BlockId::new(next))?,
+            next: (end <= BlockId::MAX_INDEX + 1).then(|| BlockId::new(next))?,
         };
         (whole && found_salt == salt && found_number == number).then_some(segment)
     }
@@ -139,5 +140,12 @@ mod tests {
             let decoded: Option<LogSegment> = LogSegment::decode(bytes, *salt, *number);
             assert_eq!(decoded, whole.then(|| segment(1)), "case: {name}");
         }
+        let block: BlockBuf = LogSegment {
+            salt: SALT,
+            number: 1,
+            next: BlockId::new(BlockId::MAX_INDEX),
+        }
+        .to_block();
+        assert_eq!(LogSegment::decode(block.as_bytes(), SALT, 1), None);
     }
 }

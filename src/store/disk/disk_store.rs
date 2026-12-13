@@ -1,7 +1,7 @@
 use crate::disk::{
-    BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions, DiskSnapshot,
-    DiskTransaction, FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment, MapImage,
-    PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
+    BlockAllocator, BlockChain, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions,
+    DiskSnapshot, DiskTransaction, FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment,
+    MapImage, PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexStore, KeyRange, KeyWrites, Store};
@@ -138,6 +138,12 @@ impl DiskStore {
         let store: IndexStore<Tree> = IndexStore::new(tree);
         let segments: Vec<BlockId> =
             LogReader::read_segments(&file, opened.log, opened.salt).await?;
+        if segments
+            .iter()
+            .any(|segment| segment.index() < StoreHeader::END)
+        {
+            return Err(BlockChain::CORRUPT);
+        }
         let held = segments.iter().map(|segment| LogSegment::run(*segment));
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
         Self::replay(&file, &mut allocator, opened, &store).await?;

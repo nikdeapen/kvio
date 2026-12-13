@@ -1,4 +1,4 @@
-use crate::disk::{BlockId, Encoding, Page, PageId};
+use crate::disk::{BlockId, Encoding, Page, PageId, StoreHeader};
 
 /// A page of a [Tree](crate::disk::Tree) that leads each key to one of its child pages.
 ///
@@ -240,10 +240,12 @@ impl InnerPage {
         is_sorted.then_some((page, children))
     }
 
-    /// Takes a block from the front of the `bytes`, unless a file can't have it.
+    /// Takes a block from the front of the `bytes`, unless a file can't have it past the header.
     fn take_block(bytes: &mut &[u8]) -> Option<BlockId> {
         let index: u64 = Encoding::take_number(bytes)?;
-        (index <= BlockId::MAX_INDEX).then(|| BlockId::new(index))
+        (StoreHeader::END..=BlockId::MAX_INDEX)
+            .contains(&index)
+            .then(|| BlockId::new(index))
     }
 }
 
@@ -377,9 +379,12 @@ mod tests {
     #[test]
     fn decode_keys_out_of_order() {
         let mut buffer: Vec<u8> = Vec::default();
-        page(&[b"b", b"def"]).encode(&[BlockId::new(1); 3], &mut buffer);
+        page(&[b"b", b"def"]).encode(&[BlockId::new(2); 3], &mut buffer);
         buffer[16] = b'x';
         assert!(InnerPage::decode(&mut &buffer[..], 1, 2).is_none());
+        let mut header_child: Vec<u8> = Vec::default();
+        page(&[b"b"]).encode(&[BlockId::new(1), BlockId::new(2)], &mut header_child);
+        assert!(InnerPage::decode(&mut &header_child[..], 1, 1).is_none());
     }
 
     #[test]

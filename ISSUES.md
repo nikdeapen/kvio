@@ -24,7 +24,6 @@
 - Encode the pages of a checkpoint without holding the tree's read lock for the whole image, since commits wait for it.
 - Avoid blocking async executor threads with synchronous `StdFile` syscalls and the `std::thread::yield_now` spin loop in `Log::free`.
 - Document that `DiskStore` currently only builds on Unix, or add cross-platform file I/O support.
-- Harden on-disk decoding in `StoreHeader`, `LogSegment`, `LeafEntry`, `InnerPage`, and `BlockId` to reject header blocks, out-of-range segments, `log.sequence > sequence`, unsorted or future versions, oversized inline values, one-child inner pages, and offsets past `i64::MAX`.
 - Skip rewriting a checkpoint on clean `DiskStore::open` when the log has no commits, so opening an empty store doesn't inflate the file to 1 MiB.
 - Distinguish mid-log corruption from normal end-of-log during recovery, and frame flushes so block-boundary zero padding doesn't trigger spurious multi-MiB reads.
 - Check `self.log.check()` before encoding a checkpoint image in `DiskStore::checkpoint` so calls on a failed store don't leak retired blocks.

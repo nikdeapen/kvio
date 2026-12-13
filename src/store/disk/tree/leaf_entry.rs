@@ -310,7 +310,8 @@ impl LeafEntry {
         let versions: Vec<Version> = (0..count)
             .map(|_| Version::decode(bytes))
             .collect::<Option<Vec<Version>>>()?;
-        (!versions.is_empty()).then_some(Self { key, versions })
+        let is_ordered: bool = versions.is_sorted_by(|left, right| left.version > right.version);
+        (!versions.is_empty() && is_ordered).then_some(Self { key, versions })
     }
 }
 
@@ -349,7 +350,10 @@ impl Version {
     fn decode(bytes: &mut &[u8]) -> Option<Self> {
         let version: u64 = Encoding::take_number(bytes)?;
         let value: Option<Value> = match Encoding::take_tag(bytes)? {
-            Self::VALUE => Some(Value::Bytes(Encoding::take_bytes(bytes)?)),
+            Self::VALUE => {
+                let value: Vec<u8> = Encoding::take_bytes(bytes)?;
+                (value.len() <= LeafEntry::MAX_INLINE).then_some(Some(Value::Bytes(value)))?
+            }
             Self::DELETE => None,
             Self::LARGE => Some(Value::Stored(Self::take_run(bytes)?)),
             _ => return None,
@@ -561,7 +565,25 @@ mod tests {
         bad_tag[9] = 1;
         Encoding::put_number(&mut bad_tag, 1);
         bad_tag.push(7);
-        let test_cases: &[(&str, &[u8])] = &[("no versions", &no_versions), ("bad tag", &bad_tag)];
+        let mut bad_order: Vec<u8> = Vec::default();
+        Encoding::put_bytes(&mut bad_order, b"k");
+        Encoding::put_number(&mut bad_order, 2);
+        Encoding::put_number(&mut bad_order, 1);
+        bad_order.push(Version::DELETE);
+        Encoding::put_number(&mut bad_order, 2);
+        bad_order.push(Version::DELETE);
+        let mut oversized_inline: Vec<u8> = Vec::default();
+        Encoding::put_bytes(&mut oversized_inline, b"k");
+        Encoding::put_number(&mut oversized_inline, 1);
+        Encoding::put_number(&mut oversized_inline, 1);
+        oversized_inline.push(Version::VALUE);
+        Encoding::put_bytes(&mut oversized_inline, &vec![0; LeafEntry::MAX_INLINE + 1]);
+        let test_cases: &[(&str, &[u8])] = &[
+            ("no versions", &no_versions),
+            ("bad tag", &bad_tag),
+            ("unsorted versions", &bad_order),
+            ("oversized inline value", &oversized_inline),
+        ];
         for (name, bytes) in test_cases {
             assert_eq!(LeafEntry::decode(&mut &bytes[..]), None, "case: {name}");
         }

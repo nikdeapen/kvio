@@ -11,8 +11,8 @@ pub(crate) struct BlockId {
 impl BlockId {
     //! Constants
 
-    /// The largest index whose byte offset fits in a `u64`.
-    pub(crate) const MAX_INDEX: u64 = u64::MAX / BlockBuf::BLOCK_SIZE as u64;
+    /// The largest index whose byte offset fits in an `i64`.
+    pub(crate) const MAX_INDEX: u64 = i64::MAX as u64 / BlockBuf::BLOCK_SIZE as u64;
 }
 
 impl BlockId {
