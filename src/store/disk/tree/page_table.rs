@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The pages of a [Tree](crate::disk::Tree) by id, with where each one is in the file.
 ///
@@ -104,7 +104,7 @@ enum SlotPage {
 /// A page of a [PageTable] that is in memory, with its copy in the file.
 #[derive(Debug)]
 struct InMemory {
-    page: Page,
+    page: Arc<Page>,
 
     /// The blocks of the page's copy in the file. A page that was never saved has none.
     blocks: Vec<BlockId>,
@@ -153,7 +153,7 @@ impl Slot {
 
     /// Gets the page, if it's in memory.
     fn page(&self) -> Option<&Page> {
-        self.memory().map(|memory| &memory.page)
+        self.memory().map(|memory| memory.page.as_ref())
     }
 
     /// Gets the level of the page, even if it's yet to be read.
@@ -194,7 +194,7 @@ impl InMemory {
     //! Constants
 
     /// The number of bytes that a page in memory counts for before its own, with its first block.
-    const LEN: usize = mem::size_of::<Self>() + mem::size_of::<BlockId>();
+    const LEN: usize = mem::size_of::<Self>() + mem::size_of::<Page>() + mem::size_of::<BlockId>();
 }
 
 impl InMemory {
@@ -208,7 +208,7 @@ impl InMemory {
     fn new(page: Page, blocks: Vec<BlockId>, time: u64, used: u64) -> Self {
         Self {
             len: Self::LEN + page.memory_len(),
-            page,
+            page: Arc::new(page),
             saved: if blocks.is_empty() { 0 } else { time },
             blocks,
             changed: time,
@@ -277,7 +277,7 @@ impl PageTable {
         match &slot.page {
             SlotPage::InMemory(memory) => {
                 memory.set_used(self.clock);
-                Ok(&memory.page)
+                Ok(memory.page.as_ref())
             }
             SlotPage::Unread { block, level } => Err(MissingPage {
                 id,
@@ -294,8 +294,19 @@ impl PageTable {
     ///
     /// # Panics
     /// - If the table never had a page with the `id`.
+    #[cfg(test)]
     pub(crate) fn peek(&self, id: PageId) -> Option<&Page> {
         self.slots[id.index()].page()
+    }
+
+    /// Gets a shared handle to the page with the `id` if it's in memory, without marking it used.
+    ///
+    /// # Panics
+    /// - If the table never had a page with the `id`.
+    pub(crate) fn peek_arc(&self, id: PageId) -> Option<Arc<Page>> {
+        self.slots[id.index()]
+            .memory()
+            .map(|memory| memory.page.clone())
     }
 
     /// Gets the page with the `id` to change it, unless it's yet to be read from the file.
@@ -303,6 +314,7 @@ impl PageTable {
     /// # Note
     /// - It doesn't mark the page as changed. See [PageTable::touch].
     /// - Its length is counted again at the next count. See [PageTable::count_lens].
+    /// - If a checkpoint holds a shared handle to the page, it clones on write.
     ///
     /// # Panics
     /// - If the table never had a page with the `id`.
@@ -312,7 +324,7 @@ impl PageTable {
             memory.resized = true;
             self.resized.push(id);
         }
-        Some(&mut memory.page)
+        Some(Arc::make_mut(&mut memory.page))
     }
 
     /// Checks whether the `missing` page is still yet to be read, in the same place in the file.
@@ -493,7 +505,7 @@ impl PageTable {
         self.free.push(id);
         self.place(id);
         match slot.page {
-            SlotPage::InMemory(memory) => Some(memory.page),
+            SlotPage::InMemory(memory) => Some(Arc::unwrap_or_clone(memory.page)),
             _ => None,
         }
     }
@@ -779,7 +791,7 @@ impl PageTable {
         slot.added = time;
         self.memory_len -= memory.len;
         self.place(id);
-        if let Page::Inner(inner) = memory.page {
+        if let Page::Inner(inner) = memory.page.as_ref() {
             for child in inner.children() {
                 self.free_slot(*child);
             }

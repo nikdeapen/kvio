@@ -1,5 +1,128 @@
 use crate::Error;
-use crate::disk::{BlockChain, BlockFile, BlockId, MapImage, PageImage, ValueImage};
+use crate::disk::{
+    BlockChain, BlockFile, BlockId, MapImage, Page, PageId, PageImage, ValueImage, ValueRun,
+};
+use std::sync::Arc;
+
+/// A node in an [ImagePlan] captured under the tree's read lock.
+#[derive(Debug)]
+pub(crate) enum PlanNode {
+    /// An unchanged page whose first block on disk stays as it is.
+    Unchanged(BlockId),
+
+    /// A changed page whose [Page] handle was cloned for off-lock encoding.
+    Changed {
+        id: PageId,
+        page: Arc<Page>,
+        old_blocks: Vec<BlockId>,
+        children: Vec<PlanNode>,
+    },
+}
+
+/// A snapshot of changed pages captured under the tree's read lock, ready to encode off-lock.
+///
+/// # Note
+/// - Capturing only clones `Arc<Page>` handles, so commits do not wait for page encoding or block
+///   allocation.
+#[derive(Debug)]
+pub(crate) struct ImagePlan {
+    version: u64,
+    clock: u64,
+    retired: Vec<BlockId>,
+    root: PlanNode,
+}
+
+/// A snapshot of pages for an early write, ready to encode off-lock.
+#[derive(Debug)]
+pub(crate) struct EarlyPlan {
+    version: u64,
+    clock: u64,
+    nodes: Vec<PlanNode>,
+}
+
+impl ImagePlan {
+    //! Construction & Encoding
+
+    /// Creates an [ImagePlan] captured at the `version`, `clock`, `retired` blocks, and `root`.
+    pub(crate) fn new(version: u64, clock: u64, retired: Vec<BlockId>, root: PlanNode) -> Self {
+        Self {
+            version,
+            clock,
+            retired,
+            root,
+        }
+    }
+
+    /// Encodes all changed pages and large values into new blocks from `alloc`.
+    pub(crate) fn encode(self, mut alloc: impl FnMut(u64) -> BlockId) -> TreeImage {
+        let mut image: TreeImage = TreeImage::new(self.version, self.clock, self.retired.len());
+        image.add_freed(&self.retired);
+        let root: BlockId = encode_node(self.root, &mut alloc, &mut image);
+        image.set_root(root);
+        image
+    }
+}
+
+impl EarlyPlan {
+    //! Construction & Encoding
+
+    /// Creates an [EarlyPlan] captured at the `version`, `clock`, and `nodes`.
+    pub(crate) fn new(version: u64, clock: u64, nodes: Vec<PlanNode>) -> Self {
+        Self {
+            version,
+            clock,
+            nodes,
+        }
+    }
+
+    /// Encodes all planned early-write pages and large values into new blocks from `alloc`.
+    pub(crate) fn encode(self, mut alloc: impl FnMut(u64) -> BlockId) -> TreeImage {
+        let mut image: TreeImage = TreeImage::new(self.version, self.clock, 0);
+        for node in self.nodes {
+            let _: BlockId = encode_node(node, &mut alloc, &mut image);
+        }
+        image
+    }
+}
+
+/// Encodes a [PlanNode] and its changed children into `image`, allocating blocks with `alloc`.
+fn encode_node(
+    node: PlanNode,
+    alloc: &mut impl FnMut(u64) -> BlockId,
+    image: &mut TreeImage,
+) -> BlockId {
+    match node {
+        PlanNode::Unchanged(first) => first,
+        PlanNode::Changed {
+            id,
+            page,
+            old_blocks,
+            children,
+        } => {
+            let children: Vec<BlockId> = children
+                .into_iter()
+                .map(|child| encode_node(child, alloc, image))
+                .collect();
+            let bytes: Vec<u8> = page.encode(&children, &mut |key, version, value| {
+                let first: BlockId = alloc(ValueRun::blocks_for(value.len() as u64));
+                let run: ValueRun = ValueRun::new(first, value);
+                image.add_value(ValueImage {
+                    key: key.to_vec(),
+                    version,
+                    run,
+                    bytes: value.to_vec(),
+                });
+                run
+            });
+            let count: u64 = BlockChain::blocks_for(bytes.len()) as u64;
+            let first: BlockId = alloc(count);
+            let blocks: Vec<BlockId> = first.run(count);
+            image.add_freed(&old_blocks);
+            image.add_page(PageImage { id, blocks, bytes });
+            first
+        }
+    }
+}
 
 /// What a checkpoint of a [Tree](crate::disk::Tree) writes.
 ///

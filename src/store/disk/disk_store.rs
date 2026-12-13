@@ -1,7 +1,7 @@
 use crate::disk::{
     BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions, DiskSnapshot,
-    DiskTransaction, FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment, MapImage,
-    PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
+    DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log, LogPosition, LogReader, LogRecord,
+    LogSegment, MapImage, PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexRead, IndexStore, KeyRange, KeyWrites, Store};
@@ -236,12 +236,10 @@ impl DiskStore {
     ) -> Result<(), Error> {
         let images: usize = store.read().early_images(Self::EARLY_BYTES);
         for _ in 0..images {
-            let image: Option<TreeImage> = store
-                .read()
-                .early_image(Self::EARLY_BYTES, |count| allocator.alloc_run(count));
-            let Some(image) = image else {
+            let Some(plan) = store.read().plan_early_image(Self::EARLY_BYTES) else {
                 break;
             };
+            let image: TreeImage = plan.encode(|count| allocator.alloc_run(count));
             image.write_pages(file).await?;
             store.write().save_early(image);
         }
@@ -377,12 +375,18 @@ impl DiskStore {
     }
 
     /// Makes an image of the changed pages without a map, as [DiskStore::image] does.
+    ///
+    /// # Note
+    /// - Captures the changed page handles under the tree's read lock, then encodes off-lock.
     fn pages_image(&self, latest: u64) -> Option<TreeImage> {
-        let tree: IndexRead<Tree> = self.store.read();
-        if tree.version() == latest {
-            return None;
-        }
-        Some(tree.image(|count| self.log.alloc_run(count)))
+        let plan: ImagePlan = {
+            let tree: IndexRead<Tree> = self.store.read();
+            if tree.version() == latest {
+                return None;
+            }
+            tree.plan_image()
+        };
+        Some(plan.encode(|count| self.log.alloc_run(count)))
     }
 
     /// Writes the checkpoint of the `image` after the `latest` one.
@@ -444,7 +448,8 @@ impl DiskStore {
         store: &IndexStore<Tree>,
         segments: &[BlockId],
     ) -> TreeImage {
-        let mut image: TreeImage = store.read().image(|count| allocator.alloc_run(count));
+        let plan: ImagePlan = store.read().plan_image();
+        let mut image: TreeImage = plan.encode(|count| allocator.alloc_run(count));
         let freed = image
             .freed()
             .iter()
@@ -553,13 +558,11 @@ impl DiskStore {
     /// # Note
     /// - It gives false if there was no page to write, or the write failed.
     async fn write_early_image(&self) -> bool {
-        let image: Option<TreeImage> = self
-            .store
-            .read()
-            .early_image(Self::EARLY_BYTES, |count| self.log.alloc_run(count));
-        let Some(image) = image else {
+        let Some(plan): Option<EarlyPlan> = self.store.read().plan_early_image(Self::EARLY_BYTES)
+        else {
             return false;
         };
+        let image: TreeImage = plan.encode(|count| self.log.alloc_run(count));
         let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
         let written: Result<(), Error> = image.write_pages(self.log.file()).await;
         if written.is_ok() {

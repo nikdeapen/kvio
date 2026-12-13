@@ -1,7 +1,7 @@
 use crate::disk::{
-    BlockChain, BlockFile, BlockId, ImageSave, InnerPage, LeafEntry, LeafPage, LoadedPage,
-    MissingPage, Page, PageId, PageImage, PageTable, StoreFile, TreeImage, TreeRange, ValueImage,
-    ValueRun,
+    BlockChain, BlockFile, BlockId, EarlyPlan, ImagePlan, ImageSave, InnerPage, LeafEntry,
+    LeafPage, LoadedPage, MissingPage, Page, PageId, PageImage, PageTable, PlanNode, StoreFile,
+    TreeImage, TreeRange, ValueImage, ValueRun,
 };
 use crate::{Bounds, Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
 use std::cmp::Reverse;
@@ -728,6 +728,17 @@ impl Tree {
 impl Tree {
     //! Images
 
+    /// Captures a snapshot of changed pages under the tree's read lock, ready to encode off-lock.
+    ///
+    /// # Note
+    /// - Call [ImagePlan::encode] after releasing the tree lock so commits don't wait for encoding.
+    pub(crate) fn plan_image(&self) -> ImagePlan {
+        let clock: u64 = self.pages.clock();
+        let retired: Vec<BlockId> = self.pages.retired().to_vec();
+        let root: PlanNode = self.plan_node(self.root);
+        ImagePlan::new(self.version, clock, retired, root)
+    }
+
     /// Encodes each page that changed since it was saved into new blocks of the `alloc`.
     ///
     /// # Note
@@ -735,82 +746,33 @@ impl Tree {
     /// - Each large value that no checkpoint wrote gets new blocks of the `alloc` as well.
     /// - The image's map of the free blocks is yet to be added.
     /// - Save the image once its checkpoint is on disk. If the checkpoint fails, retire its blocks.
-    pub(crate) fn image(&self, mut alloc: impl FnMut(u64) -> BlockId) -> TreeImage {
-        let clock: u64 = self.pages.clock();
-        let retired: &[BlockId] = self.pages.retired();
-        let mut image: TreeImage = TreeImage::new(self.version, clock, retired.len());
-        image.add_freed(retired);
-        let root: BlockId = self.encode(self.root, &mut alloc, &mut image);
-        image.set_root(root);
-        image
+    #[cfg(test)]
+    pub(crate) fn image(&self, alloc: impl FnMut(u64) -> BlockId) -> TreeImage {
+        self.plan_image().encode(alloc)
     }
 
-    /// Encodes the page with the `id` into the `image`, after its children, if it changed.
-    ///
-    /// # Note
-    /// - It gives the page's first block, which is new if it changed.
-    /// - A page that didn't change has no changed pages below it. See [Tree::touch].
-    fn encode(
-        &self,
-        id: PageId,
-        alloc: &mut impl FnMut(u64) -> BlockId,
-        image: &mut TreeImage,
-    ) -> BlockId {
-        let page: &Page = match self.pages.peek(id) {
-            Some(page) if self.pages.is_changed(id) => page,
-            _ => return self.pages.blocks(id)[0],
+    /// Captures the page with the `id` and its changed children into a [PlanNode].
+    fn plan_node(&self, id: PageId) -> PlanNode {
+        let Some(page) = self.pages.peek_arc(id) else {
+            return PlanNode::Unchanged(self.pages.blocks(id)[0]);
         };
-        let children: Vec<BlockId> = self.encode_children(page, alloc, image);
-        let bytes: Vec<u8> = page.encode(&children, &mut |key, version, value| {
-            Self::new_run(alloc, image, key, version, value)
-        });
-        let count: u64 = BlockChain::blocks_for(bytes.len()) as u64;
-        let first: BlockId = alloc(count);
-        let blocks: Vec<BlockId> = first.run(count);
-        image.add_freed(self.pages.blocks(id));
-        image.add_page(PageImage { id, blocks, bytes });
-        first
-    }
-
-    /// Encodes the children of the `page` into the `image`, and gives their first blocks.
-    fn encode_children(
-        &self,
-        page: &Page,
-        alloc: &mut impl FnMut(u64) -> BlockId,
-        image: &mut TreeImage,
-    ) -> Vec<BlockId> {
-        match page {
+        if !self.pages.is_changed(id) {
+            return PlanNode::Unchanged(self.pages.blocks(id)[0]);
+        }
+        let children: Vec<PlanNode> = match page.as_ref() {
             Page::Inner(inner) => inner
                 .children()
                 .iter()
-                .map(|child| self.encode(*child, alloc, image))
+                .map(|child| self.plan_node(*child))
                 .collect(),
             Page::Leaf(_) => Vec::default(),
+        };
+        PlanNode::Changed {
+            id,
+            page,
+            old_blocks: self.pages.blocks(id).to_vec(),
+            children,
         }
-    }
-
-    /// Gives the large `value` of the `key` from the `version` a new run of the `alloc`.
-    ///
-    /// # Note
-    /// - The value goes to the `image`, to write it to the run.
-    fn new_run(
-        alloc: &mut impl FnMut(u64) -> BlockId,
-        image: &mut TreeImage,
-        key: &[u8],
-        version: u64,
-        value: &[u8],
-    ) -> ValueRun {
-        let first: BlockId = alloc(ValueRun::blocks_for(value.len() as u64));
-        let run: ValueRun = ValueRun::new(first, value);
-        let key: Vec<u8> = key.to_vec();
-        let bytes: Vec<u8> = value.to_vec();
-        image.add_value(ValueImage {
-            key,
-            version,
-            run,
-            bytes,
-        });
-        run
     }
 
     /// Gives each page of the `image` its new blocks, once the image's checkpoint is on disk.
@@ -953,6 +915,20 @@ impl Tree {
         (self.pages.memory_len() - self.low_mark()).div_ceil(most.max(1))
     }
 
+    /// Captures changed pages for an early write under the tree's read lock, to encode off-lock.
+    pub(crate) fn plan_early_image(&self, most: usize) -> Option<EarlyPlan> {
+        let excess: usize = self.pages.memory_len().checked_sub(self.low_mark())?;
+        if excess == 0 {
+            return None;
+        }
+        let pages: Vec<PageId> = self.pages.changed_pages(excess.min(most));
+        if pages.is_empty() {
+            return None;
+        }
+        let nodes: Vec<PlanNode> = pages.into_iter().map(|id| self.plan_node(id)).collect();
+        Some(EarlyPlan::new(self.version, self.pages.clock(), nodes))
+    }
+
     /// Encodes changed pages into new blocks of the `alloc`, if pages are over the low mark.
     ///
     /// # Note
@@ -962,24 +938,13 @@ impl Tree {
     /// - It takes leaves, and inner pages with no child in memory. Each can be dropped once saved.
     /// - A leaf without entries isn't written early.
     /// - The image has no map. Save it with [Tree::save_early] once its pages are written.
+    #[cfg(test)]
     pub(crate) fn early_image(
         &self,
         most: usize,
-        mut alloc: impl FnMut(u64) -> BlockId,
+        alloc: impl FnMut(u64) -> BlockId,
     ) -> Option<TreeImage> {
-        let excess: usize = self.pages.memory_len().checked_sub(self.low_mark())?;
-        if excess == 0 {
-            return None;
-        }
-        let pages: Vec<PageId> = self.pages.changed_pages(excess.min(most));
-        if pages.is_empty() {
-            return None;
-        }
-        let mut image: TreeImage = TreeImage::new(self.version, self.pages.clock(), 0);
-        for id in pages {
-            let _: BlockId = self.encode(id, &mut alloc, &mut image);
-        }
-        Some(image)
+        self.plan_early_image(most).map(|plan| plan.encode(alloc))
     }
 
     /// Gives each page of the early `image` its new blocks, once they're written.
@@ -2505,5 +2470,42 @@ mod tests {
         tree.apply(2, ranges, KeyWrites::default());
         assert_eq!(children(&tree, tree.root), 2);
         check(&tree, &model, 2);
+    }
+
+    #[test]
+    fn encoding_an_image_plan_allows_concurrent_commits() {
+        use crate::IndexStore;
+
+        let mut model: Model = Model::default();
+        let store: IndexStore<Tree> = IndexStore::default();
+        let mut keys: KeyWrites = KeyWrites::default();
+        for i in 0u32..100 {
+            keys.insert(format!("k{i:03}").into_bytes(), Some(vec![1; 80]));
+        }
+        apply(&mut store.write(), &mut model, 1, keys);
+        let at_v1: Model = model.clone();
+
+        let plan: ImagePlan = store.read().plan_image();
+        let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
+        let mut committed: bool = false;
+        let image: TreeImage = plan.encode(|count| {
+            if !committed {
+                committed = true;
+                let mut next: KeyWrites = KeyWrites::default();
+                next.insert(b"k000".to_vec(), Some(vec![9; 80]));
+                next.insert(b"k099".to_vec(), None);
+                next.insert(b"k100".to_vec(), Some(vec![8; 80]));
+                apply(&mut store.write(), &mut model, 2, next);
+            }
+            allocator.alloc_run(count)
+        });
+        assert!(committed);
+        let file: MemoryFile = MemoryFile::new();
+        block_on(image.write_pages(&file)).unwrap();
+        let root: BlockId = image.root();
+        let saved: Tree = block_on(Tree::read_all(&file, root, 1)).unwrap();
+        check_in(&saved, &file, &at_v1, 1);
+        let _ = store.write().save(image);
+        check(&store.read(), &model, 2);
     }
 }
