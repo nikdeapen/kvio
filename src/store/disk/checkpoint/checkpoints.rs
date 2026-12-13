@@ -1,6 +1,6 @@
 use crate::disk::{StoreHeader, Waiters};
 use std::future::poll_fn;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 use std::task::Poll;
 
 /// The header of a store's latest checkpoint, and the turns to write the next one.
@@ -56,10 +56,7 @@ impl Checkpoints {
 
     /// Converts the checkpoints into the header of the latest one.
     pub(crate) fn into_latest(self) -> StoreHeader {
-        let state: CheckpointsState = self
-            .state
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+        let state: CheckpointsState = self.state.into_inner().expect("checkpoints lock poisoned");
         state.latest
     }
 }
@@ -69,7 +66,7 @@ impl Checkpoints {
 
     /// Locks the state.
     fn state(&self) -> MutexGuard<'_, CheckpointsState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().expect("checkpoints lock poisoned")
     }
 }
 
@@ -130,7 +127,9 @@ impl CheckpointTurn<'_> {
 impl Drop for CheckpointTurn<'_> {
     fn drop(&mut self) {
         let waiters: Waiters = {
-            let mut state: MutexGuard<CheckpointsState> = self.checkpoints.state();
+            let Ok(mut state) = self.checkpoints.state.lock() else {
+                return;
+            };
             state.writing = false;
             state.waiters.take()
         };

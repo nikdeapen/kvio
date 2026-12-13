@@ -61,9 +61,11 @@ impl PendingImage<'_> {
 
 impl Drop for PendingImage<'_> {
     fn drop(&mut self) {
-        if !self.blocks.is_empty() {
+        if !self.blocks.is_empty()
+            && let Some(mut tree) = self.store.try_write()
+        {
             let blocks: Vec<BlockId> = std::mem::take(&mut self.blocks);
-            self.store.write().retire(blocks);
+            tree.retire(blocks);
         }
     }
 }

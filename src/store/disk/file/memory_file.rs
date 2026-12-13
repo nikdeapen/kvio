@@ -3,7 +3,7 @@ use crate::disk::{BlockBuf, BlockFile, BlockId, CrashWrite};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::slice::{ChunksExact, ChunksExactMut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 /// A block file held in memory that can simulate crashes.
 ///
@@ -49,7 +49,7 @@ impl MemoryFile {
 
     /// Locks the contents.
     fn contents(&self) -> MutexGuard<'_, Contents> {
-        self.contents.lock().unwrap_or_else(PoisonError::into_inner)
+        self.contents.lock().expect("memory file lock poisoned")
     }
 }
 

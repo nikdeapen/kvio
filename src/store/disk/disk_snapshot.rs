@@ -38,7 +38,9 @@ impl<'a> DiskSnapshot<'a> {
 
 impl Drop for DiskSnapshot<'_> {
     fn drop(&mut self) {
-        self.store.read().unpin(self.sequence);
+        if let Some(index) = self.store.try_read() {
+            index.unpin(self.sequence);
+        }
     }
 }
 

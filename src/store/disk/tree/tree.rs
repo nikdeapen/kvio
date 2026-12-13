@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::mem;
 use std::ops::Bound;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 /// A B+tree of the committed entries of a store.
 ///
@@ -278,7 +278,9 @@ impl Index for Tree {
     }
 
     fn unpin(&self, version: u64) {
-        let mut pins: MutexGuard<BTreeMap<u64, usize>> = self.pins();
+        let Ok(mut pins) = self.pins.lock() else {
+            return;
+        };
         debug_assert!(pins.contains_key(&version));
 
         if let Some(count) = pins.get_mut(&version) {
@@ -396,13 +398,12 @@ impl Tree {
 
     /// Locks the pins.
     fn pins(&self) -> MutexGuard<'_, BTreeMap<u64, usize>> {
-        self.pins.lock().unwrap_or_else(PoisonError::into_inner)
+        self.pins.lock().expect("tree pins lock poisoned")
     }
 
     /// Gets the oldest version that a read can ask for once the commit with the `sequence` is made.
     fn horizon(&mut self, sequence: u64) -> u64 {
-        let pins: &BTreeMap<u64, usize> =
-            self.pins.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let pins: &BTreeMap<u64, usize> = self.pins.get_mut().expect("tree pins lock poisoned");
         pins.first_key_value()
             .map_or(sequence, |(version, _)| *version)
     }

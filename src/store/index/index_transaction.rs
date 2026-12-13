@@ -9,7 +9,7 @@ use std::convert::Infallible;
 use std::iter::Peekable;
 use std::mem;
 use std::ops::Bound;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// A transaction on an [IndexStore].
 ///
@@ -112,7 +112,7 @@ impl<I: Index> IndexTransaction<'_, I> {
 
     /// Locks the reads and writes.
     fn access(&self) -> MutexGuard<'_, AccessSet> {
-        self.access.lock().unwrap_or_else(PoisonError::into_inner)
+        self.access.lock().expect("transaction lock poisoned")
     }
 }
 
@@ -706,10 +706,7 @@ impl<I: Index> IndexTransaction<'_, I> {
         mut log: impl FnMut(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
     ) -> Result<u64, Error> {
         let (store, file): (&IndexStore<I>, &I::File) = (self.store, self.file);
-        let mut access: AccessSet = self
-            .access
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut access: AccessSet = self.access.into_inner().expect("transaction lock poisoned");
         if access.writes.is_empty() {
             return Ok(access.version);
         }

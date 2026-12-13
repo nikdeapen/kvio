@@ -5,7 +5,7 @@ use crate::disk::{
 use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
 
 /// The write-ahead log of a store, in segments of its file.
@@ -167,14 +167,11 @@ impl<F: BlockFile> Log<F> {
 
     /// Converts the log into its file, the file's allocator, and the first block of each segment.
     pub(crate) fn into_parts(self) -> (F, BlockAllocator, Vec<BlockId>) {
-        let state: LogState = self
-            .state
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+        let state: LogState = self.state.into_inner().expect("log state lock poisoned");
         let allocator: BlockAllocator = self
             .allocator
             .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+            .expect("allocator lock poisoned");
         (self.file, allocator, state.segments)
     }
 }
@@ -204,14 +201,12 @@ impl<F: BlockFile> Log<F> {
 
     /// Locks the state.
     fn state(&self) -> MutexGuard<'_, LogState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().expect("log state lock poisoned")
     }
 
     /// Locks the allocator.
     fn allocator(&self) -> MutexGuard<'_, BlockAllocator> {
-        self.allocator
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.allocator.lock().expect("allocator lock poisoned")
     }
 }
 
@@ -508,7 +503,9 @@ impl<F: BlockFile> Flush<'_, F> {
 impl<F: BlockFile> Drop for Flush<'_, F> {
     fn drop(&mut self) {
         let (grown, waiters): (Waiters, Waiters) = {
-            let mut state: MutexGuard<LogState> = self.log.state();
+            let Ok(mut state) = self.log.state.lock() else {
+                return;
+            };
             let grown: Waiters = state.pad_pending(self.writing);
             state.flushing = false;
             (grown, state.waiters.take())

@@ -35,6 +35,8 @@ impl<I: Index> PinnedVersion<'_, I> {
 
 impl<I: Index> Drop for PinnedVersion<'_, I> {
     fn drop(&mut self) {
-        self.store.read().unpin(self.version);
+        if let Some(index) = self.store.try_read() {
+            index.unpin(self.version);
+        }
     }
 }

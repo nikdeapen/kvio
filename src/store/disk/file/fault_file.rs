@@ -3,7 +3,7 @@ use crate::disk::{BlockBuf, BlockFile, BlockId, CrashWrite, MemoryFile};
 use std::future;
 use std::io::ErrorKind;
 use std::mem;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
 /// A block file in memory for tests, with faults that a test stages.
@@ -114,8 +114,7 @@ impl FaultFile {
 
     /// Locks the faults.
     fn faults(&self) -> MutexGuard<'_, Faults> {
-        let faults = self.shared.faults.lock();
-        faults.unwrap_or_else(PoisonError::into_inner)
+        self.shared.faults.lock().expect("faults lock poisoned")
     }
 }
 
@@ -305,7 +304,9 @@ impl BlockFile for FaultFile {
 
 impl Drop for StalledWrite<'_> {
     fn drop(&mut self) {
-        let mut faults: MutexGuard<Faults> = self.file.faults();
+        let Ok(mut faults) = self.file.shared.faults.lock() else {
+            return;
+        };
         if faults.finishing_dropped {
             let write: (BlockId, BlockBuf) = (self.first, self.buffer.clone());
             faults.dropped.push(write);

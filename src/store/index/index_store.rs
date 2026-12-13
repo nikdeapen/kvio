@@ -3,7 +3,7 @@ use crate::transact::Isolation;
 use crate::{Error, HeldUses, Index, IndexTransaction, KeyRange, KeyWrites, ReadStop};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The next savepoint id across every store in the process.
 static NEXT_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
@@ -115,15 +115,25 @@ impl<I: Index> IndexStore<I> {
     /// Locks the index for reading.
     pub(crate) fn read(&self) -> IndexRead<'_, I> {
         IndexRead {
-            guard: self.state.read().unwrap_or_else(PoisonError::into_inner),
+            guard: self.state.read().expect("index lock poisoned"),
         }
+    }
+
+    /// Locks the index for reading, unless the lock is poisoned.
+    pub(crate) fn try_read(&self) -> Option<IndexRead<'_, I>> {
+        self.state.read().ok().map(|guard| IndexRead { guard })
     }
 
     /// Locks the index for writing.
     pub(crate) fn write(&self) -> IndexWrite<'_, I> {
         IndexWrite {
-            guard: self.state.write().unwrap_or_else(PoisonError::into_inner),
+            guard: self.state.write().expect("index lock poisoned"),
         }
+    }
+
+    /// Locks the index for writing, unless the lock is poisoned.
+    pub(crate) fn try_write(&self) -> Option<IndexWrite<'_, I>> {
+        self.state.write().ok().map(|guard| IndexWrite { guard })
     }
 }
 
@@ -277,5 +287,41 @@ impl<I: Index> IndexStore<I> {
             self.apply(&mut index, sequence, ranges, keys);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PinnedVersion;
+    use crate::memory::MemoryIndex;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn poisoned_lock_panics_instead_of_continuing() {
+        let store: IndexStore<MemoryIndex> = IndexStore::default();
+        let held: HeldUses<'_, MemoryIndex> = HeldUses::new(&store, 0);
+        let pinned: PinnedVersion<'_, MemoryIndex> = PinnedVersion::new(&store, &*store.read());
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _guard: IndexWrite<'_, MemoryIndex> = store.write();
+            panic!("mutation panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(store.try_read().is_none());
+        assert!(store.try_write().is_none());
+        drop(held);
+        drop(pinned);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = store.read();
+            }))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = store.write();
+            }))
+            .is_err()
+        );
     }
 }

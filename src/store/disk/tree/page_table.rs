@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 /// The pages of a [Tree](crate::disk::Tree) by id, with where each one is in the file.
 ///
@@ -563,14 +563,14 @@ impl PageTable {
 
     /// Locks the holds.
     fn holds(&self) -> MutexGuard<'_, BTreeMap<u64, usize>> {
-        self.holds.lock().unwrap_or_else(PoisonError::into_inner)
+        self.holds.lock().expect("page holds lock poisoned")
     }
 
     /// Gets the earliest held use time, or `u64::MAX` if no pages are held.
     fn held_time(&mut self) -> u64 {
         self.holds
             .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("page holds lock poisoned")
             .keys()
             .next()
             .copied()
@@ -587,7 +587,9 @@ impl PageTable {
     /// # Panics
     /// - If there is no such hold.
     pub(crate) fn release(&self, time: u64) {
-        let mut holds: MutexGuard<BTreeMap<u64, usize>> = self.holds();
+        let Ok(mut holds) = self.holds.lock() else {
+            return;
+        };
         debug_assert!(holds.contains_key(&time));
 
         if let Some(count) = holds.get_mut(&time) {

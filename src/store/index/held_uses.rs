@@ -36,8 +36,12 @@ impl<'a, I: Index> HeldUses<'a, I> {
 
 impl<I: Index> Drop for HeldUses<'_, I> {
     fn drop(&mut self) {
-        if self.store.read().release(self.time) {
-            self.store.write().trim();
+        let should_trim: bool = self
+            .store
+            .try_read()
+            .is_some_and(|index| index.release(self.time));
+        if should_trim && let Some(mut index) = self.store.try_write() {
+            index.trim();
         }
     }
 }
