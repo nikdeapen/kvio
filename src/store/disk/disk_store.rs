@@ -447,6 +447,11 @@ impl DiskStore {
         for segment in segments {
             allocator.free_run(LogSegment::run(*segment));
         }
+        Self::truncate_free(file, allocator).await
+    }
+
+    /// Cuts the free blocks at the end off the `file`.
+    async fn truncate_free(file: &StoreFile, allocator: &BlockAllocator) -> Result<(), Error> {
         if file.blocks().await? > allocator.len() {
             file.truncate(BlockId::new(allocator.len())).await?;
         }
@@ -520,10 +525,10 @@ impl DiskStore {
     pub async fn close(self) -> Result<(), Error> {
         self.log.sync().await?;
         let latest: StoreHeader = self.checkpoints.into_latest();
-        if self.store.sequence() == latest.sequence {
-            return Ok(());
-        }
         let (file, mut allocator, segments) = self.log.into_parts();
+        if self.store.sequence() == latest.sequence {
+            return Self::truncate_free(&file, &allocator).await;
+        }
         let number: u64 = latest.number + 1;
         let _: StoreHeader =
             Self::write_checkpoint(&file, &mut allocator, &self.store, number, &segments).await?;
@@ -933,6 +938,24 @@ mod tests {
         assert!(before > 3 * LogSegment::BLOCKS as usize, "before: {before}");
         let store: DiskStore = open(&path).unwrap();
         assert_eq!(block_on(store.delete(b"a")), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        let after: usize = blocks(&path);
+        assert!(after < before, "before: {before}, after: {after}");
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(entries(&store), Vec::<KeyValue>::default());
+    }
+
+    #[test]
+    fn close_cuts_off_free_blocks_after_a_checkpoint() {
+        let path: TempPath = TempPath::new("close_cuts_off_free_blocks_after_a_checkpoint");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        let large: Vec<u8> = vec![1; 2 * LogSegment::RECORD_BLOCKS as usize * BlockBuf::BLOCK_SIZE];
+        assert_eq!(block_on(store.set(b"a", &large)), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        assert_eq!(block_on(store.delete(b"a")), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        let before: usize = blocks(&path);
+        assert!(before > 3 * LogSegment::BLOCKS as usize, "before: {before}");
         assert_eq!(block_on(store.close()), Ok(()));
         let after: usize = blocks(&path);
         assert!(after < before, "before: {before}, after: {after}");
