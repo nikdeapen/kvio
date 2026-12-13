@@ -8,6 +8,6 @@ pub(crate) enum CrashWrite {
     /// The write reaches the disk.
     Kept,
 
-    /// Only the first half of the write reaches the disk.
-    Torn,
+    /// Only the first `usize` bytes of the write reach the disk.
+    Torn(usize),
 }

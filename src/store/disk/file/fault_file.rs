@@ -192,18 +192,29 @@ impl FaultFile {
     /// Gets the file as a crash now would leave it.
     ///
     /// # Note
-    /// - A `seed` of 0 loses every unsynced write, 1 keeps them all and 2 tears them all.
-    /// - Any other `seed` picks one of the three for each block.
+    /// - A `seed` of 0 loses every unsynced write, 1 keeps them all and 2 tears them in half.
+    /// - Any other `seed` mixes lost, kept, sector and sub-header tears, write order and truncates.
     pub(crate) fn crash(&self, seed: u64) -> MemoryFile {
-        self.shared.file.crash(|block| match seed {
-            0 => CrashWrite::Lost,
-            1 => CrashWrite::Kept,
-            2 => CrashWrite::Torn,
-            _ => {
-                let mixed: u64 = (seed ^ block.index()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                [CrashWrite::Lost, CrashWrite::Kept, CrashWrite::Torn][(mixed >> 40) as usize % 3]
-            }
-        })
+        const TEARS: [usize; 6] = [16, 48, 512, 1024, BlockBuf::BLOCK_SIZE / 2, 3584];
+        let keep_truncate: bool = seed >= 3 && (seed & 1) == 1;
+        self.shared.file.crash_with(
+            |block, count| match seed {
+                0 => (count - 1, CrashWrite::Lost),
+                1 => (count - 1, CrashWrite::Kept),
+                2 => (count - 1, CrashWrite::Torn(BlockBuf::BLOCK_SIZE / 2)),
+                _ => {
+                    let mixed: u64 = (seed ^ block.index()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let which: usize = (mixed >> 24) as usize % count;
+                    let fate: CrashWrite = match (mixed >> 40) as usize % 3 {
+                        0 => CrashWrite::Lost,
+                        1 => CrashWrite::Kept,
+                        _ => CrashWrite::Torn(TEARS[(mixed >> 48) as usize % TEARS.len()]),
+                    };
+                    (which, fate)
+                }
+            },
+            keep_truncate,
+        )
     }
 
     /// Counts a write, truncate or sync, after the staged crash if it comes before it.

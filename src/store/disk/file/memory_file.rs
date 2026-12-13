@@ -8,8 +8,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// A block file held in memory that can simulate crashes.
 ///
 /// # Note
-/// - Only the last unsynced write to each block can survive a crash.
-/// - An unsynced truncate never survives a crash.
+/// - Unsynced writes to a block are kept in order, so a crash can pick any of them.
+/// - An unsynced truncate can be lost or kept on crash.
 /// - A block that was never written reads as zeros.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryFile {
@@ -25,8 +25,8 @@ struct Contents {
     /// The number of blocks as of the last sync.
     durable_len: u64,
 
-    /// The last write to each block since the last sync.
-    written: BTreeMap<BlockId, Vec<u8>>,
+    /// The writes to each block since the last sync, in order.
+    written: BTreeMap<BlockId, Vec<Vec<u8>>>,
 
     /// The number of blocks.
     len: u64,
@@ -59,15 +59,37 @@ impl MemoryFile {
     /// Gets the file as it would be after a crash.
     ///
     /// # Note
-    /// - Synced blocks always survive. The `fate` of each block decides its unsynced write.
+    /// - Synced blocks always survive. The `fate` of each block decides its last unsynced write.
     pub(crate) fn crash(&self, mut fate: impl FnMut(BlockId) -> CrashWrite) -> Self {
+        self.crash_with(|block, count| (count - 1, fate(block)), false)
+    }
+
+    /// Gets the file as it would be after a crash with custom write selection and truncate fate.
+    ///
+    /// # Note
+    /// - `fate` receives each block and its count of unsynced writes, returning which write index
+    ///   and what [CrashWrite] fate applies.
+    /// - When `keep_truncate` is true, any unsynced shrink of the file survives the crash.
+    pub(crate) fn crash_with(
+        &self,
+        mut fate: impl FnMut(BlockId, usize) -> (usize, CrashWrite),
+        keep_truncate: bool,
+    ) -> Self {
         let contents: MutexGuard<Contents> = self.contents();
         let mut crashed: Contents = Contents {
             written: BTreeMap::default(),
             ..contents.clone()
         };
-        for (block, bytes) in &contents.written {
-            crashed.add_crashed(*block, bytes, fate(*block));
+        if keep_truncate && contents.cut < crashed.durable_len {
+            crashed
+                .durable
+                .retain(|block, _| block.index() < contents.cut);
+            crashed.durable_len = contents.cut;
+        }
+        for (block, writes) in &contents.written {
+            let (index, write_fate): (usize, CrashWrite) = fate(*block, writes.len());
+            let bytes: &[u8] = &writes[index.min(writes.len() - 1)];
+            crashed.add_crashed(*block, bytes, write_fate);
         }
         crashed.cut = crashed.durable_len;
         crashed.len = crashed.durable_len;
@@ -85,7 +107,7 @@ impl Contents {
         let len: usize = match fate {
             CrashWrite::Lost => return,
             CrashWrite::Kept => BlockBuf::BLOCK_SIZE,
-            CrashWrite::Torn => BlockBuf::BLOCK_SIZE / 2,
+            CrashWrite::Torn(len) => len.min(BlockBuf::BLOCK_SIZE),
         };
         let zeros = || vec![0; BlockBuf::BLOCK_SIZE];
         let durable: &mut Vec<u8> = self.durable.entry(block).or_insert_with(zeros);
@@ -104,7 +126,10 @@ impl Contents {
                 .get(&block)
                 .filter(|_| block.index() < self.cut)
         };
-        self.written.get(&block).or_else(durable)
+        self.written
+            .get(&block)
+            .and_then(|writes| writes.last())
+            .or_else(durable)
     }
 
     /// Cuts the blocks off from the `end` on.
@@ -118,8 +143,12 @@ impl Contents {
     fn sync(&mut self) {
         let cut: u64 = self.cut;
         self.durable.retain(|block, _| block.index() < cut);
-        let written: BTreeMap<BlockId, Vec<u8>> = std::mem::take(&mut self.written);
-        self.durable.extend(written);
+        let written: BTreeMap<BlockId, Vec<Vec<u8>>> = std::mem::take(&mut self.written);
+        for (block, mut writes) in written {
+            if let Some(last) = writes.pop() {
+                self.durable.insert(block, last);
+            }
+        }
         self.durable_len = self.len;
         self.cut = self.len;
     }
@@ -151,7 +180,11 @@ impl BlockFile for MemoryFile {
         let mut contents: MutexGuard<Contents> = self.contents();
         let chunks: ChunksExact<u8> = buffer.as_bytes().chunks_exact(BlockBuf::BLOCK_SIZE);
         for (block, chunk) in (first.index()..).map(BlockId::new).zip(chunks) {
-            contents.written.insert(block, chunk.to_vec());
+            contents
+                .written
+                .entry(block)
+                .or_default()
+                .push(chunk.to_vec());
         }
         contents.len = contents.len.max(first.index() + buffer.blocks() as u64);
         drop(contents);
@@ -295,14 +328,37 @@ mod tests {
         write(&file, 0, &[1]);
         block_on(file.sync()).unwrap();
         write(&file, 0, &[2, 2]);
-        let crashed: MemoryFile = file.crash(|_| CrashWrite::Torn);
-        let buffer: BlockBuf = read(&crashed, 0, 2).unwrap();
-        let (old, new): (&[u8], &[u8]) = buffer.as_bytes().split_at(BlockBuf::BLOCK_SIZE);
-        let half: usize = BlockBuf::BLOCK_SIZE / 2;
-        assert!(old[..half].iter().all(|byte| *byte == 2));
-        assert!(old[half..].iter().all(|byte| *byte == 1));
-        assert!(new[..half].iter().all(|byte| *byte == 2));
-        assert!(new[half..].iter().all(|byte| *byte == 0));
+        for offset in [16, 512, BlockBuf::BLOCK_SIZE / 2] {
+            let crashed: MemoryFile = file.crash(|_| CrashWrite::Torn(offset));
+            let buffer: BlockBuf = read(&crashed, 0, 2).unwrap();
+            let (old, new): (&[u8], &[u8]) = buffer.as_bytes().split_at(BlockBuf::BLOCK_SIZE);
+            assert!(old[..offset].iter().all(|byte| *byte == 2));
+            assert!(old[offset..].iter().all(|byte| *byte == 1));
+            assert!(new[..offset].iter().all(|byte| *byte == 2));
+            assert!(new[offset..].iter().all(|byte| *byte == 0));
+        }
+    }
+
+    #[test]
+    fn crash_can_keep_truncate_and_pick_earlier_unsynced_write() {
+        let file: MemoryFile = MemoryFile::new();
+        write(&file, 0, &[1, 2, 3]);
+        block_on(file.sync()).unwrap();
+        truncate(&file, 1);
+        write(&file, 0, &[4]);
+        write(&file, 0, &[5]);
+        let crashed: MemoryFile = file.crash_with(
+            |_, count| {
+                assert_eq!(count, 2);
+                (0, CrashWrite::Kept)
+            },
+            true,
+        );
+        assert_filled(&crashed, &[4]);
+        let torn: MemoryFile = file.crash_with(|_, _| (0, CrashWrite::Torn(64)), true);
+        let buffer: BlockBuf = read(&torn, 0, 1).unwrap();
+        assert!(buffer.as_bytes()[..64].iter().all(|byte| *byte == 4));
+        assert!(buffer.as_bytes()[64..].iter().all(|byte| *byte == 1));
     }
 
     #[test]
