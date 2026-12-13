@@ -11,13 +11,38 @@ pub(crate) enum Operation {
         value: Option<Vec<u8>>,
     },
 
-    /// A scan from the `start` key to the `end` key, with both included.
+    /// A get of many `keys`.
+    GetMany {
+        keys: Vec<Vec<u8>>,
+        values: Vec<Option<Vec<u8>>>,
+    },
+
+    /// An existence check of the `key`.
+    Exists { key: Vec<u8>, exists: bool },
+
+    /// A scan between `start` and `end`.
     Scan {
-        start: Vec<u8>,
-        end: Vec<u8>,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
         direction: Direction,
         limit: usize,
         entries: Vec<KeyValue>,
+    },
+
+    /// A key scan between `start` and `end`.
+    ScanKeys {
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        direction: Direction,
+        limit: usize,
+        keys: Vec<Vec<u8>>,
+    },
+
+    /// A range count between `start` and `end`.
+    CountRange {
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        count: u64,
     },
 
     /// A set of the `key`.
@@ -26,8 +51,11 @@ pub(crate) enum Operation {
     /// A delete of the `key`.
     Delete { key: Vec<u8> },
 
-    /// A delete of the range from the `start` key to the `end` key, with both included.
-    DeleteRange { start: Vec<u8>, end: Vec<u8> },
+    /// A delete of the range between `start` and `end`.
+    DeleteRange {
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+    },
 }
 
 impl Operation {
@@ -52,6 +80,11 @@ impl Operation {
     pub(crate) fn replay(&self, model: &mut Model) -> bool {
         match self {
             Self::Get { key, value } => model.get(key) == *value,
+            Self::GetMany { keys, values } => {
+                let slices: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+                model.get_many(&slices) == *values
+            }
+            Self::Exists { key, exists } => model.exists(key) == *exists,
             Self::Scan {
                 start,
                 end,
@@ -59,9 +92,25 @@ impl Operation {
                 limit,
                 entries,
             } => {
-                let low: Bound<&[u8]> = Bound::Included(start);
-                let high: Bound<&[u8]> = Bound::Included(end);
+                let low: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
+                let high: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
                 model.scan(low, high, *direction, *limit) == *entries
+            }
+            Self::ScanKeys {
+                start,
+                end,
+                direction,
+                limit,
+                keys,
+            } => {
+                let low: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
+                let high: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
+                model.scan_keys(low, high, *direction, *limit) == *keys
+            }
+            Self::CountRange { start, end, count } => {
+                let low: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
+                let high: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
+                model.count_range(low, high) == *count
             }
             Self::Set { key, value } => {
                 model.set(key, value);
@@ -72,7 +121,9 @@ impl Operation {
                 true
             }
             Self::DeleteRange { start, end } => {
-                model.delete_range(Bound::Included(start), Bound::Included(end));
+                let low: Bound<&[u8]> = start.as_ref().map(Vec::as_slice);
+                let high: Bound<&[u8]> = end.as_ref().map(Vec::as_slice);
+                model.delete_range(low, high);
                 true
             }
         }

@@ -56,6 +56,13 @@ impl History {
                     "the number {sequence} isn't after {last}: {record:?}"
                 ));
             }
+            if sequence <= record.min_sequence() || sequence > record.max_sequence() {
+                return Err(format!(
+                    "the commit {sequence} fell outside ({}, {}]: {record:?}",
+                    record.min_sequence(),
+                    record.max_sequence()
+                ));
+            }
             if !record.replay(&mut model) {
                 return Err(format!("a commit read another state: {record:?}"));
             }
@@ -64,6 +71,13 @@ impl History {
 
         for record in self.records.iter().filter(|record| !record.is_write()) {
             if let Some(sequence) = record.sequence() {
+                if sequence < record.min_sequence() || sequence > record.max_sequence() {
+                    return Err(format!(
+                        "the read {sequence} fell outside [{}, {}]: {record:?}",
+                        record.min_sequence(),
+                        record.max_sequence()
+                    ));
+                }
                 // A commit that wrote nothing read the state of the last commit it saw.
                 let is_explained: bool = states
                     .iter()
@@ -234,5 +248,24 @@ mod tests {
         assert_eq!(model.get(b"a"), Some(b"2".to_vec()));
         assert_eq!(model.get(b"b"), Some(b"2".to_vec()));
         assert_eq!(model.get(b"c"), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn check_enforces_strict_serializability_intervals() {
+        let stale_read: Vec<Record> = vec![
+            Record::with_bounds(vec![set("a", "1")], Some(1), 0, 1),
+            Record::with_bounds(vec![get("a", None)], Some(0), 1, 1),
+        ];
+        assert!(History::new(0, stale_read).check().is_err());
+
+        let future_read: Vec<Record> = vec![
+            Record::with_bounds(vec![set("a", "1")], Some(1), 0, 1),
+            Record::with_bounds(vec![get("a", Some("1"))], Some(1), 0, 0),
+        ];
+        assert!(History::new(0, future_read).check().is_err());
+
+        let stale_write: Vec<Record> =
+            vec![Record::with_bounds(vec![set("a", "1")], Some(1), 1, 2)];
+        assert!(History::new(0, stale_write).check().is_err());
     }
 }

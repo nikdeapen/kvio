@@ -23,6 +23,5 @@
 
 ## Tests
 
-- Strengthen `History::check` and `serializability.rs` to check strict serializability intervals, assert commits actually occurred, and cover more operations and bound kinds.
 - Replace the busy-polling `Waker::noop()` executor in `tests/disk_store.rs` and add tests under a real multi-threaded async runtime.
 - Add end-to-end tests for future cancellation, long-running snapshot GC reclamation across evictions, multi-block keys across checkpoints, read and `StorageFull` I/O errors, multi-process file locking, and multi-threaded crash simulations.
