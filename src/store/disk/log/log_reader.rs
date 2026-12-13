@@ -38,10 +38,13 @@ pub(crate) struct LogReader<'a, F: BlockFile> {
     /// The first block of each segment whose header was read, then of the next segment.
     segments: Vec<BlockId>,
 
-    /// The bytes read from the `start` block of records on.
+    /// The bytes read from the buffered blocks of records.
     bytes: Vec<u8>,
 
-    /// The block of records of the first of the `bytes`, counted over the log's segments.
+    /// The byte offset in `bytes` corresponding to `start`.
+    cursor: usize,
+
+    /// The block of records of the first unread byte, counted over the log's segments.
     start: u64,
 
     /// The block-aligned byte offset of the next flush, counted over the log's blocks of records.
@@ -72,6 +75,10 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
 
     /// Creates the [LogReader] of the log with the `salt` in the `file`, from the `start` on.
     pub(crate) async fn new(file: &'a F, start: LogPosition, salt: u64) -> Result<Self, Error> {
+        let offset: u64 = start
+            .block
+            .checked_mul(Self::BLOCK_SIZE)
+            .ok_or(Error::Corrupt)?;
         Ok(Self {
             file,
             salt,
@@ -80,8 +87,9 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
             first_in_segment: start.block % LogSegment::RECORD_BLOCKS,
             segments: vec![start.segment],
             bytes: Vec::default(),
+            cursor: 0,
             start: start.block,
-            offset: start.block * Self::BLOCK_SIZE,
+            offset,
             sequence: start.sequence,
             buffered: VecDeque::default(),
             done: false,
@@ -122,7 +130,10 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
         let mut reader: Self = Self::new(file, start, salt).await?;
         let mut number: u64 = reader.first;
         while reader.read_segment_header(number).await?.is_some() {
-            number += 1;
+            let Some(next) = number.checked_add(1) else {
+                break;
+            };
+            number = next;
         }
         Ok(reader.into_segments())
     }
@@ -152,13 +163,14 @@ impl<F: BlockFile> LogReader<'_, F> {
             }
             FlushRead::Valid(records, next_offset) => {
                 let first_seq: u64 = records[0].sequence();
-                if first_seq == self.sequence + 1 {
+                if self.sequence.checked_add(1) == Some(first_seq) {
+                    let last_seq: u64 = records.last().expect("non-empty flush").sequence();
                     self.offset = next_offset;
-                    self.sequence += records.len() as u64;
+                    self.sequence = last_seq;
                     self.buffered.extend(records);
                     return Ok(self.buffered.pop_front());
                 }
-                if first_seq > self.sequence + 1 {
+                if first_seq > self.sequence {
                     return Err(Error::Corrupt);
                 }
                 self.check_tail_for_corruption().await?;
@@ -186,7 +198,15 @@ impl<F: BlockFile> LogReader<'_, F> {
         else {
             return Ok(FlushRead::Invalid);
         };
-        let total: u64 = LogRecord::FLUSH_HEADER_LEN as u64 + payload_len;
+        let Some(total) = (LogRecord::FLUSH_HEADER_LEN as u64).checked_add(payload_len) else {
+            return Ok(FlushRead::Invalid);
+        };
+        let Some(next_offset) = offset
+            .checked_add(total)
+            .and_then(|end| end.checked_next_multiple_of(Self::BLOCK_SIZE))
+        else {
+            return Ok(FlushRead::Invalid);
+        };
         let Some(frame) = self.bytes_at(offset, total).await? else {
             return Ok(FlushRead::Invalid);
         };
@@ -195,7 +215,6 @@ impl<F: BlockFile> LogReader<'_, F> {
         else {
             return Ok(FlushRead::Invalid);
         };
-        let next_offset: u64 = (offset + total).next_multiple_of(Self::BLOCK_SIZE);
         Ok(FlushRead::Valid(records, next_offset))
     }
 
@@ -205,11 +224,18 @@ impl<F: BlockFile> LogReader<'_, F> {
     /// - Because each flush syncs before the next begins, a valid flush with `sequence > self.sequence`
     ///   after an invalid or stale block can only arise from mid-log corruption.
     async fn check_tail_for_corruption(&mut self) -> Result<(), Error> {
-        let mut scan: u64 = self.offset + Self::BLOCK_SIZE;
+        let Some(mut scan) = self.offset.checked_add(Self::BLOCK_SIZE) else {
+            return Ok(());
+        };
         loop {
             match self.read_flush_at(scan).await? {
                 FlushRead::Eof => return Ok(()),
-                FlushRead::Invalid => scan += Self::BLOCK_SIZE,
+                FlushRead::Invalid => {
+                    let Some(next) = scan.checked_add(Self::BLOCK_SIZE) else {
+                        return Ok(());
+                    };
+                    scan = next;
+                }
                 FlushRead::Valid(records, next_offset) => {
                     if records[0].sequence() > self.sequence {
                         return Err(Error::Corrupt);
@@ -239,20 +265,30 @@ impl<F: BlockFile> LogReader<'_, F> {
         if !self.read_to(end.div_ceil(Self::BLOCK_SIZE)).await? {
             return Ok(None);
         }
-        let start: usize = (offset - self.start * Self::BLOCK_SIZE) as usize;
+        let start: usize = self.cursor + (offset - self.start * Self::BLOCK_SIZE) as usize;
         Ok(Some(&self.bytes[start..start + len]))
     }
 
-    /// Discards the bytes of the blocks before the `block`.
+    /// Discards the bytes of the blocks before the `block` with amortized O(1) compaction.
     ///
     /// # Panics
     /// - If the `block` is before the start.
     fn discard_before(&mut self, block: u64) {
         debug_assert!(block >= self.start);
 
-        let discarded: u64 = (block - self.start) * Self::BLOCK_SIZE;
-        self.bytes
-            .drain(..discarded.min(self.bytes.len() as u64) as usize);
+        let unread: usize = self.bytes.len() - self.cursor;
+        let advance: u64 = (block - self.start).saturating_mul(Self::BLOCK_SIZE);
+        if advance >= unread as u64 {
+            self.bytes.clear();
+            self.cursor = 0;
+        } else {
+            self.cursor += advance as usize;
+            let min_compact: usize = (Self::CHUNK as usize * BlockBuf::BLOCK_SIZE) / 2;
+            if self.cursor >= self.bytes.len() / 2 && self.cursor >= min_compact {
+                self.bytes.drain(..self.cursor);
+                self.cursor = 0;
+            }
+        }
         self.start = block;
     }
 
@@ -261,7 +297,10 @@ impl<F: BlockFile> LogReader<'_, F> {
     /// # Note
     /// - It gives whether the log has them.
     async fn read_to(&mut self, end: u64) -> Result<bool, Error> {
-        let mut first: u64 = self.start + self.bytes.len() as u64 / Self::BLOCK_SIZE;
+        let unread_blocks: u64 = (self.bytes.len() - self.cursor) as u64 / Self::BLOCK_SIZE;
+        let Some(mut first) = self.start.checked_add(unread_blocks) else {
+            return Ok(false);
+        };
         while first < end {
             match self.read_at(first).await? {
                 Some(count) => first += count,
@@ -283,7 +322,13 @@ impl<F: BlockFile> LogReader<'_, F> {
         let Some(segment) = self.segment(number).await? else {
             return Ok(None);
         };
-        let block: u64 = segment.index() + 1 + at;
+        let Some(block) = segment
+            .index()
+            .checked_add(1)
+            .and_then(|b| b.checked_add(at))
+        else {
+            return Ok(None);
+        };
         let count: u64 = (LogSegment::RECORD_BLOCKS - at)
             .min(Self::CHUNK)
             .min(self.blocks.saturating_sub(block));
@@ -880,6 +925,36 @@ mod tests {
         assert_eq!(
             read_from(&bytes, start),
             (vec![1001, 1002], blocks(&[0, LogSegment::BLOCKS]))
+        );
+    }
+
+    #[test]
+    fn extreme_positions_and_sequences_do_not_overflow() {
+        let bytes: Vec<u8> = log_file(0, &flush(&[small(1)]));
+        assert_eq!(
+            try_read_from(&bytes, position(0, u64::MAX, 0)),
+            Err(Error::Corrupt)
+        );
+        let max_block: u64 = u64::MAX / BlockBuf::BLOCK_SIZE as u64;
+        let max_segment: LogSegment = LogSegment {
+            salt: SALT,
+            number: max_block / LogSegment::RECORD_BLOCKS,
+            next: BlockId::new(LogSegment::BLOCKS),
+        };
+        let mut max_bytes: Vec<u8> = max_segment.to_block().as_bytes().to_vec();
+        max_bytes.extend_from_slice(&vec![
+            0;
+            (max_block % LogSegment::RECORD_BLOCKS) as usize
+                * BLOCK
+        ]);
+        max_bytes.extend_from_slice(&flush(&[small(1)]));
+        assert_eq!(
+            try_read_from(&max_bytes, position(0, max_block, 0)),
+            Ok((Vec::default(), blocks(&[0, LogSegment::BLOCKS])))
+        );
+        assert_eq!(
+            try_read_from(&bytes, position(0, 0, u64::MAX)),
+            Ok((Vec::default(), blocks(&[0, 256])))
         );
     }
 

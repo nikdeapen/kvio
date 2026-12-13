@@ -152,11 +152,14 @@ impl StoreHeader {
             },
             salt: number()?,
         };
-        let valid: bool = header.log.sequence <= header.sequence
+        let valid: bool = header.number.checked_add(Self::PLACES).is_some()
+            && header.sequence < u64::MAX
+            && header.log.sequence <= header.sequence
             && header
                 .log
                 .block
-                .checked_mul(BlockBuf::BLOCK_SIZE as u64)
+                .checked_add(1)
+                .and_then(|block| block.checked_mul(BlockBuf::BLOCK_SIZE as u64))
                 .is_some();
         valid.then_some(header)
     }
@@ -263,18 +266,30 @@ mod tests {
         header.log.segment = BlockId::new(BlockId::MAX_INDEX + 1 - LogSegment::BLOCKS);
         let mut bytes: Vec<u8> = header.encode();
         assert_eq!(StoreHeader::decode(&bytes, 0), Some(header));
-        let recheck = |bytes: &mut [u8], at: usize, value: u64| {
+        let recheck_at = |bytes: &mut [u8], at: usize, value: u64, place: u64| {
             bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
             let checksum: u32 = crc32c::crc32c(&bytes[..72]);
             bytes[72..].copy_from_slice(&checksum.to_le_bytes());
-            StoreHeader::decode(bytes, 0)
+            StoreHeader::decode(bytes, place)
         };
+        let recheck = |bytes: &mut [u8], at: usize, value: u64| recheck_at(bytes, at, value, 0);
+        assert_eq!(recheck_at(&mut bytes.clone(), 8, u64::MAX, 1), None);
+        assert_eq!(recheck_at(&mut bytes.clone(), 8, u64::MAX - 1, 0), None);
+        assert_eq!(recheck(&mut bytes.clone(), 16, u64::MAX), None);
         assert_eq!(recheck(&mut bytes.clone(), 40, u64::MAX), None);
         assert_eq!(recheck(&mut bytes.clone(), 40, BlockId::MAX_INDEX), None);
         assert_eq!(recheck(&mut bytes.clone(), 24, 0), None);
         assert_eq!(recheck(&mut bytes.clone(), 32, 1), None);
         assert_eq!(recheck(&mut bytes.clone(), 40, 1), None);
         assert_eq!(recheck(&mut bytes.clone(), 48, u64::MAX), None);
+        assert_eq!(
+            recheck(
+                &mut bytes.clone(),
+                48,
+                u64::MAX / BlockBuf::BLOCK_SIZE as u64,
+            ),
+            None
+        );
         assert_eq!(recheck(&mut bytes, 56, header.sequence + 1), None);
     }
 

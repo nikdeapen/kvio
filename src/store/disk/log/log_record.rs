@@ -174,7 +174,7 @@ impl LogRecord {
             let (raw, tail): (&[u8], &[u8]) = rest.split_at(len);
             let record: Self = Self::decode(raw, salt).ok_or(Error::Corrupt)?;
             if let Some(prev) = records.last()
-                && record.sequence() != prev.sequence() + 1
+                && prev.sequence().checked_add(1) != Some(record.sequence())
             {
                 return Err(Error::Corrupt);
             }
@@ -466,6 +466,18 @@ mod tests {
         for (bytes, expected) in test_cases {
             assert_eq!(LogRecord::record_len(bytes), *expected, "bytes: {bytes:?}");
         }
+    }
+
+    #[test]
+    fn decode_flush_payload_rejects_sequence_overflow() {
+        let mut payload: Vec<u8> = Vec::default();
+        LogRecord::encode(&mut payload, SALT, u64::MAX, &[], &KeyWrites::default());
+        LogRecord::encode(&mut payload, SALT, 0, &[], &KeyWrites::default());
+        let checksum: u32 = LogRecord::checksum(SALT, &payload);
+        assert_eq!(
+            LogRecord::decode_flush_payload(&payload, SALT, checksum),
+            Err(Error::Corrupt)
+        );
     }
 
     #[test]
