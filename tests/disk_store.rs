@@ -414,3 +414,51 @@ fn transact_retries_concurrent_updates_on_disk_store() {
     assert_eq!(u64::from_be_bytes(raw.try_into().unwrap()), 80);
     block_on(reopened.close()).unwrap();
 }
+
+#[test]
+fn online_backup_is_consistent_during_concurrent_writes_and_checkpoints() {
+    let source_path: TempPath = TempPath::new("online_backup_source");
+    let backup_path: TempPath = TempPath::new("online_backup_target");
+    let store: DiskStore = block_on(DiskStore::create(source_path.path())).unwrap();
+    // Each round writes the same value to both "left" and "right".
+    block_on(store.transact(async |tx| {
+        tx.set(b"left", &0u64.to_be_bytes()).await?;
+        tx.set(b"right", &0u64.to_be_bytes()).await?;
+        tx.set(b"blob", &vec![0u8; 8 * 1024]).await?;
+        Ok(())
+    }))
+    .unwrap();
+    let backed_seq: u64 = thread::scope(|scope| {
+        let store: &DiskStore = &store;
+        let writer = scope.spawn(move || {
+            for round in 1..=80u64 {
+                block_on(store.transact(async |tx| {
+                    tx.set(b"left", &round.to_be_bytes()).await?;
+                    tx.set(b"right", &round.to_be_bytes()).await?;
+                    tx.set(b"blob", &vec![round as u8; 8 * 1024]).await?;
+                    Ok(())
+                }))
+                .unwrap();
+                if round % 10 == 0 {
+                    block_on(store.checkpoint()).unwrap();
+                }
+            }
+        });
+        let seq: u64 = block_on(store.backup(backup_path.path())).unwrap();
+        writer.join().unwrap();
+        seq
+    });
+    let stats = store.stats();
+    assert!(stats.sequence >= backed_seq);
+    block_on(store.close()).unwrap();
+
+    let restored: DiskStore = block_on(DiskStore::open(backup_path.path())).unwrap();
+    assert_eq!(restored.sequence(), backed_seq);
+    let left: Vec<u8> = block_on(restored.get(b"left")).unwrap().unwrap();
+    let right: Vec<u8> = block_on(restored.get(b"right")).unwrap().unwrap();
+    let blob: Vec<u8> = block_on(restored.get(b"blob")).unwrap().unwrap();
+    assert_eq!(left, right);
+    let round: u64 = u64::from_be_bytes(left.try_into().unwrap());
+    assert_eq!(blob, vec![round as u8; 8 * 1024]);
+    block_on(restored.close()).unwrap();
+}

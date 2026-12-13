@@ -5,8 +5,13 @@ use crate::disk::{
     Tree, TreeImage,
 };
 use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
-use crate::{Error, Index, IndexRead, IndexStore, KeyRange, KeyWrites, Store};
+use crate::{
+    Direction, Error, Index, IndexRead, IndexStore, KeyRange, KeyValue, KeyWrites, ReadStop, Scan,
+    Snapshot, Store,
+};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::ops::Bound;
 use std::path::Path;
 
 /// A key-value store in a file.
@@ -55,6 +60,9 @@ impl DiskStore {
 
     /// The number of bytes of pages that an early write encodes while the tree is locked, at most.
     const EARLY_BYTES: usize = 1 << 20;
+
+    /// The number of entries scanned per batch while writing a backup.
+    const BACKUP_BATCH: usize = 64;
 }
 
 impl DiskStore {
@@ -431,6 +439,82 @@ impl DiskStore {
             log_bytes,
             cache_bytes,
         }
+    }
+
+    /// Writes a consistent point-in-time backup of the store to a new file at `path`.
+    ///
+    /// # Note
+    /// - Reads, writes, and checkpoints on this store continue while the backup runs.
+    /// - The backup file is compacted, durable, and preserves the snapshot sequence number.
+    /// - Returns the sequence number captured in the backup.
+    /// - Removes the target file if the backup fails or is cancelled.
+    ///
+    /// # Errors
+    /// - An I/O error with `AlreadyExists` if a file already exists at `path`.
+    /// - [Error::Corrupt] if a page or value needed from this store isn't whole.
+    /// - An I/O error if reading this store or writing the backup file fails.
+    pub async fn backup(&self, path: impl AsRef<Path>) -> Result<u64, Error> {
+        let path: &Path = path.as_ref();
+        let file: StdFile = StdFile::create_async(path.to_path_buf()).await?;
+        let mut created: CreatedFile<'_> = CreatedFile { path: Some(path) };
+        let file: StoreFile = StoreFile::Std(file);
+        let result: Result<u64, Error> = self.backup_to(&file).await;
+        file.drain().await;
+        drop(file);
+        if result.is_ok() {
+            created.path = None;
+        }
+        result
+    }
+
+    /// Writes a consistent point-in-time backup of the store into an empty `file`.
+    async fn backup_to(&self, file: &StoreFile) -> Result<u64, Error> {
+        let snapshot: DiskSnapshot<'_> = self.snapshot();
+        let sequence: u64 = snapshot.sequence();
+        let mut tree: Tree = Tree::new(sequence, BTreeMap::default());
+        tree.set_cache_bytes(self.options.cache_bytes);
+        let backup_store: IndexStore<Tree> = IndexStore::new(tree);
+        let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
+        let mut cursor: Bound<Vec<u8>> = Bound::Unbounded;
+        let mut batch: Vec<KeyValue> = Vec::default();
+        loop {
+            let start: Bound<&[u8]> = cursor.as_ref().map(Vec::as_slice);
+            snapshot
+                .scan_into(
+                    start,
+                    Bound::Unbounded,
+                    Direction::Forward,
+                    Self::BACKUP_BATCH,
+                    &mut batch,
+                )
+                .await?;
+            if batch.is_empty() {
+                break;
+            }
+            let next_cursor: Vec<u8> = batch.last().expect("checked non-empty").0.clone();
+            let mut pending: Option<Vec<KeyValue>> = Some(std::mem::take(&mut batch));
+            backup_store
+                .retry(file, || {
+                    let mut tree = backup_store.write();
+                    if let Some(entries) = pending.as_ref()
+                        && let Some(missing) =
+                            tree.missing(&[], entries.iter().map(|(key, _)| key.as_slice()))
+                    {
+                        return Err(ReadStop::Missing(missing));
+                    }
+                    if let Some(entries) = pending.take() {
+                        tree.insert_batch(entries);
+                    }
+                    Ok(())
+                })
+                .await?;
+            Self::write_replayed(file, &mut allocator, &backup_store).await?;
+            cursor = Bound::Excluded(next_cursor);
+        }
+        let _: StoreHeader =
+            Self::write_checkpoint(file, &mut allocator, &backup_store, 0, &[]).await?;
+        Self::truncate_free(file, &allocator).await?;
+        Ok(sequence)
     }
 
     /// Runs `action` in a transaction, retrying on [Error::Conflict].
@@ -1595,6 +1679,87 @@ mod tests {
         assert_eq!(checkpointed.checkpoint_sequence, 2);
         assert_eq!(checkpointed.log_bytes, 0);
         assert!(checkpointed.free_bytes <= checkpointed.file_bytes);
+    }
+
+    #[test]
+    fn backup_preserves_entries_sequence_and_compacts_under_small_cache() {
+        let source_path: TempPath = TempPath::new("backup_source");
+        let backup_path: TempPath = TempPath::new("backup_target");
+        let empty_backup: TempPath = TempPath::new("backup_empty");
+        let store: DiskStore = block_on(DiskStore::create_with(
+            source_path.path(),
+            DiskOptions::SMALL_CACHE,
+        ))
+        .unwrap();
+
+        // Backing up an empty store preserves sequence 0.
+        assert_eq!(block_on(store.backup(empty_backup.path())), Ok(0));
+        let empty: DiskStore = open(&empty_backup).unwrap();
+        assert_eq!(empty.sequence(), 0);
+        assert!(entries(&empty).is_empty());
+        assert_eq!(block_on(empty.close()), Ok(()));
+
+        // Populate empty key, multi-block key, large values, and deleted keys to leave holes.
+        assert_eq!(block_on(store.set(b"", b"empty-key")), Ok(()));
+        let big_key: Vec<u8> = vec![b'z'; BlockBuf::BLOCK_SIZE + 200];
+        let big_val: Vec<u8> = vec![7; 12_000];
+        assert_eq!(block_on(store.set(&big_key, &big_val)), Ok(()));
+        for i in 0..200u32 {
+            assert_eq!(
+                block_on(store.set(&i.to_be_bytes(), &[i as u8; 300])),
+                Ok(())
+            );
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        for i in 0..100u32 {
+            assert_eq!(block_on(store.delete(&i.to_be_bytes())), Ok(()));
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        let expected_sequence: u64 = store.sequence();
+        let expected_entries: Vec<KeyValue> = entries(&store);
+
+        let backed_up: u64 = block_on(store.backup(backup_path.path())).unwrap();
+        assert_eq!(backed_up, expected_sequence);
+
+        // Refusing to overwrite an existing file leaves it intact.
+        let exists: Error = block_on(store.backup(backup_path.path())).unwrap_err();
+        assert_eq!(kind(exists), Some(ErrorKind::AlreadyExists));
+
+        // Later writes on the live store do not affect the backup.
+        assert_eq!(block_on(store.set(b"after", b"live-only")), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+
+        let restored: DiskStore = open(&backup_path).unwrap();
+        assert_eq!(restored.sequence(), expected_sequence);
+        assert_eq!(entries(&restored), expected_entries);
+        assert_eq!(block_on(restored.get(b"after")), Ok(None));
+        assert_eq!(block_on(restored.close()), Ok(()));
+    }
+
+    #[test]
+    fn backup_cleans_up_on_failure() {
+        let source: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(source.clone()))).unwrap();
+        assert_eq!(block_on(store.set(b"a", &[9; 8 * 1024])), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+
+        let target: FaultFile = FaultFile::new();
+        target.fail_with(
+            0,
+            Error::from(std::io::Error::from(ErrorKind::PermissionDenied)),
+        );
+        let error: Error = block_on(store.backup_to(&StoreFile::Fault(target))).unwrap_err();
+        assert_eq!(kind(error), Some(ErrorKind::PermissionDenied));
+
+        // Failing mid-backup on a real target path removes the partial file.
+        let target_path: TempPath = TempPath::new("backup_cleans_up_target");
+        source.fail_reads(Some(FaultFile::FAILED));
+        assert_eq!(
+            block_on(store.backup(target_path.path())),
+            Err(FaultFile::FAILED)
+        );
+        assert!(!target_path.path().exists());
     }
 
     #[test]

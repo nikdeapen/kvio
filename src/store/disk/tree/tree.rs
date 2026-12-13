@@ -3,7 +3,7 @@ use crate::disk::{
     LeafPage, LoadedPage, MissingPage, Page, PageId, PageImage, PageTable, PlanNode, StoreFile,
     TreeImage, TreeRange, ValueImage, ValueRun,
 };
-use crate::{Bounds, Direction, Error, Index, IndexEntry, KeyRange, KeyWrites};
+use crate::{Bounds, Direction, Error, Index, IndexEntry, KeyRange, KeyValue, KeyWrites};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::mem;
@@ -409,6 +409,22 @@ impl Tree {
 
 impl Tree {
     //! Write
+
+    /// Inserts the `entries` at the tree's current version and trims pages to the cache budget.
+    ///
+    /// # Panics
+    /// - If a page needed by any key is yet to be loaded.
+    pub(crate) fn insert_batch(&mut self, entries: Vec<KeyValue>) {
+        debug_assert!(
+            self.missing(&[], entries.iter().map(|(key, _)| key.as_slice()))
+                .is_none()
+        );
+        let version: u64 = self.version;
+        for (key, value) in entries {
+            self.write(&key, Some(value), version);
+        }
+        self.trim();
+    }
 
     /// Writes the `value` of the `key` at the current version. No value deletes the key.
     ///
