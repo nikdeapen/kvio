@@ -116,16 +116,19 @@ pub(crate) trait Index: Send + Sync {
     ///
     /// # Note
     /// - A part loaded after the hold counts as used after it.
-    fn hold(&mut self, time: u64);
+    fn hold(&self, time: u64);
 
     /// Releases a hold of the parts used at the `time` or later.
     ///
     /// # Note
-    /// - Then the parts it held can be dropped from memory.
+    /// - It gives whether the index has parts over its budget that [Index::trim] can drop.
     ///
     /// # Panics
     /// - If there is no such hold.
-    fn release(&mut self, time: u64);
+    fn release(&self, time: u64) -> bool;
+
+    /// Drops unheld parts from memory down to the index's budget.
+    fn trim(&mut self);
 
     /// Pins the current version, so the index keeps the values that a read as of it sees.
     ///

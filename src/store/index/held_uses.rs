@@ -19,13 +19,25 @@ impl<'a, I: Index> HeldUses<'a, I> {
     /// # Note
     /// - The `time` is the one that a read marked its uses with. See [Index::use_time].
     pub(crate) fn new(store: &'a IndexStore<I>, time: u64) -> Self {
-        store.write().hold(time);
+        store.read().hold(time);
         Self { store, time }
+    }
+
+    /// Moves the hold to the `time` under one shared lock.
+    pub(crate) fn replace(&mut self, time: u64) {
+        if time != self.time {
+            let index = self.store.read();
+            index.hold(time);
+            let _ = index.release(self.time);
+            self.time = time;
+        }
     }
 }
 
 impl<I: Index> Drop for HeldUses<'_, I> {
     fn drop(&mut self) {
-        self.store.write().release(self.time);
+        if self.store.read().release(self.time) {
+            self.store.write().trim();
+        }
     }
 }

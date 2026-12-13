@@ -91,9 +91,13 @@ impl Index for MemoryIndex {
         match *missing {}
     }
 
-    fn hold(&mut self, _time: u64) {}
+    fn hold(&self, _time: u64) {}
 
-    fn release(&mut self, _time: u64) {}
+    fn release(&self, _time: u64) -> bool {
+        false
+    }
+
+    fn trim(&mut self) {}
 
     fn pin(&self) -> u64 {
         self.version

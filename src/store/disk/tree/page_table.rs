@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The pages of a [Tree](crate::disk::Tree) by id, with where each one is in the file.
 ///
@@ -45,7 +46,7 @@ pub(crate) struct PageTable {
     resized: Vec<PageId>,
 
     /// The times from which the pages used are held, each with its number of holds.
-    holds: BTreeMap<u64, usize>,
+    holds: Mutex<BTreeMap<u64, usize>>,
 
     /// The pages in memory that are as their copy in the file.
     unchanged: PageSet,
@@ -60,7 +61,7 @@ pub(crate) struct PageTable {
     hand: usize,
 
     /// Whether the last pick found no page to drop, and no page became one to drop since.
-    stuck: bool,
+    stuck: AtomicBool,
 
     /// The index of the id that the next pick of the pages to write early starts at.
     ///
@@ -452,7 +453,7 @@ impl PageTable {
         self.unchanged.set(id, is_changed == Some(false));
         self.changed.set(id, is_changed == Some(true));
         // Only a page that leaves memory, or is as its copy now, lets a page be dropped.
-        self.stuck &= is_changed == Some(true);
+        *self.stuck.get_mut() &= is_changed == Some(true);
         *self.early_stuck.get_mut() = false;
     }
 
@@ -560,25 +561,42 @@ impl PageTable {
         }
     }
 
+    /// Locks the holds.
+    fn holds(&self) -> MutexGuard<'_, BTreeMap<u64, usize>> {
+        self.holds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gets the earliest held use time, or `u64::MAX` if no pages are held.
+    fn held_time(&mut self) -> u64 {
+        self.holds
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(u64::MAX)
+    }
+
     /// Holds the pages used at the `time` or later, until the hold is released.
-    pub(crate) fn hold(&mut self, time: u64) {
-        *self.holds.entry(time).or_default() += 1;
+    pub(crate) fn hold(&self, time: u64) {
+        *self.holds().entry(time).or_default() += 1;
     }
 
     /// Releases a hold of the pages used at the `time` or later.
     ///
     /// # Panics
     /// - If there is no such hold.
-    pub(crate) fn release(&mut self, time: u64) {
-        debug_assert!(self.holds.contains_key(&time));
+    pub(crate) fn release(&self, time: u64) {
+        let mut holds: MutexGuard<BTreeMap<u64, usize>> = self.holds();
+        debug_assert!(holds.contains_key(&time));
 
-        if let Some(count) = self.holds.get_mut(&time) {
+        if let Some(count) = holds.get_mut(&time) {
             *count -= 1;
             if *count == 0 {
-                self.holds.remove(&time);
+                holds.remove(&time);
             }
         }
-        self.stuck = false;
+        self.stuck.store(false, Ordering::Release);
     }
 
     /// Drops pages from memory until they count for the `target` number of bytes or fewer.
@@ -600,11 +618,12 @@ impl PageTable {
     fn drop_picks(&mut self, target: usize, window: usize) {
         debug_assert!(window > 0);
 
-        while self.memory_len > target && !self.stuck {
+        let held: u64 = self.held_time();
+        while self.memory_len > target && !*self.stuck.get_mut() {
             match self.picks.pop() {
-                Some((used, id)) if self.is_droppable(id, used) => self.drop_page(id),
+                Some((used, id)) if self.is_droppable(id, used, held) => self.drop_page(id),
                 Some(_) => {}
-                None => self.pick(window),
+                None => self.pick(window, held),
             }
         }
     }
@@ -617,13 +636,13 @@ impl PageTable {
     /// - It takes the least recently used ones of those that can be dropped: one in a few of them.
     /// - So a few pages are dropped least recently used first, and many are so by the window.
     /// - Of the pages used at one time, the ones with the lower ids go first.
-    fn pick(&mut self, window: usize) {
-        let (mut picks, hand): (Vec<(u64, PageId)>, usize) = self.droppable(window);
+    fn pick(&mut self, window: usize, held: u64) {
+        let (mut picks, hand): (Vec<(u64, PageId)>, usize) = self.droppable(window, held);
         picks.sort_unstable_by_key(|(used, id)| Reverse((*used, id.index())));
         let count: usize = picks.len().div_ceil(Self::PICK_PART);
         self.picks = picks.split_off(picks.len() - count);
         self.hand = hand;
-        self.stuck = self.picks.is_empty();
+        *self.stuck.get_mut() = self.picks.is_empty();
     }
 
     /// Gets the next pages that can be dropped, each with the time of its last use.
@@ -632,7 +651,7 @@ impl PageTable {
     /// - It looks at `window` of the pages in memory that are as their copy. See [PageTable::pick].
     /// - It looks at as many again while none of them can be dropped, until it looked at each one.
     /// - It also gives the index of the id after the last page it looked at.
-    fn droppable(&self, window: usize) -> (Vec<(u64, PageId)>, usize) {
+    fn droppable(&self, window: usize, held: u64) -> (Vec<(u64, PageId)>, usize) {
         let mut droppable: Vec<(u64, PageId)> = Vec::default();
         let mut hand: usize = self.hand;
         for (count, id) in self.unchanged.ids_around(self.hand).enumerate() {
@@ -641,7 +660,7 @@ impl PageTable {
             }
             hand = id.index() + 1;
             let used: u64 = self.slots[id.index()].used();
-            if self.is_droppable(id, used) {
+            if self.is_droppable(id, used, held) {
                 droppable.push((used, id));
             }
         }
@@ -652,8 +671,7 @@ impl PageTable {
     ///
     /// # Note
     /// - It can be if it's in memory as its copy is, with no child in memory, and it isn't held.
-    fn is_droppable(&self, id: PageId, used: u64) -> bool {
-        let held: u64 = self.holds.keys().next().copied().unwrap_or(u64::MAX);
+    fn is_droppable(&self, id: PageId, used: u64, held: u64) -> bool {
         let memory: Option<&InMemory> = self.slots[id.index()].memory();
         let is_unused = |memory: &InMemory| !memory.is_changed() && memory.used() == used;
         memory.is_some_and(is_unused) && used < held && !self.has_child_in_memory(id)
@@ -1050,7 +1068,7 @@ mod tests {
         let other: PageId = add_read_page(&mut table, leaf(b"c"), 3);
         table.hold(0);
         table.drop_pages(0);
-        assert!(table.stuck);
+        assert!(table.stuck.load(Ordering::Relaxed));
         (table, [child.id, inner, other], unread)
     }
 
@@ -1093,7 +1111,11 @@ mod tests {
         for (name, change, is_stuck) in test_cases {
             let (mut table, pages, unread): (PageTable, [PageId; 3], MissingPage) = stuck_table();
             change(&mut table, pages, unread);
-            assert_eq!(table.stuck, *is_stuck, "change: {name}");
+            assert_eq!(
+                table.stuck.load(Ordering::Relaxed),
+                *is_stuck,
+                "change: {name}"
+            );
         }
     }
 
@@ -1105,7 +1127,10 @@ mod tests {
         // A pick from the hand around would end at the inner page, the one that is as its copy.
         table.touch(other);
         table.drop_pages(0);
-        assert_eq!((table.stuck, table.hand), (true, hand));
+        assert_eq!(
+            (table.stuck.load(Ordering::Relaxed), table.hand),
+            (true, hand)
+        );
     }
 
     #[test]
@@ -1118,13 +1143,17 @@ mod tests {
             in_memory(&table, &[child, inner, other]),
             [true, true, false]
         );
-        assert!(table.stuck);
+        assert!(table.stuck.load(Ordering::Relaxed));
         table.save_early(child, table.clock(), blocks(&[4]));
         table.drop_pages(0);
         assert_eq!(is_each_in_memory(&table), [false; 4]);
         assert_eq!(table.free, [child]);
         assert_eq!(table.memory_len(), 3 * Slot::LEN);
-        assert!(table.stuck && table.page(inner).is_err() && table.is_missing(&unread));
+        assert!(
+            table.stuck.load(Ordering::Relaxed)
+                && table.page(inner).is_err()
+                && table.is_missing(&unread)
+        );
         assert!(table.is_placed());
     }
 
@@ -1463,7 +1492,7 @@ mod tests {
     /// # Note
     /// - The `kept` pages are the ones in memory.
     fn is_droppable_by_pass(table: &PageTable, kept: &[bool], id: PageId) -> bool {
-        let held: u64 = table.holds.keys().next().copied().unwrap_or(u64::MAX);
+        let held: u64 = table.holds().keys().next().copied().unwrap_or(u64::MAX);
         let slot: &Slot = &table.slots[id.index()];
         let has_child: bool = match slot.page() {
             Some(Page::Inner(inner)) => inner.children().iter().any(|id| kept[id.index()]),
@@ -1509,7 +1538,7 @@ mod tests {
     fn kept_by_pass(table: &PageTable, target: usize, window: usize) -> (Vec<bool>, usize) {
         let mut kept: Vec<bool> = is_each_in_memory(table);
         let (mut picks, mut hand): (Vec<(u64, PageId)>, usize) = (table.picks.clone(), table.hand);
-        if table.stuck {
+        if table.stuck.load(Ordering::Relaxed) {
             let ids = (0..kept.len()).map(PageId::new);
             let droppable: Vec<PageId> = ids
                 .filter(|id| is_droppable_by_pass(table, &kept, *id))

@@ -252,19 +252,24 @@ impl Index for Tree {
             Page::Leaf(leaf) => self.add_stale(leaf),
         }
         self.pages.add_read(&missing, page, blocks);
+        self.trim();
     }
 
     fn use_time(missing: &MissingPage) -> u64 {
         missing.used
     }
 
-    fn hold(&mut self, time: u64) {
+    fn hold(&self, time: u64) {
         self.pages.hold(time);
     }
 
-    fn release(&mut self, time: u64) {
+    fn release(&self, time: u64) -> bool {
         self.pages.release(time);
-        self.trim();
+        self.is_over_cache()
+    }
+
+    fn trim(&mut self) {
+        Tree::trim(self);
     }
 
     fn pin(&self) -> u64 {

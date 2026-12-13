@@ -141,14 +141,18 @@ impl<I: Index> IndexStore<I> {
         file: &I::File,
         mut attempt: impl FnMut() -> Result<T, ReadStop<I::Missing>>,
     ) -> Result<T, Error> {
-        let mut _held: Option<HeldUses<I>> = None;
+        let mut held: Option<HeldUses<I>> = None;
         loop {
             let missing: I::Missing = match attempt() {
                 Ok(value) => return Ok(value),
                 Err(ReadStop::Failed(error)) => return Err(error),
                 Err(ReadStop::Missing(missing)) => missing,
             };
-            _held = Some(HeldUses::new(self, I::use_time(&missing)));
+            let time: u64 = I::use_time(&missing);
+            match &mut held {
+                Some(held) => held.replace(time),
+                None => held = Some(HeldUses::new(self, time)),
+            }
             self.load(file, missing).await?;
         }
     }
