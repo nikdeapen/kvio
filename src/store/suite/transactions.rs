@@ -1,12 +1,18 @@
 use crate::store::suite::block_on;
-use crate::transact::{Durability, Isolation, Transaction};
-use crate::{Delete, Error, Get, Set, Store};
+use crate::transact::{Durability, Isolation, Savepoint, Transaction};
+use crate::{
+    CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, Scan, ScanKeys, Set,
+    SetStamped, Store,
+};
+use std::ops::Bound;
 
 pub(crate) fn isolation<S: Store>(store: &S) {
     let transaction: S::Transaction<'_> = store.begin();
     assert_eq!(transaction.isolation(), Isolation::Serializable);
     let transaction: S::Transaction<'_> = store.begin_with_isolation(Isolation::Serializable);
     assert_eq!(transaction.isolation(), Isolation::Serializable);
+    let transaction: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    assert_eq!(transaction.isolation(), Isolation::Snapshot);
 }
 
 pub(crate) fn get_own_set<S: Store>(store: &S) {
@@ -160,4 +166,111 @@ pub(crate) fn empty_commit_after_deferred<S: Store>(store: &S) {
         deferred
     );
     assert_eq!(block_on(store.get(b"key")), Ok(Some(b"value".to_vec())));
+}
+
+pub(crate) fn snapshot_reads_pin_start_version<S: Store>(store: &S) {
+    let large: Vec<u8> = vec![b'x'; 8 * 1024];
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    assert_eq!(block_on(store.set(b"b", &large)), Ok(()));
+    let start: u64 = store.sequence();
+
+    let tx: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    assert_eq!(tx.sequence(), start);
+    assert_eq!(block_on(store.set(b"a", b"2")), Ok(()));
+    assert_eq!(block_on(store.delete(b"b")), Ok(()));
+    assert_eq!(block_on(store.set(b"c", b"3")), Ok(()));
+
+    assert_eq!(block_on(tx.get(b"a")), Ok(Some(b"1".to_vec())));
+    assert_eq!(block_on(tx.get(b"b")), Ok(Some(large.clone())));
+    assert_eq!(block_on(tx.exists(b"c")), Ok(false));
+    assert_eq!(
+        block_on(tx.get_many(&[b"a", b"b", b"c"])),
+        Ok(vec![Some(b"1".to_vec()), Some(large.clone()), None])
+    );
+    assert_eq!(
+        block_on(tx.scan(Bound::Unbounded, Bound::Unbounded, Direction::Forward, 10)),
+        Ok(vec![(b"a".to_vec(), b"1".to_vec()), (b"b".to_vec(), large)])
+    );
+    assert_eq!(
+        block_on(tx.scan_keys(Bound::Unbounded, Bound::Unbounded, Direction::Reverse, 10)),
+        Ok(vec![b"b".to_vec(), b"a".to_vec()])
+    );
+    assert_eq!(
+        block_on(tx.count_range(Bound::Unbounded, Bound::Unbounded)),
+        Ok(2)
+    );
+    assert_eq!(block_on(tx.set(b"d", b"4")), Ok(()));
+    assert_eq!(block_on(tx.get(b"d")), Ok(Some(b"4".to_vec())));
+    assert_eq!(
+        block_on(tx.count_range(Bound::Unbounded, Bound::Unbounded)),
+        Ok(3)
+    );
+    assert!(block_on(tx.commit()).is_ok());
+    assert_eq!(block_on(store.get(b"a")), Ok(Some(b"2".to_vec())));
+    assert_eq!(block_on(store.get(b"d")), Ok(Some(b"4".to_vec())));
+}
+
+pub(crate) fn snapshot_disjoint_writes_commit<S: Store>(store: &S) {
+    assert_eq!(block_on(store.set(b"one", b"1")), Ok(()));
+    assert_eq!(block_on(store.set(b"two", b"1")), Ok(()));
+    let first: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    let second: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    assert_eq!(block_on(first.get(b"one")), Ok(Some(b"1".to_vec())));
+    assert_eq!(block_on(first.get(b"two")), Ok(Some(b"1".to_vec())));
+    assert_eq!(block_on(second.get(b"one")), Ok(Some(b"1".to_vec())));
+    assert_eq!(block_on(second.get(b"two")), Ok(Some(b"1".to_vec())));
+    assert_eq!(block_on(first.set(b"one", b"0")), Ok(()));
+    assert_eq!(block_on(second.set(b"two", b"0")), Ok(()));
+    assert!(block_on(first.commit()).is_ok());
+    assert!(block_on(second.commit()).is_ok());
+    assert_eq!(block_on(store.get(b"one")), Ok(Some(b"0".to_vec())));
+    assert_eq!(block_on(store.get(b"two")), Ok(Some(b"0".to_vec())));
+}
+
+pub(crate) fn snapshot_write_write_conflicts<S: Store>(store: &S) {
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    let first: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    let second: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    let third: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    assert_eq!(block_on(first.set(b"a", b"2")), Ok(()));
+    assert_eq!(block_on(second.set(b"a", b"3")), Ok(()));
+    assert_eq!(
+        block_on(third.delete_range(Bound::Included(b"a"), Bound::Included(b"b"))),
+        Ok(())
+    );
+    assert!(block_on(first.commit()).is_ok());
+    assert_eq!(block_on(second.commit()), Err(Error::Conflict));
+    assert_eq!(block_on(third.commit()), Err(Error::Conflict));
+    assert_eq!(block_on(store.get(b"a")), Ok(Some(b"2".to_vec())));
+}
+
+pub(crate) fn snapshot_read_only_commit_never_conflicts<S: Store>(store: &S) {
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    let start: u64 = store.sequence();
+    let tx: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    assert_eq!(block_on(store.set(b"a", b"2")), Ok(()));
+    assert_eq!(block_on(tx.get(b"a")), Ok(Some(b"1".to_vec())));
+    assert_eq!(block_on(tx.commit()), Ok(start));
+}
+
+pub(crate) fn snapshot_savepoint_rollback_avoids_write_conflict<S: Store>(store: &S) {
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    let tx: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    let savepoint: Savepoint = block_on(tx.savepoint()).unwrap();
+    assert_eq!(block_on(tx.set(b"a", b"2")), Ok(()));
+    assert_eq!(block_on(store.set(b"a", b"3")), Ok(()));
+    assert_eq!(block_on(tx.rollback_to(savepoint)), Ok(()));
+    assert_eq!(block_on(tx.set(b"b", b"4")), Ok(()));
+    assert!(block_on(tx.commit()).is_ok());
+    assert_eq!(block_on(store.get(b"a")), Ok(Some(b"3".to_vec())));
+    assert_eq!(block_on(store.get(b"b")), Ok(Some(b"4".to_vec())));
+}
+
+pub(crate) fn snapshot_stamped_write_conflict<S: Store>(store: &S) {
+    let tx: S::Transaction<'_> = store.begin_with_isolation(Isolation::Snapshot);
+    let next: u64 = store.sequence() + 2;
+    let colliding: Vec<u8> = [b"log/".as_slice(), &next.to_be_bytes()].concat();
+    assert_eq!(block_on(store.set(&colliding, b"other")), Ok(()));
+    assert_eq!(block_on(tx.set_stamped(b"log/", b"", b"entry")), Ok(()));
+    assert_eq!(block_on(tx.commit()), Err(Error::Conflict));
 }

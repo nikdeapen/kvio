@@ -90,6 +90,12 @@ macro_rules! store_suite {
             deferred_commit,
             deferred_commit_conflicts,
             empty_commit_after_deferred,
+            snapshot_reads_pin_start_version,
+            snapshot_disjoint_writes_commit,
+            snapshot_write_write_conflicts,
+            snapshot_read_only_commit_never_conflicts,
+            snapshot_savepoint_rollback_avoids_write_conflict,
+            snapshot_stamped_write_conflict,
         );
         $crate::store::suite::store_suite!(
             @topic $new; sequences;

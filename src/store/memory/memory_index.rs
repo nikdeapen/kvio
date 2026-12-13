@@ -3,17 +3,19 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::iter;
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The committed entries of a [MemoryStore](crate::memory::MemoryStore), in a map.
 ///
 /// # Note
-/// - It has no file, so no part of it is ever missing, and a pin keeps nothing.
-/// - It reads as of its current version only. No read of it stops, so none reads on as of a pin.
+/// - It has no file, so no part of it is ever missing.
+/// - Pinned versions retain copy-on-write snapshots of `entries` until unpinned.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryIndex {
     version: u64,
     entries: Arc<BTreeMap<Vec<u8>, Entry>>,
+    pinned: BTreeMap<u64, Arc<BTreeMap<Vec<u8>, Entry>>>,
+    pins: Mutex<BTreeMap<u64, usize>>,
 }
 
 /// A committed value.
@@ -47,6 +49,17 @@ impl MemoryIndex {
     pub(super) fn snapshot(&self) -> (u64, Arc<BTreeMap<Vec<u8>, Entry>>) {
         (self.version, self.entries.clone())
     }
+
+    /// Gets the entries map as of the current or a pinned `version`.
+    fn entries_at(&self, version: u64) -> &BTreeMap<Vec<u8>, Entry> {
+        if version == self.version {
+            &self.entries
+        } else {
+            self.pinned
+                .get(&version)
+                .expect("read version must be current or pinned")
+        }
+    }
 }
 
 impl Index for MemoryIndex {
@@ -64,9 +77,7 @@ impl Index for MemoryIndex {
         key: &[u8],
         version: u64,
     ) -> Result<Option<IndexEntry<'_, Infallible>>, Infallible> {
-        debug_assert_eq!(version, self.version);
-
-        Ok(self.entries.get(key).map(Entry::to_index_entry))
+        Ok(self.entries_at(version).get(key).map(Entry::to_index_entry))
     }
 
     fn range_at<'a>(
@@ -76,9 +87,7 @@ impl Index for MemoryIndex {
         direction: Direction,
         version: u64,
     ) -> impl Iterator<Item = Result<(&'a [u8], IndexEntry<'a, Infallible>), Infallible>> {
-        debug_assert_eq!(version, self.version);
-
-        let mut entries = self.entries.range::<[u8], _>((start, end));
+        let mut entries = self.entries_at(version).range::<[u8], _>((start, end));
         let next = move || match direction {
             Direction::Forward => entries.next(),
             Direction::Reverse => entries.next_back(),
@@ -115,10 +124,22 @@ impl Index for MemoryIndex {
     fn trim(&mut self) {}
 
     fn pin(&self) -> u64 {
+        let mut pins: MutexGuard<BTreeMap<u64, usize>> =
+            self.pins.lock().expect("memory index pins lock poisoned");
+        *pins.entry(self.version).or_default() += 1;
         self.version
     }
 
-    fn unpin(&self, _version: u64) {}
+    fn unpin(&self, version: u64) {
+        let Ok(mut pins) = self.pins.lock() else {
+            return;
+        };
+        let count: &mut usize = pins.get_mut(&version).expect("version must be pinned");
+        *count -= 1;
+        if *count == 0 {
+            pins.remove(&version);
+        }
+    }
 
     async fn read_value(
         _file: &(),
@@ -131,6 +152,16 @@ impl Index for MemoryIndex {
     fn apply(&mut self, sequence: u64, ranges: Vec<KeyRange>, keys: KeyWrites) {
         debug_assert_eq!(sequence, self.version + 1);
 
+        {
+            let pins: MutexGuard<BTreeMap<u64, usize>> =
+                self.pins.lock().expect("memory index pins lock poisoned");
+            if pins.contains_key(&self.version) {
+                self.pinned
+                    .entry(self.version)
+                    .or_insert_with(|| self.entries.clone());
+            }
+            self.pinned.retain(|version, _| pins.contains_key(version));
+        }
         self.version = sequence;
         self.delete_ranges(ranges);
         self.write_keys(keys);

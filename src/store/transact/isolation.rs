@@ -6,4 +6,7 @@ pub enum Isolation {
     /// Committed transactions act as if they ran one at a time.
     #[default]
     Serializable,
+
+    /// Reads see a consistent snapshot at start, and concurrent writes to the same keys conflict.
+    Snapshot,
 }

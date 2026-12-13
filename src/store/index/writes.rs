@@ -1,3 +1,4 @@
+use crate::store::index::Reads;
 use crate::{Bounds, Index};
 use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
@@ -339,6 +340,41 @@ impl Writes {
     /// Checks whether nothing was written.
     pub(super) fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.ranges.is_empty() && self.stamped.is_empty()
+    }
+
+    /// Checks whether any stamped write is pending.
+    pub(super) fn has_stamped(&self) -> bool {
+        !self.stamped.is_empty()
+    }
+
+    /// Builds a conflict set covering every key and range written, resolving stamped keys if given.
+    pub(super) fn conflict_set(&self, sequence: Option<u64>) -> Reads {
+        let mut written: Reads = Reads::default();
+        for (start, end) in self.ranges.key_ranges() {
+            written.add_range(
+                start.as_ref().map(Vec::as_slice),
+                end.as_ref().map(Vec::as_slice),
+            );
+        }
+        for key in self.keys.keys() {
+            written.add_key(key);
+        }
+        if let Some(sequence) = sequence {
+            for (index, stamped) in self.stamped.iter().enumerate() {
+                let key: Vec<u8> = stamped.key(sequence);
+                let is_deleted: bool = self.stamped_ranges[stamped.ranges..]
+                    .iter()
+                    .any(|range| Self::is_in_range(range, &key));
+                let is_overwritten: bool = self
+                    .after_stamped
+                    .get(&key)
+                    .is_some_and(|after| *after > index);
+                if !is_deleted && !is_overwritten {
+                    written.add_key(&key);
+                }
+            }
+        }
+        written
     }
 
     /// Checks whether the `key` is in the `range`.

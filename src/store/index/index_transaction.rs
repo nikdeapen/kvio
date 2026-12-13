@@ -23,6 +23,7 @@ pub(crate) struct IndexTransaction<'a, I: Index> {
     store: &'a IndexStore<I>,
     isolation: Isolation,
     file: &'a I::File,
+    snapshot: Option<PinnedVersion<'a, I>>,
     access: Mutex<AccessSet>,
 }
 
@@ -48,8 +49,8 @@ struct AccessSet {
     savepoints: Vec<(Savepoint, usize)>,
 }
 
-/// A value to read from the index's file, with the pin that keeps it there.
-type PinnedValue<'a, I> = (<I as Index>::Stored, PinnedVersion<'a, I>);
+/// A value to read from the index's file, with an optional per-read pin that keeps it there.
+type PinnedValue<'a, I> = (<I as Index>::Stored, Option<PinnedVersion<'a, I>>);
 
 /// A scan or a read of many keys of an [IndexTransaction], as far as it got.
 #[derive(Debug)]
@@ -94,14 +95,30 @@ impl<'a, I: Index> IndexTransaction<'a, I> {
 
     /// Creates the [IndexTransaction], which loads the parts of the index it needs from the `file`.
     pub(super) fn new(store: &'a IndexStore<I>, isolation: Isolation, file: &'a I::File) -> Self {
+        let (version, snapshot, later): (
+            u64,
+            Option<PinnedVersion<'a, I>>,
+            Option<Arc<LaterWrites>>,
+        ) = match isolation {
+            Isolation::Serializable => (store.sequence(), None, None),
+            Isolation::Snapshot => {
+                let index: IndexRead<I> = store.read();
+                let pin: PinnedVersion<'a, I> = PinnedVersion::new(store, &index);
+                let version: u64 = pin.version();
+                let later: Arc<LaterWrites> = index.recent().later();
+                (version, Some(pin), Some(later))
+            }
+        };
         let access: AccessSet = AccessSet {
-            version: store.sequence(),
+            version,
+            later,
             ..AccessSet::default()
         };
         Self {
             store,
             isolation,
             file,
+            snapshot,
             access: Mutex::new(access),
         }
     }
@@ -195,19 +212,29 @@ impl<I: Index> IndexTransaction<'_, I> {
         }
         let index: IndexRead<I> = self.store.read();
         let had_later: bool = access.later.is_some();
-        Self::validate(&mut access, &*index, index.recent())?;
-        let entry: Option<IndexEntry<I::Stored>> = match index.get(key) {
+        if self.isolation == Isolation::Serializable {
+            Self::validate(&mut access, &*index, index.recent())?;
+        }
+        let entry: Option<IndexEntry<I::Stored>> = match index.get_at(key, access.version) {
             Ok(entry) => entry,
             Err(missing) => {
-                if !had_later {
+                if self.isolation == Isolation::Serializable && !had_later {
                     access.later = None;
                 }
                 return Err(ReadStop::Missing(missing));
             }
         };
-        access.reads.add_key(key);
+        if self.isolation == Isolation::Serializable {
+            access.reads.add_key(key);
+        }
         let value: Option<IndexValue<I::Stored>> = entry.map(|entry| entry.value);
-        let pin = |stored: I::Stored| (stored, PinnedVersion::new(self.store, &index));
+        let pin = |stored: I::Stored| {
+            let pinned: Option<PinnedVersion<'_, I>> = match self.isolation {
+                Isolation::Serializable => Some(PinnedVersion::new(self.store, &index)),
+                Isolation::Snapshot => None,
+            };
+            (stored, pinned)
+        };
         Ok(ValueRead::new(value, buffer, pin))
     }
 }
@@ -488,14 +515,17 @@ impl<I: Index> IndexTransaction<'_, I> {
         let (writes, rest): (&Writes, usize) = (&access.writes, limit - offset);
         let merged: Merged<I::Missing> =
             Self::merge_range(committed, writes, (start, end), direction, rest, visit);
-        if !had_later
+        if self.isolation == Isolation::Serializable
+            && !had_later
             && merged.last.is_none()
             && let Some(missing) = merged.missing
         {
             access.later = None;
             return Err(ReadStop::Missing(missing));
         }
-        if let Some((start, end)) = merged.covered(start, end, direction) {
+        if self.isolation == Isolation::Serializable
+            && let Some((start, end)) = merged.covered(start, end, direction)
+        {
             access.reads.add_range(start, end);
         }
         scan.position.advance(merged.count, merged.last.as_deref());
@@ -524,6 +554,9 @@ impl<I: Index> IndexTransaction<'_, I> {
         recent: &RecentWrites,
         read: &ReadState<'_, I>,
     ) -> Result<bool, Error> {
+        if self.isolation == Isolation::Snapshot {
+            return Ok(true);
+        }
         if access.conflicted {
             return Err(Error::Conflict);
         }
@@ -618,10 +651,19 @@ impl<I: Index> IndexTransaction<'_, I> {
         let had_later: bool = access.later.is_some();
         let is_pinned: bool = self.validate_for(access, &*index, index.recent(), read)?;
         let mut stored: Vec<(usize, I::Stored)> = Vec::default();
-        let stop: Option<(usize, I::Missing)> =
-            Self::read_keys(access, &*index, keys, values, start, &mut stored);
+        let record_reads: bool = self.isolation == Isolation::Serializable;
+        let stop: Option<(usize, I::Missing)> = Self::read_keys(
+            access,
+            &*index,
+            keys,
+            values,
+            start,
+            record_reads,
+            &mut stored,
+        );
         let end: usize = stop.as_ref().map_or(keys.len(), |(end, _)| *end);
-        if !had_later
+        if record_reads
+            && !had_later
             && end == 0
             && let Some((_, missing)) = stop
         {
@@ -648,14 +690,16 @@ impl<I: Index> IndexTransaction<'_, I> {
         keys: &[&[u8]],
         values: &mut [Option<Vec<u8>>],
         start: usize,
+        record_reads: bool,
         stored: &mut Vec<(usize, I::Stored)>,
     ) -> Option<(usize, I::Missing)> {
         let mut rest = keys.iter().zip(values).enumerate().skip(start);
         rest.find_map(|(number, (key, value))| {
-            let found: Option<IndexValue<I::Stored>> = match Self::value_of(access, index, key) {
-                Ok(found) => found,
-                Err(missing) => return Some((number, missing)),
-            };
+            let found: Option<IndexValue<I::Stored>> =
+                match Self::value_of(access, index, key, record_reads) {
+                    Ok(found) => found,
+                    Err(missing) => return Some((number, missing)),
+                };
             stored.extend(Self::fill(value, found).map(|stored| (number, stored)));
             None
         })
@@ -665,7 +709,7 @@ impl<I: Index> IndexTransaction<'_, I> {
     ///
     /// # Note
     /// - A key that the transaction wrote has what was written to it.
-    /// - Else the value is the one in the `index`, and the key is added to the reads.
+    /// - Else the value is the one in the `index`, and the key is added to the reads if enabled.
     ///
     /// # Errors
     /// - The part of the index that the key is in, if it's yet to be loaded.
@@ -673,12 +717,15 @@ impl<I: Index> IndexTransaction<'_, I> {
         access: &'v mut AccessSet,
         index: &'v I,
         key: &[u8],
+        record_reads: bool,
     ) -> Result<Option<IndexValue<'v, I::Stored>>, I::Missing> {
         if let Some(written) = access.writes.get(key) {
             return Ok(written.map(|written| IndexValue::Bytes(written)));
         }
         let entry: Option<IndexEntry<I::Stored>> = index.get_at(key, access.version)?;
-        access.reads.add_key(key);
+        if record_reads {
+            access.reads.add_key(key);
+        }
         Ok(entry.map(|entry| entry.value))
     }
 
@@ -721,7 +768,13 @@ impl<I: Index> IndexTransaction<'_, I> {
         self,
         mut log: impl FnMut(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
     ) -> Result<u64, Error> {
-        let (store, file): (&IndexStore<I>, &I::File) = (self.store, self.file);
+        let (store, isolation, file, snapshot): (
+            &IndexStore<I>,
+            Isolation,
+            &I::File,
+            Option<PinnedVersion<'_, I>>,
+        ) = (self.store, self.isolation, self.file, self.snapshot);
+        drop(snapshot);
         let mut access: AccessSet = self.access.into_inner().expect("transaction lock poisoned");
         if access.conflicted {
             return Err(Error::Conflict);
@@ -729,14 +782,15 @@ impl<I: Index> IndexTransaction<'_, I> {
         if access.writes.is_empty() {
             return Ok(access.version);
         }
-        let attempt = || Self::try_commit(store, &mut access, &mut log);
+        let attempt = || Self::try_commit(store, isolation, &mut access, &mut log);
         store.retry(file, attempt).await
     }
 
     /// Commits the writes of the `access` to the `store`, and hands them to the `log` first.
     ///
     /// # Note
-    /// - A transaction that read nothing has nothing to check.
+    /// - Under `Serializable`, a transaction that read nothing has nothing to check.
+    /// - Under `Snapshot`, writes conflict with any commit after the snapshot that touched them.
     /// - The keys it writes are kept for the other transactions that read, to check against.
     /// - Its own hold on the writes of the later commits is dropped, so it keeps no keys itself.
     ///
@@ -744,27 +798,71 @@ impl<I: Index> IndexTransaction<'_, I> {
     /// - [ReadStop::Missing] with a part of the index that the commit needs, to load first.
     fn try_commit(
         store: &IndexStore<I>,
+        isolation: Isolation,
         access: &mut AccessSet,
         log: &mut impl FnMut(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
     ) -> Result<u64, ReadStop<I::Missing>> {
         if access.conflicted {
             return Err(ReadStop::Failed(Error::Conflict));
         }
-        if let Some(later) = &access.later {
-            match later.check(&access.reads) {
-                Some(later) => access.later = Some(later),
-                None => {
-                    access.later = None;
-                    access.conflicted = true;
-                    return Err(ReadStop::Failed(Error::Conflict));
+        let snapshot_writes: Option<Reads> = match isolation {
+            Isolation::Serializable => {
+                if let Some(later) = &access.later {
+                    match later.check(&access.reads) {
+                        Some(later) => access.later = Some(later),
+                        None => {
+                            access.later = None;
+                            access.conflicted = true;
+                            return Err(ReadStop::Failed(Error::Conflict));
+                        }
+                    }
+                }
+                None
+            }
+            Isolation::Snapshot => {
+                if !access.writes.has_stamped() {
+                    let writes: Reads = access.writes.conflict_set(None);
+                    if let Some(later) = &access.later {
+                        match later.check(&writes) {
+                            Some(later) => access.later = Some(later),
+                            None => {
+                                access.later = None;
+                                access.conflicted = true;
+                                return Err(ReadStop::Failed(Error::Conflict));
+                            }
+                        }
+                    }
+                    Some(writes)
+                } else {
+                    None
+                }
+            }
+        };
+        let mut index: IndexWrite<I> = store.write();
+        let sequence: u64 = index.version() + 1;
+        match isolation {
+            Isolation::Serializable => {
+                if access.later.is_some() {
+                    Self::validate(access, &*index, index.recent())?;
+                }
+            }
+            Isolation::Snapshot => {
+                if let Some(later) = &access.later {
+                    let checked: Option<Arc<LaterWrites>> = match &snapshot_writes {
+                        Some(writes) => later.check(writes),
+                        None => later.check(&access.writes.conflict_set(Some(sequence))),
+                    };
+                    if checked.is_none() {
+                        access.later = None;
+                        access.conflicted = true;
+                        return Err(ReadStop::Failed(Error::Conflict));
+                    }
+                    if snapshot_writes.is_some() {
+                        access.later = checked;
+                    }
                 }
             }
         }
-        let mut index: IndexWrite<I> = store.write();
-        if access.later.is_some() {
-            Self::validate(access, &*index, index.recent())?;
-        }
-        let sequence: u64 = index.version() + 1;
         if let Some(missing) = access.writes.missing(&*index, sequence) {
             return Err(ReadStop::Missing(missing));
         }

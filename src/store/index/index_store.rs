@@ -230,9 +230,7 @@ impl<I: Index> IndexStore<I> {
         isolation: Isolation,
         file: &'a I::File,
     ) -> IndexTransaction<'a, I> {
-        match isolation {
-            Isolation::Serializable => IndexTransaction::new(self, isolation, file),
-        }
+        IndexTransaction::new(self, isolation, file)
     }
 
     /// Makes the id of a new savepoint. No two savepoints in the process share an id.
