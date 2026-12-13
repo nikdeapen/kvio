@@ -19,6 +19,14 @@ struct CheckpointsState {
     /// The header of the latest checkpoint.
     latest: StoreHeader,
 
+    /// The number to assign to the next header write attempt.
+    ///
+    /// # Note
+    /// - Starts at `latest.number + 1`.
+    /// - Advances by [StoreHeader::PLACES] when a header write starts so a dropped write keeps
+    ///   the next attempt on the same slot with a strictly higher number.
+    next_number: u64,
+
     /// Whether a task has the turn.
     writing: bool,
 
@@ -41,6 +49,7 @@ impl Checkpoints {
     /// Creates the [Checkpoints] whose latest one has the `latest` header.
     pub(crate) fn new(latest: StoreHeader) -> Self {
         let state: CheckpointsState = CheckpointsState {
+            next_number: latest.number + 1,
             latest,
             writing: false,
             waiters: Waiters::default(),
@@ -54,10 +63,10 @@ impl Checkpoints {
 impl Checkpoints {
     //! Conversion
 
-    /// Converts the checkpoints into the header of the latest one.
-    pub(crate) fn into_latest(self) -> StoreHeader {
+    /// Converts the checkpoints into the latest header and the next header number to write.
+    pub(crate) fn into_parts(self) -> (StoreHeader, u64) {
         let state: CheckpointsState = self.state.into_inner().expect("checkpoints lock poisoned");
-        state.latest
+        (state.latest, state.next_number)
     }
 }
 
@@ -118,9 +127,19 @@ impl CheckpointTurn<'_> {
         self.checkpoints.state().latest
     }
 
+    /// Reserves the number for a header write attempt, advancing `next_number` on the same slot.
+    pub(crate) fn take_number(&self) -> u64 {
+        let mut state: MutexGuard<CheckpointsState> = self.checkpoints.state();
+        let number: u64 = state.next_number;
+        state.next_number += StoreHeader::PLACES;
+        number
+    }
+
     /// Makes the checkpoint with the `header` the latest one.
     pub(crate) fn replace(&self, header: StoreHeader) {
-        self.checkpoints.state().latest = header;
+        let mut state: MutexGuard<CheckpointsState> = self.checkpoints.state();
+        state.latest = header;
+        state.next_number = header.number + 1;
     }
 }
 
@@ -213,9 +232,30 @@ mod tests {
         let checkpoints: Checkpoints = Checkpoints::new(header(0));
         let turn: CheckpointTurn<'_> = block_on(checkpoints.turn());
         assert_eq!(turn.header(), header(0));
+        assert_eq!(turn.take_number(), 1);
         turn.replace(header(1));
         assert_eq!(turn.header(), header(1));
         drop(turn);
-        assert_eq!(checkpoints.into_latest(), header(1));
+        assert_eq!(checkpoints.into_parts(), (header(1), 2));
+    }
+
+    #[test]
+    fn dropped_header_advances_number_on_same_slot() {
+        let checkpoints: Checkpoints = Checkpoints::new(header(0));
+        {
+            let turn: CheckpointTurn<'_> = block_on(checkpoints.turn());
+            assert_eq!(turn.take_number(), 1);
+        }
+        {
+            let turn: CheckpointTurn<'_> = block_on(checkpoints.turn());
+            assert_eq!(turn.take_number(), 3);
+        }
+        let turn: CheckpointTurn<'_> = block_on(checkpoints.turn());
+        let number: u64 = turn.take_number();
+        assert_eq!(number, 5);
+        assert_eq!(header(number).place(), header(1).place());
+        turn.replace(header(number));
+        drop(turn);
+        assert_eq!(checkpoints.into_parts(), (header(5), 6));
     }
 }

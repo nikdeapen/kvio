@@ -278,6 +278,7 @@ fn late_header_of_a_dropped_checkpoint_keeps_the_next_checkpoint() {
     drop_checkpoint_at_its_header(&file, &store);
     assert_eq!(block_on(store.checkpoint()), Ok(()));
     assert_eq!(durable_header(&file), store.latest());
+    assert_eq!(store.latest().number, 1 + StoreHeader::PLACES);
     assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
     drop(store);
     let crashed: FaultFile = FaultFile::over(file.crash(0));
@@ -288,6 +289,30 @@ fn late_header_of_a_dropped_checkpoint_keeps_the_next_checkpoint() {
 }
 
 #[test]
+fn multiple_dropped_checkpoints_never_overwrite_durable_slot() {
+    use crate::disk::BlockBuf;
+
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    let initial: StoreHeader = store.latest();
+    let before_slot: BlockBuf =
+        block_on(file.crash(0).read(initial.place(), BlockBuf::new(1))).unwrap();
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    drop_checkpoint_at_its_header(&file, &store);
+    drop_checkpoint_at_its_header(&file, &store);
+    let after_slot: BlockBuf =
+        block_on(file.crash(0).read(initial.place(), BlockBuf::new(1))).unwrap();
+    assert_eq!(after_slot.as_bytes(), before_slot.as_bytes());
+    assert_eq!(durable_header(&file).number, 1);
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_eq!(store.latest().number, 1 + 2 * StoreHeader::PLACES);
+    assert_eq!(durable_header(&file), store.latest());
+    drop(store);
+    let crashed: FaultFile = FaultFile::over(file.crash(0));
+    assert_eq!(entries(&open(&crashed)), [entry(b"a", b"1")]);
+}
+
+#[test]
 fn late_header_of_a_dropped_checkpoint_keeps_the_close() {
     let file: FaultFile = FaultFile::new();
     let store: DiskStore = create(&file);
@@ -295,7 +320,9 @@ fn late_header_of_a_dropped_checkpoint_keeps_the_close() {
     let salt: u64 = store.latest().salt;
     drop_checkpoint_at_its_header(&file, &store);
     assert_eq!(block_on(store.close()), Ok(()));
-    assert_ne!(durable_header(&file).salt, salt);
+    let header: StoreHeader = durable_header(&file);
+    assert_ne!(header.salt, salt);
+    assert_eq!(header.number, 1 + StoreHeader::PLACES);
     let crashed: FaultFile = FaultFile::over(file.crash(0));
     assert_eq!(entries(&open(&crashed)), [entry(b"a", b"1")]);
 }

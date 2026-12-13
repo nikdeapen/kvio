@@ -318,7 +318,7 @@ impl DiskStore {
         };
         let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
         self.log.flush_to(image.version()).await?;
-        let header: StoreHeader = self.write_next(latest, start, &image).await?;
+        let header: StoreHeader = self.write_next(&turn, latest, start, &image).await?;
         self.log.free(&pending.save(image));
         self.log.save_map();
         turn.replace(header);
@@ -395,6 +395,7 @@ impl DiskStore {
     /// - Its header names the image's root page, and the log from the `start` on.
     async fn write_next(
         &self,
+        turn: &CheckpointTurn<'_>,
         latest: StoreHeader,
         start: LogPosition,
         image: &TreeImage,
@@ -402,7 +403,7 @@ impl DiskStore {
         let file: &StoreFile = self.log.file();
         image.write(file).await?;
         let header: StoreHeader = StoreHeader {
-            number: latest.number + 1,
+            number: turn.take_number(),
             sequence: image.version(),
             root: image.root(),
             map: image.map(),
@@ -591,14 +592,14 @@ impl DiskStore {
     /// - An I/O error if the checkpoint can't be written.
     pub async fn close(self) -> Result<(), Error> {
         self.log.sync().await?;
-        let latest: StoreHeader = self.checkpoints.into_latest();
+        let (latest, next_number): (StoreHeader, u64) = self.checkpoints.into_parts();
         let (file, mut allocator, segments) = self.log.into_parts();
-        if self.store.sequence() == latest.sequence {
+        if self.store.sequence() == latest.sequence && next_number == latest.number + 1 {
             return Self::truncate_free(&file, &allocator).await;
         }
-        let number: u64 = latest.number + 1;
         let _: StoreHeader =
-            Self::write_checkpoint(&file, &mut allocator, &self.store, number, &segments).await?;
+            Self::write_checkpoint(&file, &mut allocator, &self.store, next_number, &segments)
+                .await?;
         Self::free(&file, &mut allocator, &segments).await
     }
 }
