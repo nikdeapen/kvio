@@ -26,6 +26,7 @@ use std::sync::RwLockReadGuard;
 /// - Pages are dropped from memory past the bytes it keeps. See [DiskOptions::cache_bytes].
 /// - A page that isn't whole fails the read or commit that needs it. So does a value.
 /// - A file is open in one store at a time.
+/// - It currently builds on Unix targets only.
 /// - A failed write to the log fails the store for good. A failed store still reads.
 /// - The reads of a failed store can see the commits whose log writes failed.
 #[derive(Debug)]
