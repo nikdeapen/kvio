@@ -1,5 +1,6 @@
 use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding, StoreHeader};
 use crate::{Buffers, Error};
+use std::io::ErrorKind;
 
 /// Where a large value of a [Tree](crate::disk::Tree) is in a file: a run of blocks of its own.
 ///
@@ -133,12 +134,25 @@ impl ValueRun {
         let (Ok(blocks), Ok(len)) = (usize::try_from(count), usize::try_from(self.len)) else {
             return Err(Error::Corrupt);
         };
-        let file_blocks: u64 = file.blocks().await?;
         let end: Option<u64> = self.first.index().checked_add(count);
-        if end.is_none_or(|end| end > file_blocks) {
+        if end.is_none_or(|end| end > BlockId::MAX_INDEX + 1) {
             return Err(Error::Corrupt);
         }
-        let buffer: BlockBuf = file.read(self.first, BlockBuf::new(blocks)).await?;
+        // Check file length before allocating large buffers to prevent OOM on corrupt runs.
+        if blocks > 16 {
+            let file_blocks: u64 = file.blocks().await?;
+            if end.is_none_or(|end| end > file_blocks) {
+                return Err(Error::Corrupt);
+            }
+        }
+        let buffer: BlockBuf = match file.read(self.first, BlockBuf::new(blocks)).await {
+            Ok(buffer) => buffer,
+            Err(Error::Io {
+                kind: ErrorKind::UnexpectedEof,
+                ..
+            }) => return Err(Error::Corrupt),
+            Err(error) => return Err(error),
+        };
         let bytes: &[u8] = &buffer.as_bytes()[..len];
         if crc32c::crc32c(bytes) != self.checksum {
             return Err(Error::Corrupt);

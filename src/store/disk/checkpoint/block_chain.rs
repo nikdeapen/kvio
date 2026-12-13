@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId};
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::slice::ChunksExactMut;
 
 /// The rules for bytes that are stored over a chain of blocks.
@@ -120,13 +121,13 @@ impl BlockChain {
         file: &F,
         first: BlockId,
     ) -> Result<(Vec<u8>, Vec<BlockId>), Error> {
-        let len: u64 = file.blocks().await?;
         let mut bytes: Vec<u8> = Vec::default();
         let mut blocks: Vec<BlockId> = Vec::default();
         let mut seen: HashSet<BlockId> = HashSet::default();
+        let mut buffer: BlockBuf = BlockBuf::new(1);
         let mut next: u64 = first.index();
         while next != Self::END {
-            if next >= len {
+            if next > BlockId::MAX_INDEX {
                 return Err(Error::Corrupt);
             }
             let id: BlockId = BlockId::new(next);
@@ -139,8 +140,15 @@ impl BlockChain {
                 }
             }
             blocks.push(id);
-            let block: BlockBuf = file.read(id, BlockBuf::new(1)).await?;
-            next = Self::part(block.as_bytes(), &mut bytes).ok_or(Error::Corrupt)?;
+            buffer = match file.read(id, buffer).await {
+                Ok(buffer) => buffer,
+                Err(Error::Io {
+                    kind: ErrorKind::UnexpectedEof,
+                    ..
+                }) => return Err(Error::Corrupt),
+                Err(error) => return Err(error),
+            };
+            next = Self::part(buffer.as_bytes(), &mut bytes).ok_or(Error::Corrupt)?;
         }
         Ok((bytes, blocks))
     }
