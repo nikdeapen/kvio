@@ -5,6 +5,33 @@ use std::ops::Bound;
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
 pub(crate) struct LeafPage {
     entries: Vec<LeafEntry>,
+    entries_encoded_len: usize,
+    large_len: usize,
+}
+
+impl LeafPage {
+    /// Creates a leaf page from `entries` and computes its cached lengths.
+    fn from_entries(entries: Vec<LeafEntry>) -> Self {
+        let mut page: Self = Self {
+            entries,
+            entries_encoded_len: 0,
+            large_len: 0,
+        };
+        page.recount();
+        page
+    }
+
+    /// Recomputes cached encoded and large-value byte lengths in a single pass.
+    fn recount(&mut self) {
+        let mut encoded: usize = 0;
+        let mut large: usize = 0;
+        for entry in &self.entries {
+            encoded += entry.encoded_len();
+            large += entry.large_len();
+        }
+        self.entries_encoded_len = encoded;
+        self.large_len = large;
+    }
 }
 
 impl LeafPage {
@@ -78,8 +105,7 @@ impl LeafPage {
 
     /// Gets the length of the encoded page.
     pub(crate) fn encoded_len(&self) -> usize {
-        let entries: usize = self.entries.iter().map(LeafEntry::encoded_len).sum();
-        Page::HEADER_LEN + entries
+        Page::HEADER_LEN + self.entries_encoded_len
     }
 
     /// Gets the number of bytes that the page counts for in memory.
@@ -87,8 +113,7 @@ impl LeafPage {
     /// # Note
     /// - It's the encoded length, and the bytes of the large values in memory.
     pub(crate) fn memory_len(&self) -> usize {
-        let large: usize = self.entries.iter().map(LeafEntry::large_len).sum();
-        self.encoded_len() + large
+        Page::HEADER_LEN + self.entries_encoded_len + self.large_len
     }
 
     /// Gets the length of each encoded entry.
@@ -127,11 +152,21 @@ impl LeafPage {
     ) -> bool {
         match (self.search(key), value) {
             (Ok(index), value) => {
-                self.entries[index].write(version, value, horizon, retired);
-                self.remove_if_empty(index);
+                let entry: &mut LeafEntry = &mut self.entries[index];
+                self.entries_encoded_len -= entry.encoded_len();
+                self.large_len -= entry.large_len();
+                entry.write(version, value, horizon, retired);
+                if entry.is_empty() {
+                    self.entries.remove(index);
+                } else {
+                    self.entries_encoded_len += entry.encoded_len();
+                    self.large_len += entry.large_len();
+                }
             }
             (Err(index), Some(value)) => {
                 let entry: LeafEntry = LeafEntry::new(key.to_vec(), version, value);
+                self.entries_encoded_len += entry.encoded_len();
+                self.large_len += entry.large_len();
                 self.entries.insert(index, entry);
             }
             (Err(_), None) => return false,
@@ -199,6 +234,9 @@ impl LeafPage {
         if write < last {
             self.entries.drain(write..last);
         }
+        if changed.is_some() {
+            self.recount();
+        }
         changed
     }
 
@@ -211,8 +249,16 @@ impl LeafPage {
         let Ok(index) = self.search(key) else {
             return false;
         };
-        let is_pruned: bool = self.entries[index].prune(horizon, retired);
-        self.remove_if_empty(index);
+        let entry: &mut LeafEntry = &mut self.entries[index];
+        self.entries_encoded_len -= entry.encoded_len();
+        self.large_len -= entry.large_len();
+        let is_pruned: bool = entry.prune(horizon, retired);
+        if entry.is_empty() {
+            self.entries.remove(index);
+        } else {
+            self.entries_encoded_len += entry.encoded_len();
+            self.large_len += entry.large_len();
+        }
         is_pruned
     }
 
@@ -224,14 +270,13 @@ impl LeafPage {
         let Ok(index) = self.search(key) else {
             return false;
         };
-        self.entries[index].save_run(version, run)
-    }
-
-    /// Removes the entry at the `index` if it has no versions left.
-    fn remove_if_empty(&mut self, index: usize) {
-        if self.entries[index].is_empty() {
-            self.entries.remove(index);
-        }
+        let entry: &mut LeafEntry = &mut self.entries[index];
+        self.entries_encoded_len -= entry.encoded_len();
+        self.large_len -= entry.large_len();
+        let saved: bool = entry.save_run(version, run);
+        self.entries_encoded_len += entry.encoded_len();
+        self.large_len += entry.large_len();
+        saved
     }
 }
 
@@ -265,8 +310,9 @@ impl LeafPage {
                 true => InnerPage::low_separator(left, right),
                 false => InnerPage::separator(left, right),
             };
-            pages.push((key, LeafPage { entries }));
+            pages.push((key, LeafPage::from_entries(entries)));
         }
+        self.recount();
         pages.reverse();
         pages
     }
@@ -281,6 +327,8 @@ impl LeafPage {
             _ => true,
         });
 
+        self.entries_encoded_len += right.entries_encoded_len;
+        self.large_len += right.large_len;
         self.entries.extend(right.entries);
     }
 }
@@ -308,7 +356,7 @@ impl LeafPage {
             .map(|_| LeafEntry::decode(bytes))
             .collect::<Option<Vec<LeafEntry>>>()?;
         let is_sorted: bool = entries.is_sorted_by(|left, right| left.key < right.key);
-        is_sorted.then_some(Self { entries })
+        is_sorted.then(|| Self::from_entries(entries))
     }
 }
 

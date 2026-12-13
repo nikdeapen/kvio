@@ -11,6 +11,7 @@ pub(crate) struct InnerPage {
     level: u8,
     keys: Vec<Vec<u8>>,
     children: Vec<PageId>,
+    keys_encoded_len: usize,
 }
 
 impl InnerPage {
@@ -37,7 +38,13 @@ impl InnerPage {
             level,
             keys: Vec::default(),
             children: vec![child],
+            keys_encoded_len: 0,
         }
+    }
+
+    /// Sums the encoded byte length of all separator `keys`.
+    fn sum_keys_len(keys: &[Vec<u8>]) -> usize {
+        keys.iter().map(|key| Self::KEY_OVERHEAD + key.len()).sum()
     }
 }
 
@@ -67,12 +74,7 @@ impl InnerPage {
 
     /// Gets the length of the encoded page.
     pub(crate) fn encoded_len(&self) -> usize {
-        let keys: usize = self
-            .keys
-            .iter()
-            .map(|key| Self::KEY_OVERHEAD + key.len())
-            .sum();
-        Page::HEADER_LEN + Self::CHILD_LEN * self.children.len() + keys
+        Page::HEADER_LEN + Self::CHILD_LEN * self.children.len() + self.keys_encoded_len
     }
 
     /// Gets the length of each encoded child, with the key before it.
@@ -131,6 +133,7 @@ impl InnerPage {
         debug_assert!(index < self.children.len());
 
         let (keys, children): (Vec<Vec<u8>>, Vec<PageId>) = children.into_iter().unzip();
+        self.keys_encoded_len += Self::sum_keys_len(&keys);
         self.keys.splice(index..index, keys);
         self.children.splice(index + 1..index + 1, children);
     }
@@ -148,7 +151,9 @@ impl InnerPage {
     /// # Panics
     /// - If there is no child after the `index`.
     pub(crate) fn remove(&mut self, index: usize) -> (Vec<u8>, PageId) {
-        (self.keys.remove(index), self.children.remove(index + 1))
+        let key: Vec<u8> = self.keys.remove(index);
+        self.keys_encoded_len -= Self::KEY_OVERHEAD + key.len();
+        (key, self.children.remove(index + 1))
     }
 }
 
@@ -172,15 +177,18 @@ impl InnerPage {
             let keys: Vec<Vec<u8>> = self.keys.split_off(*cut);
             let key: Vec<u8> = self.keys.pop().unwrap_or_default();
             let level: u8 = self.level;
+            let keys_encoded_len: usize = Self::sum_keys_len(&keys);
             pages.push((
                 key,
                 InnerPage {
                     level,
                     keys,
                     children,
+                    keys_encoded_len,
                 },
             ));
         }
+        self.keys_encoded_len = Self::sum_keys_len(&self.keys);
         pages.reverse();
         pages
     }
@@ -192,6 +200,7 @@ impl InnerPage {
     pub(crate) fn merge(&mut self, key: Vec<u8>, right: InnerPage) {
         debug_assert_eq!(self.level, right.level);
 
+        self.keys_encoded_len += Self::KEY_OVERHEAD + key.len() + right.keys_encoded_len;
         self.keys.push(key);
         self.keys.extend(right.keys);
         self.children.extend(right.children);
@@ -231,10 +240,12 @@ impl InnerPage {
             keys.push(Encoding::take_bytes(bytes)?);
             children.push(Self::take_block(bytes)?);
         }
+        let keys_encoded_len: usize = Self::sum_keys_len(&keys);
         let page: Self = Self {
             level,
             keys,
             children: Vec::default(),
+            keys_encoded_len,
         };
         let is_sorted: bool = page.keys.is_sorted_by(|left, right| left < right);
         is_sorted.then_some((page, children))
