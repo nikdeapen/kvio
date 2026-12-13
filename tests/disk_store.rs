@@ -6,8 +6,10 @@ use std::io::ErrorKind;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::task::{Context, Poll, Waker};
-use std::thread;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 
 /// A path for a test's file.
 ///
@@ -44,15 +46,46 @@ impl Drop for TempPath {
     }
 }
 
-/// Runs the `future` to its end on this thread.
+/// Wakes a thread that is parked in [block_on].
+struct ThreadWaker {
+    thread: Thread,
+    woken: AtomicBool,
+}
+
+impl ThreadWaker {
+    /// Parks the thread until the waker is called.
+    fn park(&self) {
+        while !self.woken.swap(false, Ordering::Acquire) {
+            thread::park();
+        }
+    }
+}
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+/// Runs the `future` to its end on this thread, parking until its waker is called.
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
-    let mut context: Context = Context::from_waker(Waker::noop());
+    let thread_waker: Arc<ThreadWaker> = Arc::new(ThreadWaker {
+        thread: thread::current(),
+        woken: AtomicBool::new(false),
+    });
+    let waker: Waker = Waker::from(thread_waker.clone());
+    let mut context: Context = Context::from_waker(&waker);
     loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return output;
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread_waker.park(),
         }
-        thread::yield_now();
     }
 }
 
@@ -292,4 +325,69 @@ fn a_task_that_runs_the_checkpoints_keeps_the_file_short() {
     block_on(store.close()).unwrap();
     let store: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
     assert_eq!(scan_all(&store).len(), 16);
+}
+
+#[test]
+fn background_checkpoints_wake_across_threads() {
+    let temp: TempPath = TempPath::new("background_checkpoints_wake_across_threads");
+    let options: DiskOptions = DiskOptions {
+        checkpoint_log_bytes: 32 * 1024,
+        ..DiskOptions::default()
+    };
+    let store: DiskStore = block_on(DiskStore::create_with(temp.path(), options)).unwrap();
+    let stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let waker_slot: Arc<std::sync::Mutex<Option<Waker>>> = Arc::default();
+    thread::scope(|scope| {
+        let store_ref: &DiskStore = &store;
+        let stop_bg: Arc<AtomicBool> = stop.clone();
+        let waker_bg: Arc<std::sync::Mutex<Option<Waker>>> = waker_slot.clone();
+        scope.spawn(move || {
+            let mut task = pin!(sendable(store_ref.run_checkpoints()));
+            let thread_waker: Arc<ThreadWaker> = Arc::new(ThreadWaker {
+                thread: thread::current(),
+                woken: AtomicBool::new(false),
+            });
+            let waker: Waker = Waker::from(thread_waker.clone());
+            {
+                let mut slot = waker_bg.lock().unwrap();
+                if stop_bg.load(Ordering::Acquire) {
+                    return;
+                }
+                *slot = Some(waker.clone());
+            }
+            let mut context: Context = Context::from_waker(&waker);
+            while !stop_bg.load(Ordering::Acquire) {
+                match task.as_mut().poll(&mut context) {
+                    Poll::Ready(result) => panic!("checkpoints ended unexpectedly: {result:?}"),
+                    Poll::Pending => {
+                        if !stop_bg.load(Ordering::Acquire) {
+                            thread_waker.park();
+                        }
+                    }
+                }
+            }
+        });
+        let workers: Vec<_> = (0..4u8)
+            .map(|worker| {
+                scope.spawn(move || {
+                    for i in 0..60u16 {
+                        let key: [u8; 3] = [worker, (i >> 8) as u8, i as u8];
+                        block_on(store_ref.set(&key, &[worker; 600])).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let mut slot = waker_slot.lock().unwrap();
+        stop.store(true, Ordering::Release);
+        if let Some(waker) = slot.take() {
+            waker.wake();
+        }
+    });
+    assert_eq!(scan_all(&store).len(), 240);
+    block_on(store.close()).unwrap();
+    let store: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
+    assert_eq!(scan_all(&store).len(), 240);
 }
