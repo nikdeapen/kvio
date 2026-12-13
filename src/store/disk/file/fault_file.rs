@@ -38,6 +38,12 @@ struct Faults {
     /// The number of the op that fails, with every one after it.
     failing_from: Option<u64>,
 
+    /// The error returned when `failing_from` triggers, defaulting to [FaultFile::FAILED].
+    fail_error: Option<Error>,
+
+    /// The error returned by reads while set.
+    fail_read: Option<Error>,
+
     /// Whether writes never finish.
     stalling: bool,
 
@@ -143,7 +149,21 @@ impl FaultFile {
 
     /// Makes the write, truncate or sync with the number `op` fail, and every one after it.
     pub(crate) fn fail_from(&self, op: u64) {
-        self.faults().failing_from = Some(op);
+        let mut faults: MutexGuard<Faults> = self.faults();
+        faults.failing_from = Some(op);
+        faults.fail_error = None;
+    }
+
+    /// Makes the write, truncate or sync with the number `op` fail with `error`, and all after.
+    pub(crate) fn fail_with(&self, op: u64, error: Error) {
+        let mut faults: MutexGuard<Faults> = self.faults();
+        faults.failing_from = Some(op);
+        faults.fail_error = Some(error);
+    }
+
+    /// Makes reads fail with `error` while set.
+    pub(crate) fn fail_reads(&self, error: Option<Error>) {
+        self.faults().fail_read = error;
     }
 
     /// Sets whether writes never finish.
@@ -231,7 +251,7 @@ impl FaultFile {
         }
         faults.ops += 1;
         match faults.failing_from {
-            Some(failing) if op >= failing => Err(Self::FAILED),
+            Some(failing) if op >= failing => Err(faults.fail_error.unwrap_or(Self::FAILED)),
             _ => Ok(()),
         }
     }
@@ -249,6 +269,9 @@ impl BlockFile for FaultFile {
             false => Poll::Ready(()),
         };
         future::poll_fn(stall).await;
+        if let Some(error) = self.faults().fail_read {
+            return Err(error);
+        }
         self.shared.file.read(first, buffer).await
     }
 

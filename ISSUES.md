@@ -20,7 +20,3 @@
 - Give `DiskStore::run_checkpoints` a graceful shutdown mechanism.
 - Validate extreme `DiskOptions` values such as `cache_bytes == 0` and `checkpoint_log_bytes == 0`.
 - Revisit the dropped-checkpoint header overwrite assumption in `StoreHeader` before backing `BlockFile` with truly asynchronous I/O.
-
-## Tests
-
-- Add end-to-end tests for future cancellation, long-running snapshot GC reclamation across evictions, multi-block keys across checkpoints, read and `StorageFull` I/O errors, multi-process file locking, and multi-threaded crash simulations.

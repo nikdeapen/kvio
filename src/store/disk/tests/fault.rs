@@ -1,7 +1,10 @@
-use crate::disk::{BlockFile, DiskStore, DiskTransaction, FaultFile, StoreFile, StoreHeader};
+use crate::disk::{
+    BlockFile, DiskOptions, DiskStore, DiskTransaction, FaultFile, StoreFile, StoreHeader,
+};
 use crate::store::suite::{WakeFlag, block_on};
 use crate::transact::{Durability, Transaction};
-use crate::{Direction, Get, KeyValue, Scan, Set, Snapshot, Store};
+use crate::{Direction, Error, Get, Index, KeyValue, Scan, Set, Snapshot, Store};
+use std::io::ErrorKind;
 use std::ops::Bound;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -310,4 +313,85 @@ fn checkpoint_on_a_failed_store_retires_no_blocks() {
         assert_eq!(block_on(store.checkpoint()), Err(FaultFile::FAILED));
     }
     assert_eq!(store.tree().held_blocks().len(), held);
+}
+
+#[test]
+fn cancelled_reads_and_scans_release_holds_and_pins() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = block_on(DiskStore::create_in_with(
+        StoreFile::Fault(file.clone()),
+        DiskOptions::SMALL_CACHE,
+    ))
+    .unwrap();
+    for i in 0..400u32 {
+        assert_eq!(block_on(store.set(&i.to_be_bytes(), &[1; 100])), Ok(()));
+    }
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    let target: [u8; 4] = 0u32.to_be_bytes();
+    let Err(missing) = Index::get(&*store.tree(), &target) else {
+        panic!("expected evicted leaf");
+    };
+    file.stall_reads_at(Some(missing.block));
+    poll_pending(pin!(store.get(&target)));
+    poll_pending(pin!(store.scan(
+        Bound::Unbounded,
+        Bound::Unbounded,
+        Direction::Forward,
+        usize::MAX
+    )));
+    let transaction: DiskTransaction<'_> = store.begin();
+    poll_pending(pin!(transaction.scan(
+        Bound::Unbounded,
+        Bound::Unbounded,
+        Direction::Forward,
+        usize::MAX
+    )));
+    drop(transaction);
+    file.stall_reads_at(None);
+    assert!(!store.tree().is_pinned());
+    assert_eq!(block_on(store.get(&target)), Ok(Some(vec![1; 100])));
+    assert_eq!(block_on(store.set(b"after", b"cancel")), Ok(()));
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+}
+
+#[test]
+fn read_error_fails_only_the_read() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = block_on(DiskStore::create_in_with(
+        StoreFile::Fault(file.clone()),
+        DiskOptions::SMALL_CACHE,
+    ))
+    .unwrap();
+    for i in 0..400u32 {
+        assert_eq!(block_on(store.set(&i.to_be_bytes(), &[2; 100])), Ok(()));
+    }
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    let target: [u8; 4] = 0u32.to_be_bytes();
+    assert!(Index::get(&*store.tree(), &target).is_err());
+    let io_error: Error = Error::Io {
+        kind: ErrorKind::PermissionDenied,
+        os_code: None,
+    };
+    file.fail_reads(Some(io_error));
+    assert_eq!(block_on(store.get(&target)), Err(io_error));
+    file.fail_reads(None);
+    assert_eq!(block_on(store.get(&target)), Ok(Some(vec![2; 100])));
+    assert_eq!(block_on(store.set(b"ok", b"yes")), Ok(()));
+}
+
+#[test]
+fn storage_full_error_keeps_prior_durable_commits() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create(&file);
+    assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+    let full: Error = Error::Io {
+        kind: ErrorKind::StorageFull,
+        os_code: None,
+    };
+    file.fail_with(file.ops(), full);
+    assert_eq!(block_on(store.set(b"b", b"2")), Err(full));
+    assert_eq!(block_on(store.get(b"a")), Ok(Some(b"1".to_vec())));
+    file.fail_from(u64::MAX);
+    drop(store);
+    assert_eq!(entries(&open(&file)), [entry(b"a", b"1")]);
 }

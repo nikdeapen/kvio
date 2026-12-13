@@ -666,3 +666,39 @@ fn crash_after_recycled_log_segments() {
         assert_eq!(entries(&opened), expected, "seed: {seed}");
     }
 }
+
+#[test]
+fn crash_during_concurrent_threads() {
+    for seed in 0..4u64 {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+        file.crash_before(10 + seed * 7, seed + 3);
+        std::thread::scope(|scope| {
+            let store_ref: &DiskStore = &store;
+            for worker in 0..3u8 {
+                scope.spawn(move || {
+                    for round in 0..15u8 {
+                        let key: [u8; 2] = [worker, round];
+                        assert_eq!(block_on(store_ref.set(&key, &[worker; 500])), Ok(()));
+                    }
+                });
+            }
+            scope.spawn(move || {
+                for _ in 0..4 {
+                    assert_eq!(block_on(store_ref.checkpoint()), Ok(()));
+                }
+            });
+        });
+        drop(store);
+        let crashed: MemoryFile = file.take_crashed().unwrap_or_else(|| file.crash(seed + 3));
+        let crashed_file: FaultFile = FaultFile::over(crashed);
+        let opened: DiskStore = open(&crashed_file).unwrap();
+        check_goes_on(
+            opened,
+            &crashed_file,
+            DiskOptions::default(),
+            &format!("concurrent seed: {seed}"),
+        );
+    }
+}

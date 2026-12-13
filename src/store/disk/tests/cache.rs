@@ -1,6 +1,6 @@
 use crate::disk::{
     BlockFile, BlockId, DiskOptions, DiskSnapshot, DiskStore, DiskTransaction, FaultFile,
-    LogReader, StoreFile, StoreHeader,
+    LogReader, StoreFile, StoreHeader, Tree,
 };
 use crate::store::suite::block_on;
 use crate::transact::{Durability, Transaction};
@@ -332,4 +332,66 @@ fn changed_inner_pages_are_written_early() {
     assert_eq!(block_on(store.checkpoint()), Ok(()));
     assert_eq!(block_on(store.close()), Ok(()));
     assert_eq!(all_entries(&open(&file)), model);
+}
+
+#[test]
+fn long_running_snapshot_reclaims_old_values_after_eviction() {
+    let options: DiskOptions = DiskOptions::SMALL_CACHE;
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = create_with(&file, options);
+    let large: Vec<u8> = vec![7; 6_000];
+    for number in 0..80u64 {
+        assert_eq!(block_on(store.set(&key(number), &large)), Ok(()));
+    }
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    let snapshot = store.snapshot();
+    for number in 0..80u64 {
+        assert_eq!(block_on(store.set(&key(number), b"small")), Ok(()));
+    }
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_within(&store, options, "pinned checkpoint");
+    for number in 0..80u64 {
+        assert_eq!(
+            block_on(snapshot.get(&key(number))),
+            Ok(Some(large.clone()))
+        );
+    }
+    let pinned_header: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+    let held_while_pinned: usize = block_on(Tree::read_all(
+        &file,
+        pinned_header.root,
+        pinned_header.sequence,
+    ))
+    .unwrap()
+    .held_blocks()
+    .len();
+    assert!(held_while_pinned >= 160, "held: {held_while_pinned}");
+    let blocks_while_pinned: u64 = block_on(file.blocks()).unwrap();
+    drop(snapshot);
+    // Reload evicted leaves so stale entries queue, then prune and reclaim blocks.
+    let _ = all_entries(&store);
+    assert_eq!(block_on(store.set(b"trigger", b"1")), Ok(()));
+    assert_eq!(block_on(store.checkpoint()), Ok(()));
+    assert_eq!(block_on(store.close()), Ok(()));
+    let after_header: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+    let held_after_gc: usize = block_on(Tree::read_all(
+        &file,
+        after_header.root,
+        after_header.sequence,
+    ))
+    .unwrap()
+    .held_blocks()
+    .len();
+    assert!(
+        held_after_gc < 10,
+        "before: {held_while_pinned}, after: {held_after_gc}"
+    );
+    let blocks_after_gc: u64 = block_on(file.blocks()).unwrap();
+    assert!(
+        blocks_after_gc < blocks_while_pinned,
+        "before: {blocks_while_pinned}, after: {blocks_after_gc}"
+    );
+    let reopened: DiskStore = open(&file);
+    assert_eq!(block_on(reopened.get(&key(0))), Ok(Some(b"small".to_vec())));
+    assert_eq!(block_on(reopened.get(b"trigger")), Ok(Some(b"1".to_vec())));
 }

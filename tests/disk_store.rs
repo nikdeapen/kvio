@@ -391,3 +391,28 @@ fn background_checkpoints_wake_across_threads() {
     let store: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
     assert_eq!(scan_all(&store).len(), 240);
 }
+
+#[test]
+fn child_open_locked_file() {
+    let Ok(path) = std::env::var("KVIO_LOCK_TEST_PATH") else {
+        return;
+    };
+    let result = block_on(DiskStore::open(&path));
+    assert_eq!(result.unwrap_err(), Error::FileInUse);
+}
+
+#[test]
+fn file_lock_blocks_another_process() {
+    let temp: TempPath = TempPath::new("file_lock_blocks_another_process");
+    let store: DiskStore = block_on(DiskStore::create(temp.path())).unwrap();
+    let exe: PathBuf = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(exe)
+        .args(["--exact", "child_open_locked_file", "--nocapture"])
+        .env("KVIO_LOCK_TEST_PATH", temp.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "child process failed: {status}");
+    block_on(store.close()).unwrap();
+    let reopened: DiskStore = block_on(DiskStore::open(temp.path())).unwrap();
+    block_on(reopened.close()).unwrap();
+}

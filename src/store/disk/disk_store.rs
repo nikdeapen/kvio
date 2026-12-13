@@ -1263,6 +1263,32 @@ mod tests {
     }
 
     #[test]
+    fn multi_block_keys_survive_checkpoints_and_reopens() {
+        let path: TempPath = TempPath::new("multi_block_keys_survive_checkpoints_and_reopens");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        let mut key_a: Vec<u8> = vec![b'a'; BlockBuf::BLOCK_SIZE + 512];
+        key_a[0] = b'a';
+        let mut key_b: Vec<u8> = vec![b'b'; BlockBuf::BLOCK_SIZE * 3 + 100];
+        key_b[0] = b'b';
+        let key_c: Vec<u8> = vec![b'c'; BlockBuf::BLOCK_SIZE * 2];
+        assert_eq!(block_on(store.set(&key_a, b"alpha")), Ok(()));
+        assert_eq!(block_on(store.set(&key_b, &[9; 10_000])), Ok(()));
+        assert_eq!(block_on(store.set(&key_c, b"gamma")), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        assert_eq!(block_on(store.set(&key_a, b"alpha-2")), Ok(()));
+        assert_eq!(block_on(store.delete(&key_c)), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        let store: DiskStore = open(&path).unwrap();
+        assert_eq!(block_on(store.get(&key_a)), Ok(Some(b"alpha-2".to_vec())));
+        assert_eq!(block_on(store.get(&key_b)), Ok(Some(vec![9; 10_000])));
+        assert_eq!(block_on(store.get(&key_c)), Ok(None));
+        assert_eq!(
+            entries(&store),
+            vec![entry(&key_a, b"alpha-2"), entry(&key_b, &[9; 10_000])]
+        );
+    }
+
+    #[test]
     fn created_file_guard_removes_file_unless_kept() {
         let path: TempPath = TempPath::new("created_file_guard_removes_file_unless_kept");
         std::fs::write(path.path(), b"1").unwrap();
