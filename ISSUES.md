@@ -24,7 +24,6 @@
 ## Disk Store
 
 - Encode the pages of a checkpoint without holding the tree's read lock for the whole image, since commits wait for it.
-- Fix `LogReader::bytes` comparing the cumulative logical log block offset against the physical file block count, which silently drops durable WAL commits on crash recovery once recycled segments push logical blocks past the file length.
 - Use `File::sync_all` on macOS in `StdFile::sync` so commits and checkpoints issue `F_FULLFSYNC` instead of `fsync`.
 - Move `self.check()?` inside the `self.state()` lock in `Log::append` so deferred commits can't succeed after a fatal log failure.
 - Avoid blocking async executor threads with synchronous `StdFile` syscalls and the `std::thread::yield_now` spin loop in `Log::free`.
@@ -58,5 +57,4 @@
 - Update `durable` before post-commit `checkpoint` and `close` calls in `crash.rs` `run_commits` so crashes during checkpoints still verify prior immediate commits survived.
 - Strengthen `History::check` and `serializability.rs` to check strict serializability intervals, assert commits actually occurred, and cover more operations and bound kinds.
 - Replace the busy-polling `Waker::noop()` executor in `tests/disk_store.rs` and add tests under a real multi-threaded async runtime.
-- Add crash-recovery tests after WAL segment recycling so logical log offsets exceed the physical file block count.
 - Add end-to-end tests for future cancellation, long-running snapshot GC reclamation across evictions, multi-block keys across checkpoints, read and `StorageFull` I/O errors, multi-process file locking, and multi-threaded crash simulations.

@@ -616,3 +616,32 @@ fn crash_while_an_open_writes_pages_early() {
     assert_eq!(entries(&opened), expected);
     check_crashed_opens_with(file.crash(1), options, "early");
 }
+
+#[test]
+fn crash_after_recycled_log_segments() {
+    let file: FaultFile = FaultFile::new();
+    let store: DiskStore = block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+    let filling: Vec<u8> = vec![7; LogSegment::RECORD_BLOCKS as usize * BlockBuf::BLOCK_SIZE / 2];
+    for _ in 0..4 {
+        for _ in 0..3 {
+            assert_eq!(block_on(store.set(b"k", &filling)), Ok(()));
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+    }
+    let blocks: u64 = block_on(file.blocks()).unwrap();
+    assert!(
+        store.latest().log.block > blocks,
+        "log block: {}, file blocks: {blocks}",
+        store.latest().log.block
+    );
+    assert_eq!(block_on(store.set(b"after", b"durable")), Ok(()));
+    let expected: Vec<KeyValue> = entries(&store);
+    let sequence: u64 = store.sequence();
+    drop(store);
+    for seed in [0, 1, 2] {
+        let crashed: FaultFile = FaultFile::over(file.crash(seed));
+        let opened: DiskStore = open(&crashed).unwrap();
+        assert_eq!(opened.sequence(), sequence, "seed: {seed}");
+        assert_eq!(entries(&opened), expected, "seed: {seed}");
+    }
+}

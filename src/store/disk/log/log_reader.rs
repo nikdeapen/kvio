@@ -145,16 +145,21 @@ impl<F: BlockFile> LogReader<'_, F> {
 
     /// Gets the `len` bytes from the offset on, or `None` if the log's blocks end first.
     async fn bytes(&mut self, len: u64) -> Result<Option<&[u8]>, Error> {
+        let first: u64 = self.offset / Self::BLOCK_SIZE;
         let end: Option<u64> = self.offset.checked_add(len);
-        let Some(end) = end.filter(|end| end.div_ceil(Self::BLOCK_SIZE) <= self.blocks) else {
+        let Some(end) = end.filter(|end| end.div_ceil(Self::BLOCK_SIZE) - first <= self.blocks)
+        else {
             return Ok(None);
         };
-        self.discard_before(self.offset / Self::BLOCK_SIZE);
+        let Ok(len) = usize::try_from(len) else {
+            return Ok(None);
+        };
+        self.discard_before(first);
         if !self.read_to(end.div_ceil(Self::BLOCK_SIZE)).await? {
             return Ok(None);
         }
         let start: usize = (self.offset - self.start * Self::BLOCK_SIZE) as usize;
-        Ok(Some(&self.bytes[start..start + len as usize]))
+        Ok(Some(&self.bytes[start..start + len]))
     }
 
     /// Discards the bytes of the blocks before the `block`.
@@ -551,6 +556,25 @@ mod tests {
         assert_eq!(read, ((1..=9).collect(), blocks(&[0, 256])));
         let segments: Vec<BlockId> = segments_from(&bytes, position(0, 0, 0));
         assert_eq!(segments, blocks(&[0, 256, 512, 768]));
+    }
+
+    #[test]
+    fn next_record_after_recycled_segments() {
+        let number: u64 = 10;
+        let start_block: u64 = number * LogSegment::RECORD_BLOCKS;
+        let segment: LogSegment = LogSegment {
+            salt: SALT,
+            number,
+            next: BlockId::new(LogSegment::BLOCKS),
+        };
+        let mut bytes: Vec<u8> = segment.to_block().as_bytes().to_vec();
+        bytes.extend_from_slice(&flush(&[small(1001), small(1002)]));
+        let start: LogPosition = position(0, start_block, 1000);
+        assert!(start_block > (bytes.len() / BLOCK) as u64);
+        assert_eq!(
+            read_from(&bytes, start),
+            (vec![1001, 1002], blocks(&[0, LogSegment::BLOCKS]))
+        );
     }
 
     #[test]
