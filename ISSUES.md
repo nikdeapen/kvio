@@ -4,5 +4,4 @@
 
 - Encode the pages of a checkpoint without holding the tree's read lock for the whole image, since commits wait for it.
 - Avoid blocking async executor threads with synchronous `StdFile` syscalls and the `std::thread::yield_now` spin loop in `Log::free`.
-- Distinguish mid-log corruption from normal end-of-log during recovery, and frame flushes so block-boundary zero padding doesn't trigger spurious multi-MiB reads.
 - Revisit the dropped-checkpoint header overwrite assumption in `StoreHeader` before backing `BlockFile` with truly asynchronous I/O.

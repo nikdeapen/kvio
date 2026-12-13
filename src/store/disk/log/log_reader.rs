@@ -1,15 +1,27 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId, LogPosition, LogRecord, LogSegment};
+use std::collections::VecDeque;
+
+/// Result of attempting to read a single framed flush at a block offset.
+enum FlushRead {
+    /// No block exists at the offset because the file or segment chain ended.
+    Eof,
+
+    /// The block exists, yet does not start a valid flush frame with a matching payload checksum.
+    Invalid,
+
+    /// A valid flush frame with its decoded records and the block-aligned offset after it.
+    Valid(Vec<LogRecord>, u64),
+}
 
 /// Reads the records of a [Log](crate::disk::Log) from its file, in order.
 ///
 /// # Note
 /// - The blocks of records of the log's segments follow each other, as if they were in a row.
-/// - A flush starts at a block. Its records follow each other, then zeros pad its last block.
-/// - An invalid record ends its block. The log goes on at the next block if it starts a record.
-/// - A record that isn't the next in the sequence, or isn't of the log's salt, is invalid.
-/// - The log ends at an invalid record at the start of a block.
-/// - It also ends at a segment without a whole header, or past the end of the file.
+/// - Each flush starts at a block with a checksummed header, followed by its records and padding.
+/// - A corrupt or missing block followed by a valid later flush of this log returns [Error::Corrupt].
+/// - An invalid flush at the tail with no valid later flush ends the log cleanly.
+/// - The log also ends at a segment without a whole header, or past the end of the file.
 pub(crate) struct LogReader<'a, F: BlockFile> {
     file: &'a F,
     salt: u64,
@@ -29,11 +41,17 @@ pub(crate) struct LogReader<'a, F: BlockFile> {
     /// The block of records of the first of the `bytes`, counted over the log's segments.
     start: u64,
 
-    /// The byte offset of the next record, counted over the log's blocks of records.
+    /// The block-aligned byte offset of the next flush, counted over the log's blocks of records.
     offset: u64,
 
-    /// The sequence number of the last record read.
+    /// The sequence number of the last record decoded from a flush.
     sequence: u64,
+
+    /// Records already decoded from the current flush frame and waiting to be returned.
+    buffered: VecDeque<LogRecord>,
+
+    /// Whether the reader already reached a clean end of the log.
+    done: bool,
 }
 
 impl<F: BlockFile> LogReader<'_, F> {
@@ -61,6 +79,8 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
             start: start.block,
             offset: start.block * Self::BLOCK_SIZE,
             sequence: start.sequence,
+            buffered: VecDeque::default(),
+            done: false,
         })
     }
 }
@@ -102,51 +122,103 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
 impl<F: BlockFile> LogReader<'_, F> {
     //! Records
 
-    /// Reads the next record, or gives `None` at the end of the log.
+    /// Reads the next record, or gives `None` at a clean end of the log.
+    ///
+    /// # Errors
+    /// - [Error::Corrupt] if mid-log corruption or a sequence gap is detected.
+    /// - An I/O error if reading the file fails.
     pub(crate) async fn next_record(&mut self) -> Result<Option<LogRecord>, Error> {
-        loop {
-            if let Some(record) = self.record().await? {
-                return Ok(Some(record));
-            }
-            if self.offset.is_multiple_of(Self::BLOCK_SIZE) {
-                return Ok(None);
-            }
-            self.offset = self.offset.next_multiple_of(Self::BLOCK_SIZE);
+        if let Some(record) = self.buffered.pop_front() {
+            return Ok(Some(record));
         }
-    }
-
-    /// Reads the record at the offset, if it is valid.
-    async fn record(&mut self) -> Result<Option<LogRecord>, Error> {
-        let header: Option<&[u8]> = self.bytes(LogRecord::HEADER_LEN as u64).await?;
-        let Some(len) = header.and_then(LogRecord::record_len) else {
+        if self.done {
             return Ok(None);
-        };
-        let salt: u64 = self.salt;
-        let bytes: Option<&[u8]> = self.bytes(len).await?;
-        let record: Option<LogRecord> = bytes.and_then(|bytes| LogRecord::decode(bytes, salt));
-        match record {
-            Some(record) if record.sequence() == self.sequence + 1 => {
-                self.add_record(len);
-                Ok(Some(record))
+        }
+        debug_assert!(self.offset.is_multiple_of(Self::BLOCK_SIZE));
+
+        match self.read_flush_at(self.offset).await? {
+            FlushRead::Eof => {
+                self.done = true;
+                Ok(None)
             }
-            _ => Ok(None),
+            FlushRead::Valid(records, next_offset) => {
+                let first_seq: u64 = records[0].sequence();
+                if first_seq == self.sequence + 1 {
+                    self.offset = next_offset;
+                    self.sequence += records.len() as u64;
+                    self.buffered.extend(records);
+                    return Ok(self.buffered.pop_front());
+                }
+                if first_seq > self.sequence + 1 {
+                    return Err(Error::Corrupt);
+                }
+                self.check_tail_for_corruption().await?;
+                self.done = true;
+                Ok(None)
+            }
+            FlushRead::Invalid => {
+                self.check_tail_for_corruption().await?;
+                self.done = true;
+                Ok(None)
+            }
         }
     }
 
-    /// Moves past the record of the `len` at the offset.
-    fn add_record(&mut self, len: u64) {
-        self.offset += len;
-        self.sequence += 1;
+    /// Reads and validates the framed flush starting at the block-aligned `offset`.
+    async fn read_flush_at(&mut self, offset: u64) -> Result<FlushRead, Error> {
+        let salt: u64 = self.salt;
+        let Some(header) = self
+            .bytes_at(offset, LogRecord::FLUSH_HEADER_LEN as u64)
+            .await?
+        else {
+            return Ok(FlushRead::Eof);
+        };
+        let Some((payload_len, payload_checksum)) = LogRecord::decode_flush_header(header, salt)
+        else {
+            return Ok(FlushRead::Invalid);
+        };
+        let total: u64 = LogRecord::FLUSH_HEADER_LEN as u64 + payload_len;
+        let Some(frame) = self.bytes_at(offset, total).await? else {
+            return Ok(FlushRead::Invalid);
+        };
+        let payload: &[u8] = &frame[LogRecord::FLUSH_HEADER_LEN..];
+        let Some(records) = LogRecord::decode_flush_payload(payload, salt, payload_checksum)?
+        else {
+            return Ok(FlushRead::Invalid);
+        };
+        let next_offset: u64 = (offset + total).next_multiple_of(Self::BLOCK_SIZE);
+        Ok(FlushRead::Valid(records, next_offset))
+    }
+
+    /// Scans remaining reachable log blocks after `self.offset` for any valid later flush.
+    ///
+    /// # Note
+    /// - Because each flush syncs before the next begins, a valid flush with `sequence > self.sequence`
+    ///   after an invalid or stale block can only arise from mid-log corruption.
+    async fn check_tail_for_corruption(&mut self) -> Result<(), Error> {
+        let mut scan: u64 = self.offset + Self::BLOCK_SIZE;
+        loop {
+            match self.read_flush_at(scan).await? {
+                FlushRead::Eof => return Ok(()),
+                FlushRead::Invalid => scan += Self::BLOCK_SIZE,
+                FlushRead::Valid(records, next_offset) => {
+                    if records[0].sequence() > self.sequence {
+                        return Err(Error::Corrupt);
+                    }
+                    scan = next_offset;
+                }
+            }
+        }
     }
 }
 
 impl<F: BlockFile> LogReader<'_, F> {
     //! Bytes
 
-    /// Gets the `len` bytes from the offset on, or `None` if the log's blocks end first.
-    async fn bytes(&mut self, len: u64) -> Result<Option<&[u8]>, Error> {
-        let first: u64 = self.offset / Self::BLOCK_SIZE;
-        let end: Option<u64> = self.offset.checked_add(len);
+    /// Gets the `len` bytes from the `offset` on, or `None` if the log's blocks end first.
+    async fn bytes_at(&mut self, offset: u64, len: u64) -> Result<Option<&[u8]>, Error> {
+        let first: u64 = offset / Self::BLOCK_SIZE;
+        let end: Option<u64> = offset.checked_add(len);
         let Some(end) = end.filter(|end| end.div_ceil(Self::BLOCK_SIZE) - first <= self.blocks)
         else {
             return Ok(None);
@@ -158,7 +230,7 @@ impl<F: BlockFile> LogReader<'_, F> {
         if !self.read_to(end.div_ceil(Self::BLOCK_SIZE)).await? {
             return Ok(None);
         }
-        let start: usize = (self.offset - self.start * Self::BLOCK_SIZE) as usize;
+        let start: usize = (offset - self.start * Self::BLOCK_SIZE) as usize;
         Ok(Some(&self.bytes[start..start + len]))
     }
 
@@ -277,17 +349,29 @@ mod tests {
         record(sequence, b"value")
     }
 
-    /// Makes a flush of the `records`, padded to whole blocks with zeros.
-    fn flush(records: &[Vec<u8>]) -> Vec<u8> {
-        let mut flush: Vec<u8> = records.concat();
-        flush.resize(flush.len().next_multiple_of(BLOCK), 0);
+    /// Makes a framed flush of the `records` with the `salt`, padded to whole blocks with zeros.
+    fn flush_salted(salt: u64, records: &[Vec<u8>]) -> Vec<u8> {
+        let payload: Vec<u8> = records.concat();
+        let mut flush: Vec<u8> = Vec::default();
+        LogRecord::encode_flush(&mut flush, salt, &payload);
         flush
+    }
+
+    /// Makes a framed flush of the `records`, padded to whole blocks with zeros.
+    fn flush(records: &[Vec<u8>]) -> Vec<u8> {
+        flush_salted(SALT, records)
     }
 
     /// Makes the `record` with its last byte changed.
     fn corrupt(mut record: Vec<u8>) -> Vec<u8> {
         *record.last_mut().unwrap() ^= 1;
         record
+    }
+
+    /// Flips a byte inside a framed flush's payload, invalidating its payload checksum.
+    fn corrupt_flush(mut flush: Vec<u8>) -> Vec<u8> {
+        flush[LogRecord::FLUSH_HEADER_LEN] ^= 1;
+        flush
     }
 
     /// Makes a file with a log of the blocks of `records`, from the `first` block on.
@@ -333,30 +417,40 @@ mod tests {
     }
 
     /// Reads the log of the file with the `bytes`, from the `start` on.
-    ///
-    /// # Note
-    /// - It gives the sequence numbers of the records read, and the segments found.
-    fn read_from(bytes: &[u8], start: LogPosition) -> (Vec<u64>, Vec<BlockId>) {
+    fn try_read_from(bytes: &[u8], start: LogPosition) -> Result<(Vec<u64>, Vec<BlockId>), Error> {
         let path: TempPath = TempPath::new("read");
         std::fs::write(path.path(), bytes).unwrap();
         let file: StdFile = StdFile::open(path.path()).unwrap();
         let reader = LogReader::new(&file, start, SALT);
-        let mut reader: LogReader<StdFile> = block_on(reader).unwrap();
+        let mut reader: LogReader<StdFile> = block_on(reader)?;
         let mut sequences: Vec<u64> = Vec::default();
-        while let Some(record) = block_on(reader.next_record()).unwrap() {
+        while let Some(record) = block_on(reader.next_record())? {
             sequences.push(record.sequence());
         }
-        (sequences, reader.into_segments())
+        Ok((sequences, reader.into_segments()))
+    }
+
+    /// Reads the log of the file with the `bytes`, from the `start` on.
+    ///
+    /// # Note
+    /// - It gives the sequence numbers of the records read, and the segments found.
+    fn read_from(bytes: &[u8], start: LogPosition) -> (Vec<u64>, Vec<BlockId>) {
+        try_read_from(bytes, start).unwrap()
+    }
+
+    /// Reads the log of the blocks of `records`, after the `sequence`.
+    fn try_read_after(records: &[u8], sequence: u64) -> Result<Vec<u64>, Error> {
+        try_read_from(&log_file(0, records), position(0, 0, sequence)).map(|(seqs, _)| seqs)
     }
 
     /// Reads the log of the blocks of `records`, after the `sequence`.
     fn read_after(records: &[u8], sequence: u64) -> Vec<u64> {
-        read_file(&log_file(0, records), 0, sequence).0
+        try_read_after(records, sequence).unwrap()
     }
 
     /// Reads the log of the blocks of `records`.
-    fn read(records: &[u8]) -> Vec<u64> {
-        read_after(records, 0)
+    fn try_read(records: &[u8]) -> Result<Vec<u64>, Error> {
+        try_read_after(records, 0)
     }
 
     /// Gets the blocks with the `indexes`.
@@ -367,7 +461,7 @@ mod tests {
     #[test]
     fn next_record() {
         let large: Vec<u8> = record(2, &[7; 3 * BLOCK]);
-        let test_cases: &[(&str, Vec<u8>, &[u64])] = &[
+        let ok_cases: &[(&str, Vec<u8>, &[u64])] = &[
             ("no blocks", Vec::default(), &[]),
             ("zeros", vec![0; BLOCK], &[]),
             ("one flush", flush(&[small(1), small(2)]), &[1, 2]),
@@ -383,7 +477,11 @@ mod tests {
             ),
             (
                 "cut short",
-                flush(&[small(1), large.clone()])[..2 * BLOCK].to_vec(),
+                [
+                    flush(&[small(1)]),
+                    flush(std::slice::from_ref(&large))[..BLOCK].to_vec(),
+                ]
+                .concat(),
                 &[1],
             ),
             (
@@ -392,23 +490,12 @@ mod tests {
                 &[1],
             ),
             (
-                "a bad checksum",
-                flush(&[small(1), corrupt(small(2)), small(3)]),
-                &[1],
-            ),
-            (
-                "a bad checksum at the start",
-                [flush(&[corrupt(small(1))]), flush(&[small(1)])].concat(),
-                &[],
-            ),
-            (
-                "a gap",
-                [flush(&[small(1)]), flush(&[small(3)])].concat(),
-                &[1],
-            ),
-            (
                 "another salt",
-                [flush(&[small(1)]), flush(&[salted(SALT + 1, 2, b"value")])].concat(),
+                [
+                    flush(&[small(1)]),
+                    flush_salted(SALT + 1, &[salted(SALT + 1, 2, b"value")]),
+                ]
+                .concat(),
                 &[1],
             ),
             (
@@ -417,27 +504,40 @@ mod tests {
                 &[1],
             ),
             (
-                "a zero block",
-                [flush(&[small(1)]), vec![0; BLOCK], flush(&[small(2)])].concat(),
-                &[1],
-            ),
-            (
-                "an invalid record ends its block",
-                [flush(&[small(1), small(5)]), flush(&[small(2)])].concat(),
-                &[1, 2],
-            ),
-            (
-                "a torn flush",
+                "a torn tail flush",
                 [
                     flush(&[small(1)]),
-                    flush(&[corrupt(large.clone()), small(3)]),
+                    corrupt_flush(flush(&[large.clone(), small(3)])),
                 ]
                 .concat(),
                 &[1],
             ),
         ];
-        for (name, bytes, sequences) in test_cases {
-            assert_eq!(read(bytes), *sequences, "case: {name}");
+        for (name, bytes, sequences) in ok_cases {
+            assert_eq!(try_read(bytes), Ok(sequences.to_vec()), "case: {name}");
+        }
+
+        let corrupt_cases: &[(&str, Vec<u8>)] = &[
+            (
+                "a corrupt record inside a checksum-valid flush",
+                flush(&[small(1), corrupt(small(2)), small(3)]),
+            ),
+            (
+                "a bad checksum before a valid later flush",
+                [corrupt_flush(flush(&[small(1)])), flush(&[small(2)])].concat(),
+            ),
+            ("a gap", [flush(&[small(1)]), flush(&[small(3)])].concat()),
+            (
+                "a zero block before a valid later flush",
+                [flush(&[small(1)]), vec![0; BLOCK], flush(&[small(2)])].concat(),
+            ),
+            (
+                "a sequence gap inside a flush",
+                flush(&[small(1), small(3)]),
+            ),
+        ];
+        for (name, bytes) in corrupt_cases {
+            assert_eq!(try_read(bytes), Err(Error::Corrupt), "case: {name}");
         }
     }
 
@@ -446,6 +546,7 @@ mod tests {
         let records: Vec<u8> = flush(&[small(5), small(6)]);
         assert_eq!(read_after(&records, 4), [5, 6]);
         assert_eq!(read_after(&records, 5), Vec::<u64>::default());
+        assert_eq!(try_read_after(&records, 3), Err(Error::Corrupt));
     }
 
     #[test]
@@ -476,7 +577,6 @@ mod tests {
         let test_cases: &[(LogPosition, Range<u64>, &[u64])] = &[
             (position(256, 255, 255), 256..301, &[256, 512]),
             (position(256, 260, 260), 261..301, &[256, 512]),
-            (position(256, 260, 259), 0..0, &[256, 512]),
             (position(0, 255, 255), 0..0, &[0]),
             (position(256, 300, 300), 0..0, &[256, 512]),
         ];
@@ -485,6 +585,10 @@ mod tests {
                 (sequences.clone().collect(), blocks(segments));
             assert_eq!(read_from(&bytes, *start), expected, "start: {start:?}");
         }
+        assert_eq!(
+            try_read_from(&bytes, position(256, 260, 259)),
+            Err(Error::Corrupt)
+        );
     }
 
     #[test]
@@ -550,12 +654,46 @@ mod tests {
     #[test]
     fn read_segments_goes_on_past_a_record_that_isnt_whole() {
         let mut records: Vec<Vec<u8>> = small_flushes(1..601);
-        records[9] = flush(&[corrupt(small(10))]);
+        records[9] = corrupt_flush(flush(&[small(10)]));
         let bytes: Vec<u8> = log_file(0, &records.concat());
-        let read: (Vec<u64>, Vec<BlockId>) = read_file(&bytes, 0, 0);
-        assert_eq!(read, ((1..=9).collect(), blocks(&[0, 256])));
+        assert_eq!(
+            try_read_from(&bytes, position(0, 0, 0)),
+            Err(Error::Corrupt)
+        );
         let segments: Vec<BlockId> = segments_from(&bytes, position(0, 0, 0));
         assert_eq!(segments, blocks(&[0, 256, 512, 768]));
+    }
+
+    #[test]
+    fn block_boundary_padding_does_not_trigger_spurious_reads() {
+        use crate::disk::{FaultFile, MemoryFile};
+
+        // Leave 4 zero padding bytes at the end of block 0, followed by a large log.
+        let near_block: Vec<u8> = record(1, &vec![1; BLOCK - 54 - LogRecord::FLUSH_HEADER_LEN - 4]);
+        let mut flushes: Vec<Vec<u8>> = vec![flush(&[near_block])];
+        for seq in 2..=600 {
+            flushes.push(flush(&[small(seq)]));
+        }
+        let raw: Vec<u8> = log_file(0, &flushes.concat());
+        let mem: MemoryFile = MemoryFile::new();
+        let blocks: usize = raw.len() / BLOCK;
+        let mut buf: BlockBuf = BlockBuf::new(blocks);
+        buf.as_bytes_mut().copy_from_slice(&raw);
+        block_on(mem.write(BlockId::new(0), buf)).unwrap();
+        block_on(mem.sync()).unwrap();
+        let file: FaultFile = FaultFile::over(mem);
+        let mut reader: LogReader<FaultFile> =
+            block_on(LogReader::new(&file, position(0, 0, 0), SALT)).unwrap();
+        assert_eq!(
+            block_on(reader.next_record()).unwrap().unwrap().sequence(),
+            1
+        );
+        assert_eq!(
+            block_on(reader.next_record()).unwrap().unwrap().sequence(),
+            2
+        );
+        // Only the first segment header and first chunk should have been read.
+        assert_eq!(file.take_reads().len(), 2);
     }
 
     #[test]

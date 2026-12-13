@@ -14,7 +14,7 @@ const COMMITS: u64 = 24;
 const SEEDS: Range<u64> = 0..12;
 
 /// The value length at which the record of a commit that only sets a one-byte key fills a block.
-const BLOCK_VALUE: usize = BlockBuf::BLOCK_SIZE - 54;
+const BLOCK_VALUE: usize = BlockBuf::BLOCK_SIZE - 54 - LogRecord::FLUSH_HEADER_LEN;
 
 /// The bytes of records of a log segment.
 const SEGMENT_LEN: usize = LogSegment::RECORD_BLOCKS as usize * BlockBuf::BLOCK_SIZE;
@@ -29,7 +29,7 @@ const SEGMENT_LEN: usize = LogSegment::RECORD_BLOCKS as usize * BlockBuf::BLOCK_
 const ACROSS_SEGMENTS: [(usize, Durability); 6] = [
     (0, Durability::Immediate),
     (
-        SEGMENT_LEN - BlockBuf::BLOCK_SIZE - 54,
+        SEGMENT_LEN - BlockBuf::BLOCK_SIZE - 54 - LogRecord::FLUSH_HEADER_LEN,
         Durability::Immediate,
     ),
     (0, Durability::Immediate),
@@ -498,9 +498,14 @@ fn across_segments_starts_and_crosses_segments() {
         assert!(segment.is_some(), "number: {number}");
     }
     let records: BlockBuf = read(first + LogSegment::BLOCKS + 1);
-    let len: u64 = LogRecord::record_len(records.as_bytes()).unwrap();
-    let record: LogRecord = LogRecord::decode(&records.as_bytes()[..len as usize], salt).unwrap();
-    assert_eq!(record.sequence(), 3);
+    let (payload_len, checksum): (u64, u32) =
+        LogRecord::decode_flush_header(records.as_bytes(), salt).unwrap();
+    let payload: &[u8] = &records.as_bytes()
+        [LogRecord::FLUSH_HEADER_LEN..LogRecord::FLUSH_HEADER_LEN + payload_len as usize];
+    let decoded: Vec<LogRecord> = LogRecord::decode_flush_payload(payload, salt, checksum)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded[0].sequence(), 3);
 }
 
 /// Makes a file whose store has free blocks in many runs, so that its map takes a few blocks.

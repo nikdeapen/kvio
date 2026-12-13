@@ -1138,22 +1138,38 @@ mod tests {
         let file: FaultFile = FaultFile::new();
         let store: DiskStore =
             block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
-        let first: DiskTransaction<'_> = store.begin();
-        assert_eq!(block_on(first.set(b"a", b"1")), Ok(()));
-        assert!(block_on(first.commit_with_durability(Durability::Deferred)).is_ok());
+        assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
         let mut keys: KeyWrites = KeyWrites::default();
         keys.insert(b"a".to_vec(), Some(b"fake".to_vec()));
+        let mut fake_record: Vec<u8> = Vec::default();
+        LogRecord::encode(&mut fake_record, 0, 2, &[], &keys);
         let mut fake: Vec<u8> = Vec::default();
-        LogRecord::encode(&mut fake, 0, 2, &[], &keys);
-        let value: Vec<u8> = [vec![1; BlockBuf::BLOCK_SIZE - 55 - 54], fake].concat();
+        LogRecord::encode_flush(&mut fake, 0, &fake_record);
+        let pad: usize = BlockBuf::BLOCK_SIZE - LogRecord::FLUSH_HEADER_LEN - 54;
+        let value: Vec<u8> = [vec![1; pad], fake].concat();
         assert_eq!(block_on(store.set(b"v", &value)), Ok(()));
-        tear(&file, store.records(), 55 + 54);
+        tear(&file, BlockId::new(store.records().index() + 1), 100);
         drop(store);
         let store: DiskStore = block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap();
         assert_eq!(
             (store.sequence(), entries(&store)),
             (1, vec![entry(b"a", b"1")])
         );
+    }
+
+    #[test]
+    fn open_fails_on_mid_log_corruption() {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+        assert_eq!(block_on(store.set(b"a", b"1")), Ok(()));
+        assert_eq!(block_on(store.set(b"b", b"2")), Ok(()));
+        assert_eq!(block_on(store.set(b"c", b"3")), Ok(()));
+        let middle: BlockId = BlockId::new(store.records().index() + 1);
+        drop(store);
+        tear(&file, middle, 30);
+        let broken = block_on(DiskStore::open_in(StoreFile::Fault(file)));
+        assert_eq!(broken.unwrap_err(), Error::Corrupt);
     }
 
     #[test]

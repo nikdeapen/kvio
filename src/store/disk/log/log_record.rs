@@ -1,4 +1,4 @@
-use crate::disk::Encoding;
+use crate::disk::{BlockBuf, Encoding};
 use crate::{Error, KeyRange, KeyWrites};
 use std::ops::Bound;
 
@@ -22,6 +22,9 @@ impl LogRecord {
 
     /// The bytes before a record's body.
     pub(crate) const HEADER_LEN: usize = 12;
+
+    /// The bytes in a flush frame header before its records.
+    pub(crate) const FLUSH_HEADER_LEN: usize = 16;
 
     /// The tag of a bound with no key.
     const UNBOUNDED: u8 = 0;
@@ -93,6 +96,95 @@ impl LogRecord {
     /// Computes the checksum of the `body` of a record of the log with the `salt`.
     fn checksum(salt: u64, body: &[u8]) -> u32 {
         crc32c::crc32c_append(crc32c::crc32c(&salt.to_le_bytes()), body)
+    }
+
+    /// Computes the checksum of a flush frame header for the log with the `salt`.
+    fn flush_header_checksum(salt: u64, payload_len: u64, payload_checksum: u32) -> u32 {
+        let mut data: [u8; 20] = [0; 20];
+        data[..8].copy_from_slice(&salt.to_le_bytes());
+        data[8..16].copy_from_slice(&payload_len.to_le_bytes());
+        data[16..20].copy_from_slice(&payload_checksum.to_le_bytes());
+        crc32c::crc32c(&data)
+    }
+
+    /// Appends a block-aligned flush frame holding the encoded `payload` records to the `buffer`.
+    ///
+    /// # Panics
+    /// - If the `payload` is empty.
+    pub(crate) fn encode_flush(buffer: &mut Vec<u8>, salt: u64, payload: &[u8]) {
+        debug_assert!(!payload.is_empty());
+
+        let payload_len: u64 = payload.len() as u64;
+        let payload_checksum: u32 = Self::checksum(salt, payload);
+        let header_checksum: u32 = Self::flush_header_checksum(salt, payload_len, payload_checksum);
+        let start: usize = buffer.len();
+        buffer.extend_from_slice(&header_checksum.to_le_bytes());
+        buffer.extend_from_slice(&payload_len.to_le_bytes());
+        buffer.extend_from_slice(&payload_checksum.to_le_bytes());
+        buffer.extend_from_slice(payload);
+        let total: usize = (buffer.len() - start).next_multiple_of(BlockBuf::BLOCK_SIZE);
+        buffer.resize(start + total, 0);
+    }
+
+    /// Decodes a flush frame header of the log with the `salt`.
+    ///
+    /// # Note
+    /// - Returns the payload byte length and payload checksum if the header is valid.
+    pub(crate) fn decode_flush_header(bytes: &[u8], salt: u64) -> Option<(u64, u32)> {
+        if bytes.len() < Self::FLUSH_HEADER_LEN {
+            return None;
+        }
+        let header_checksum: u32 = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+        let payload_len: u64 = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
+        let payload_checksum: u32 = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        if payload_len == 0
+            || payload_len
+                .checked_add(Self::FLUSH_HEADER_LEN as u64)
+                .is_none()
+        {
+            return None;
+        }
+        let expected: u32 = Self::flush_header_checksum(salt, payload_len, payload_checksum);
+        (header_checksum == expected).then_some((payload_len, payload_checksum))
+    }
+
+    /// Decodes all records from a flush `payload` with the `salt` and expected `payload_checksum`.
+    ///
+    /// # Note
+    /// - Returns `Ok(None)` if the payload checksum does not match, indicating a torn or bad flush.
+    ///
+    /// # Errors
+    /// - [Error::Corrupt] if the checksum matches yet the records inside are malformed or out of order.
+    pub(crate) fn decode_flush_payload(
+        payload: &[u8],
+        salt: u64,
+        payload_checksum: u32,
+    ) -> Result<Option<Vec<Self>>, Error> {
+        if Self::checksum(salt, payload) != payload_checksum {
+            return Ok(None);
+        }
+        let mut records: Vec<Self> = Vec::default();
+        let mut rest: &[u8] = payload;
+        while !rest.is_empty() {
+            let len: u64 = Self::record_len(rest).ok_or(Error::Corrupt)?;
+            let len: usize = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+            if len > rest.len() {
+                return Err(Error::Corrupt);
+            }
+            let (raw, tail): (&[u8], &[u8]) = rest.split_at(len);
+            let record: Self = Self::decode(raw, salt).ok_or(Error::Corrupt)?;
+            if let Some(prev) = records.last()
+                && record.sequence() != prev.sequence() + 1
+            {
+                return Err(Error::Corrupt);
+            }
+            records.push(record);
+            rest = tail;
+        }
+        if records.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(records))
     }
 
     /// Appends the body of a record to the `buffer`.

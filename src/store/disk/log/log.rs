@@ -43,8 +43,14 @@ pub(crate) struct Log<F: BlockFile> {
 /// The records of a [Log] that aren't durable yet, its segments, and its flushes.
 #[derive(Debug)]
 struct LogState {
-    /// The records after the durable ones.
-    pending: Vec<u8>,
+    /// The block-aligned flush frame currently being written, or left from a dropped flush.
+    framed: Vec<u8>,
+
+    /// The sequence number of the last record in `framed`.
+    framed_sequence: u64,
+
+    /// The newly appended records that are yet to be framed into a flush.
+    unframed: Vec<u8>,
 
     /// The sequence number of the last record appended.
     appended: u64,
@@ -98,21 +104,15 @@ enum Turn<'a, F: BlockFile> {
 /// - Dropping it lets another task flush, even if its flush didn't end.
 struct Flush<'a, F: BlockFile> {
     log: &'a Log<F>,
-
-    /// The number of pending bytes that its writes have, or zero once they end.
-    writing: usize,
 }
 
 /// The records that a flush writes.
 #[derive(Copy, Clone, Debug)]
 struct Batch {
-    /// The number of blocks of the records.
+    /// The number of blocks of the flush frame.
     blocks: u64,
 
-    /// The bytes of the records.
-    len: usize,
-
-    /// The sequence number of the last record.
+    /// The sequence number of the last record in the flush frame.
     sequence: u64,
 }
 
@@ -139,7 +139,9 @@ impl<F: BlockFile> Log<F> {
         sequence: u64,
     ) -> Self {
         let state: LogState = LogState {
-            pending: Vec::default(),
+            framed: Vec::default(),
+            framed_sequence: sequence,
+            unframed: Vec::default(),
             appended: sequence,
             durable: sequence,
             end: 0,
@@ -233,7 +235,7 @@ impl<F: BlockFile> Log<F> {
         self.check()?;
         debug_assert_eq!(sequence, state.appended + 1);
 
-        LogRecord::encode(&mut state.pending, self.salt, sequence, ranges, keys);
+        LogRecord::encode(&mut state.unframed, self.salt, sequence, ranges, keys);
         state.appended = sequence;
         let grown: Waiters = state.take_grown();
         drop(state);
@@ -288,10 +290,7 @@ impl<F: BlockFile> Log<F> {
             self.check()?;
             if !state.flushing {
                 state.flushing = true;
-                let flush: Flush<'_, F> = Flush {
-                    log: self,
-                    writing: 0,
-                };
+                let flush: Flush<'_, F> = Flush { log: self };
                 return Poll::Ready(Ok(Turn::Flush(flush)));
             }
             state.waiters.add_waker(context.waker());
@@ -324,7 +323,7 @@ impl<F: BlockFile> Log<F> {
             grown.wake_all();
             return self.check();
         }
-        state.pending.drain(..batch.len);
+        state.framed.clear();
         state.end += batch.blocks;
         state.durable = batch.sequence;
         let grown: Waiters = state.take_grown();
@@ -489,28 +488,25 @@ impl<F: BlockFile> Flush<'_, F> {
     ///
     /// # Errors
     /// - The error that failed the log.
-    async fn run(mut self) -> Result<(), Error> {
-        let batch: Batch = self.log.state().batch();
+    async fn run(self) -> Result<(), Error> {
+        let (batch, grown): (Batch, Waiters) = self.log.state().prepare_batch(self.log.salt);
+        grown.wake_all();
         self.log.reserve(batch);
         let runs: Vec<(BlockId, BlockBuf)> = self.log.state().runs(self.log.salt, batch);
-        self.writing = batch.len;
         let written: Result<(), Error> = self.log.write(runs).await;
-        self.writing = 0;
         self.log.end_flush(batch, written)
     }
 }
 
 impl<F: BlockFile> Drop for Flush<'_, F> {
     fn drop(&mut self) {
-        let (grown, waiters): (Waiters, Waiters) = {
+        let waiters: Waiters = {
             let Ok(mut state) = self.log.state.lock() else {
                 return;
             };
-            let grown: Waiters = state.pad_pending(self.writing);
             state.flushing = false;
-            (grown, state.waiters.take())
+            state.waiters.take()
         };
-        grown.wake_all();
         waiters.wake_all();
     }
 }
@@ -523,7 +519,12 @@ impl LogState {
     /// # Note
     /// - The pending records count for their bytes, and the ones before them for their blocks.
     fn len(&self) -> u64 {
-        self.end * BlockBuf::BLOCK_SIZE as u64 + self.pending.len() as u64
+        let unframed: usize = if self.unframed.is_empty() {
+            0
+        } else {
+            LogRecord::FLUSH_HEADER_LEN + self.unframed.len()
+        };
+        self.end * BlockBuf::BLOCK_SIZE as u64 + (self.framed.len() + unframed) as u64
     }
 
     /// Adds the `waker` of a task that waits for the log to grow to the `len`.
@@ -567,14 +568,29 @@ impl LogState {
 impl LogState {
     //! Batch
 
-    /// Gets the batch of the pending records.
-    fn batch(&self) -> Batch {
-        let len: usize = self.pending.len();
-        Batch {
-            blocks: len.div_ceil(BlockBuf::BLOCK_SIZE) as u64,
-            len,
-            sequence: self.appended,
-        }
+    /// Prepares the single flush frame to write next.
+    ///
+    /// # Note
+    /// - If a dropped flush already framed records, it reuses that exact frame first.
+    /// - This guarantees a later flush frame is never written before the previous one is synced.
+    fn prepare_batch(&mut self, salt: u64) -> (Batch, Waiters) {
+        let grown: Waiters = if self.framed.is_empty() {
+            debug_assert!(!self.unframed.is_empty());
+
+            LogRecord::encode_flush(&mut self.framed, salt, &self.unframed);
+            self.unframed.clear();
+            self.framed_sequence = self.appended;
+            self.take_grown()
+        } else {
+            Waiters::default()
+        };
+        debug_assert!(self.framed.len().is_multiple_of(BlockBuf::BLOCK_SIZE));
+
+        let batch: Batch = Batch {
+            blocks: (self.framed.len() / BlockBuf::BLOCK_SIZE) as u64,
+            sequence: self.framed_sequence,
+        };
+        (batch, grown)
     }
 
     /// Gets the number of segments that a flush of the `batch` names, which aren't reserved yet.
@@ -640,27 +656,10 @@ impl LogState {
     }
 
     /// Copies the bytes of the `batch` from the `done` block on into the `blocks`, as many as fit.
-    fn copy_pending(&self, batch: Batch, done: u64, blocks: &mut [u8]) {
-        let start: usize = (done as usize * BlockBuf::BLOCK_SIZE).min(batch.len);
-        let end: usize = (start + blocks.len()).min(batch.len);
-        blocks[..end - start].copy_from_slice(&self.pending[start..end]);
-    }
-
-    /// Pads the first `len` pending bytes with zeros, to the end of their last block.
-    ///
-    /// # Note
-    /// - It's for a dropped flush of those bytes, whose writes can go on.
-    /// - Then the next flush writes the same bytes to its blocks, and the later records after them.
-    ///
-    /// # Panics
-    /// - If there are fewer pending bytes than the `len`.
-    fn pad_pending(&mut self, len: usize) -> Waiters {
-        debug_assert!(len <= self.pending.len());
-
-        let padding: usize = len.next_multiple_of(BlockBuf::BLOCK_SIZE) - len;
-        self.pending
-            .splice(len..len, std::iter::repeat_n(0, padding));
-        self.take_grown()
+    fn copy_pending(&self, _batch: Batch, done: u64, blocks: &mut [u8]) {
+        let start: usize = done as usize * BlockBuf::BLOCK_SIZE;
+        let end: usize = start + blocks.len();
+        blocks.copy_from_slice(&self.framed[start..end]);
     }
 }
 
@@ -697,7 +696,7 @@ mod tests {
 
     /// The length of the value of a record that only sets a one-byte key, and fills `blocks`.
     fn filling(blocks: u64) -> usize {
-        blocks as usize * BLOCK - 54
+        blocks as usize * BLOCK - 54 - LogRecord::FLUSH_HEADER_LEN
     }
 
     /// Creates a log in a new file at the `path`, with no records.
@@ -771,12 +770,13 @@ mod tests {
         std::fs::read(path.path()).unwrap()
     }
 
-    /// Checks that the `bytes` from the `block` on are the `records`, then zeros to the end.
+    /// Checks that the `bytes` from the `block` on are the framed `records`, then zeros to the end.
     fn assert_records(bytes: &[u8], block: usize, records: &[Vec<u8>]) {
-        let records: Vec<u8> = records.concat();
+        let mut framed: Vec<u8> = Vec::default();
+        LogRecord::encode_flush(&mut framed, SALT, &records.concat());
         let start: usize = block * BlockBuf::BLOCK_SIZE;
-        let end: usize = start + records.len();
-        assert!(bytes[start..end] == records, "block: {block}");
+        let end: usize = start + framed.len();
+        assert!(bytes[start..end] == framed, "block: {block}");
         assert!(bytes[end..].iter().all(|byte| *byte == 0), "block: {block}");
         assert_eq!(bytes.len() % BlockBuf::BLOCK_SIZE, 0);
     }
@@ -883,7 +883,6 @@ mod tests {
             state.segments = [1, 300, 600].map(BlockId::new).to_vec();
             let batch: Batch = Batch {
                 blocks: *batch,
-                len: 0,
                 sequence: 0,
             };
             assert_eq!(
@@ -899,17 +898,17 @@ mod tests {
         let path: TempPath = TempPath::new("runs_have_the_records_of_their_batch");
         let log: Log<StdFile> = new_log(&path);
         assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
-        let batch: Batch = log.state().batch();
+        let (batch, _): (Batch, Waiters) = log.state().prepare_batch(SALT);
         log.reserve(batch);
         assert_eq!(log.append(2, &[], &set(b"b", b"2")), Ok(()));
         let runs: Vec<(BlockId, BlockBuf)> = log.state().runs(SALT, batch);
         assert_eq!(runs.len(), 1);
         let (first, blocks): &(BlockId, BlockBuf) = &runs[0];
-        let record: Vec<u8> = record(1, b"a", b"1");
+        let mut expected: Vec<u8> = Vec::default();
+        LogRecord::encode_flush(&mut expected, SALT, &record(1, b"a", b"1"));
         let records: &[u8] = &blocks.as_bytes()[BLOCK..];
         assert_eq!((first.index(), records.len()), (1, BLOCK));
-        assert_eq!(records[..record.len()], record);
-        assert!(records[record.len()..].iter().all(|byte| *byte == 0));
+        assert_eq!(records, expected.as_slice());
     }
 
     #[test]
@@ -1154,8 +1153,12 @@ mod tests {
         let (far_flag, far_waker): (Arc<WakeFlag>, Waker) = flagged();
         let mut context: Context = Context::from_waker(&far_waker);
         assert!(far.as_mut().poll(&mut context).is_pending());
-        log.append(2, &[], &set(b"b", &vec![0; filling(1)]))
-            .unwrap();
+        log.append(
+            2,
+            &[],
+            &set(b"b", &vec![0; filling(1) + LogRecord::FLUSH_HEADER_LEN]),
+        )
+        .unwrap();
         assert!(far_flag.is_woken());
         assert_eq!(block_on(far), Ok(true));
     }
@@ -1252,9 +1255,12 @@ mod tests {
             assert_eq!(block_on(log.sync()), Ok(()), "finishing: {finishing}");
             let bytes: Vec<u8> = read_durable(&file);
             assert_records(&bytes[..3 * BLOCK], 2, &[record(1, b"a", b"1")]);
-            assert_records(&bytes[..5 * BLOCK], 3, &[record(2, b"b", &vec![7; BLOCK])]);
-            assert_records(&bytes, 5, &[record(3, b"c", b"3")]);
-            assert_eq!(log.position(), position(1, 4, 3), "finishing: {finishing}");
+            assert_records(
+                &bytes,
+                3,
+                &[record(2, b"b", &vec![7; BLOCK]), record(3, b"c", b"3")],
+            );
+            assert_eq!(log.position(), position(1, 3, 3), "finishing: {finishing}");
             let replayed: Vec<u64> = replay_file(&file.crash(0), position(1, 0, 0));
             assert_eq!(replayed, [1, 2, 3], "finishing: {finishing}");
         }
