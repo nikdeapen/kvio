@@ -307,9 +307,9 @@ fn a_task_that_runs_the_checkpoints_keeps_the_file_short() {
         ..DiskOptions::default()
     };
     let store: DiskStore = block_on(DiskStore::create_with(temp.path(), options)).unwrap();
-    {
-        let mut task = pin!(sendable(store.run_checkpoints()));
-        let mut context: Context = Context::from_waker(Waker::noop());
+    thread::scope(|scope| {
+        let store_ref: &DiskStore = &store;
+        let bg = scope.spawn(move || block_on(sendable(store_ref.run_checkpoints())));
         for number in 0..SETS {
             let transaction: DiskTransaction = store.begin();
             block_on(transaction.set(&[(number % 16) as u8], &[1; 900])).unwrap();
@@ -317,9 +317,10 @@ fn a_task_that_runs_the_checkpoints_keeps_the_file_short() {
             if number % 100 == 0 {
                 block_on(store.sync()).unwrap();
             }
-            assert!(task.as_mut().poll(&mut context).is_pending());
         }
-    }
+        store.stop_checkpoints();
+        assert_eq!(bg.join().unwrap(), Ok(()));
+    });
     let len: u64 = std::fs::metadata(temp.path()).unwrap().len();
     assert!(len < SETS * 900 / 2, "len: {len}");
     block_on(store.close()).unwrap();

@@ -80,7 +80,7 @@ impl DiskStore {
     pub async fn create_with(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self, Error> {
         options.validate()?;
         let path: &Path = path.as_ref();
-        let file: StdFile = StdFile::create(path)?;
+        let file: StdFile = StdFile::create_async(path.to_path_buf()).await?;
         let mut created: CreatedFile<'_> = CreatedFile { path: Some(path) };
         let store: Self = Self::create_in_with(StoreFile::Std(file), options).await?;
         created.path = None;
@@ -132,7 +132,7 @@ impl DiskStore {
     /// - The errors of [DiskStore::open].
     pub async fn open_with(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self, Error> {
         options.validate()?;
-        let file: StdFile = StdFile::open(path.as_ref())?;
+        let file: StdFile = StdFile::open_async(path.as_ref().to_path_buf()).await?;
         Self::open_in_with(StoreFile::Std(file), options).await
     }
 
@@ -319,10 +319,11 @@ impl DiskStore {
         let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
         self.log.flush_to(image.version()).await?;
         let header: StoreHeader = self.write_next(&turn, latest, start, &image).await?;
-        self.log.free(&pending.save(image));
+        let freed: Vec<BlockId> = pending.save(image);
         self.log.save_map();
         turn.replace(header);
         self.log.trim(start);
+        self.log.free(&freed).await;
         Ok(())
     }
 

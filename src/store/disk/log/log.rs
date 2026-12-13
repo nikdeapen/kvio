@@ -4,7 +4,7 @@ use crate::disk::{
 };
 use crate::{Error, KeyRange, KeyWrites};
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
 
@@ -35,9 +35,46 @@ pub(crate) struct Log<F: BlockFile> {
     /// - A task that locks it and the state locks it first.
     allocator: Mutex<BlockAllocator>,
 
-    /// Whether a flush waits for the allocator, to reserve segments.
-    reserving: AtomicBool,
+    /// Coordinates frees so a flush reserving segments gets the allocator without spinning.
+    free_gate: Mutex<FreeGate>,
     failure: OnceLock<Error>,
+}
+
+/// Gate state for yielding block frees while a flush is reserving segments.
+#[derive(Debug, Default)]
+struct FreeGate {
+    reserving: bool,
+    waiters: Waiters,
+}
+
+/// Releases the reserve gate when dropped, waking any tasks waiting to free blocks.
+struct ReserveGuard<'a, F: BlockFile> {
+    log: &'a Log<F>,
+}
+
+impl<F: BlockFile> Drop for ReserveGuard<'_, F> {
+    fn drop(&mut self) {
+        self.log.set_reserving(false);
+    }
+}
+
+/// Frees remaining block runs on drop if an async [Log::free] call is cancelled mid-way.
+struct FreeRuns<'a, F: BlockFile> {
+    log: &'a Log<F>,
+    runs: Vec<Range<u64>>,
+    index: usize,
+}
+
+impl<F: BlockFile> Drop for FreeRuns<'_, F> {
+    fn drop(&mut self) {
+        if self.index < self.runs.len()
+            && let Ok(mut allocator) = self.log.allocator.lock()
+        {
+            for run in &self.runs[self.index..] {
+                allocator.free_run(run.clone());
+            }
+        }
+    }
 }
 
 /// The records of a [Log] that aren't durable yet, its segments, and its flushes.
@@ -158,7 +195,7 @@ impl<F: BlockFile> Log<F> {
             salt,
             state: Mutex::new(state),
             allocator: Mutex::new(allocator),
-            reserving: AtomicBool::new(false),
+            free_gate: Mutex::default(),
             failure: OnceLock::new(),
         }
     }
@@ -396,20 +433,63 @@ impl<F: BlockFile> Log<F> {
     ///
     /// # Note
     /// - It frees them as runs, in rising order.
-    /// - It frees some runs at a time, and lets a flush that waits reserve its segments between.
+    /// - It frees some runs at a time, yielding asynchronously if a flush is reserving segments.
     ///
     /// # Panics
     /// - If one of them isn't in use.
-    pub(crate) fn free(&self, blocks: &[BlockId]) {
-        for runs in BlockId::runs(blocks).chunks(Self::FREE_RUNS) {
-            while self.reserving.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
+    pub(crate) async fn free(&self, blocks: &[BlockId]) {
+        let mut pending: FreeRuns<'_, F> = FreeRuns {
+            log: self,
+            runs: BlockId::runs(blocks),
+            index: 0,
+        };
+        while pending.index < pending.runs.len() {
+            self.wait_reserve().await;
+            let end: usize = (pending.index + Self::FREE_RUNS).min(pending.runs.len());
             let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
-            for run in runs {
+            for run in &pending.runs[pending.index..end] {
                 allocator.free_run(run.clone());
             }
+            pending.index = end;
         }
+    }
+
+    /// Waits asynchronously until no flush is waiting to reserve segments on the allocator.
+    fn wait_reserve(&self) -> impl Future<Output = ()> + Send {
+        poll_fn(|context| {
+            let mut gate: MutexGuard<FreeGate> =
+                self.free_gate.lock().expect("free gate lock poisoned");
+            if gate.reserving {
+                gate.waiters.add_waker(context.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+    }
+
+    /// Updates the reserving flag, waking tasks waiting to free blocks when cleared.
+    fn set_reserving(&self, reserving: bool) {
+        let waiters: Waiters = {
+            let Ok(mut gate) = self.free_gate.lock() else {
+                return;
+            };
+            gate.reserving = reserving;
+            if reserving {
+                Waiters::default()
+            } else {
+                gate.waiters.take()
+            }
+        };
+        waiters.wake_all();
+    }
+
+    /// Checks whether a flush is currently waiting to reserve segments.
+    #[cfg(test)]
+    fn is_reserving(&self) -> bool {
+        self.free_gate
+            .lock()
+            .expect("free gate lock poisoned")
+            .reserving
     }
 
     /// Makes the image of the map of the file's blocks that are free once the `freed` ones are.
@@ -472,9 +552,10 @@ impl<F: BlockFile> Log<F> {
         if count == 0 {
             return;
         }
-        self.reserving.store(true, Ordering::Release);
+        self.set_reserving(true);
+        let guard: ReserveGuard<'_, F> = ReserveGuard { log: self };
         let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
-        self.reserving.store(false, Ordering::Release);
+        drop(guard);
         let segments = (0..count).map(|_| allocator.alloc_run(LogSegment::BLOCKS));
         let segments: Vec<BlockId> = segments.collect();
         self.state().segments.extend(segments);
@@ -943,12 +1024,12 @@ mod tests {
         let allocator: MutexGuard<BlockAllocator> = log.allocator();
         std::thread::scope(|scope| {
             let flush = scope.spawn(|| block_on(log.sync()));
-            assert!(wait_until(|| log.reserving.load(Ordering::Acquire)));
+            assert!(wait_until(|| log.is_reserving()));
             assert_eq!(log.state().segments.len(), 1);
             drop(allocator);
             assert_eq!(flush.join().unwrap(), Ok(()));
         });
-        assert!(!log.reserving.load(Ordering::Acquire));
+        assert!(!log.is_reserving());
         assert_eq!(indexes(&log.state().segments), [1, 257]);
     }
 
@@ -957,14 +1038,16 @@ mod tests {
         let path: TempPath = TempPath::new("a_free_of_blocks_lets_a_flush_that_waits_go_first");
         let log: Log<StdFile> = new_log(&path);
         let blocks: Vec<BlockId> = log.alloc_run(4).run(4);
-        log.reserving.store(true, Ordering::Release);
-        std::thread::scope(|scope| {
-            let free = scope.spawn(|| log.free(&blocks[..2]));
-            std::thread::sleep(Duration::from_millis(20));
-            assert_eq!(log.allocator().free(), []);
-            log.reserving.store(false, Ordering::Release);
-            free.join().unwrap();
-        });
+        log.set_reserving(true);
+        let (flag, waker): (Arc<WakeFlag>, Waker) = flagged();
+        let mut context: Context = Context::from_waker(&waker);
+        let mut free = pin!(log.free(&blocks[..2]));
+        assert!(free.as_mut().poll(&mut context).is_pending());
+        assert!(!flag.is_woken());
+        assert_eq!(log.allocator().free(), []);
+        log.set_reserving(false);
+        assert!(flag.is_woken());
+        assert_eq!(free.as_mut().poll(&mut context), Poll::Ready(()));
         assert_eq!(log.allocator().free(), [(257, 259)]);
     }
 
@@ -1065,7 +1148,7 @@ mod tests {
         let log: Log<StdFile> = new_log(&path);
         let blocks: Vec<BlockId> = log.alloc_run(2).run(2);
         assert_eq!(indexes(&blocks), [257, 258]);
-        log.free(&blocks[..1]);
+        block_on(log.free(&blocks[..1]));
         let (_, allocator, _) = log.into_parts();
         assert_eq!((allocator.len(), allocator.free()), (259, vec![(257, 258)]));
     }
@@ -1079,7 +1162,7 @@ mod tests {
         let mut freed: Vec<BlockId> = blocks.iter().copied().step_by(2).collect();
         freed.reverse();
         freed.extend([blocks[3], blocks[1]]);
-        log.free(&freed);
+        block_on(log.free(&freed));
         let (_, allocator, _) = log.into_parts();
         let singles = (3..count).map(|index| (257 + 2 * index, 258 + 2 * index));
         let expected: Vec<(u64, u64)> = [(257, 262)].into_iter().chain(singles).collect();
