@@ -32,6 +32,9 @@ pub(crate) struct LogReader<'a, F: BlockFile> {
     /// The number of the first of the segments.
     first: u64,
 
+    /// The starting block offset within the first segment.
+    first_in_segment: u64,
+
     /// The first block of each segment whose header was read, then of the next segment.
     segments: Vec<BlockId>,
 
@@ -74,6 +77,7 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
             salt,
             blocks: file.blocks().await?,
             first: start.number(),
+            first_in_segment: start.block % LogSegment::RECORD_BLOCKS,
             segments: vec![start.segment],
             bytes: Vec::default(),
             start: start.block,
@@ -95,6 +99,11 @@ impl<F: BlockFile> LogReader<'_, F> {
     pub(crate) fn into_segments(self) -> Vec<BlockId> {
         self.segments
     }
+
+    /// Gets the sequence number of the last record decoded from the log.
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
 }
 
 impl<'a, F: BlockFile> LogReader<'a, F> {
@@ -112,7 +121,7 @@ impl<'a, F: BlockFile> LogReader<'a, F> {
     ) -> Result<Vec<BlockId>, Error> {
         let mut reader: Self = Self::new(file, start, salt).await?;
         let mut number: u64 = reader.first;
-        while reader.segment(number).await?.is_some() {
+        while reader.read_segment_header(number).await?.is_some() {
             number += 1;
         }
         Ok(reader.into_segments())
@@ -294,7 +303,7 @@ impl<F: BlockFile> LogReader<'_, F> {
     ///
     /// # Panics
     /// - If it is before the start's segment, or a segment before it doesn't have its header read.
-    async fn segment(&mut self, number: u64) -> Result<Option<BlockId>, Error> {
+    async fn read_segment_header(&mut self, number: u64) -> Result<Option<BlockId>, Error> {
         let read: u64 = self.first + self.segments.len() as u64 - 1;
         debug_assert!(self.first <= number && number <= read);
 
@@ -311,6 +320,109 @@ impl<F: BlockFile> LogReader<'_, F> {
         };
         self.segments.push(header.next);
         Ok(Some(segment))
+    }
+
+    /// Gets the first block of the segment with the `number`, checking for corrupt segment headers.
+    ///
+    /// # Errors
+    /// - [Error::Corrupt] if a segment header that must already be durable is missing or corrupt.
+    async fn segment(&mut self, number: u64) -> Result<Option<BlockId>, Error> {
+        let read: u64 = self.first + self.segments.len() as u64 - 1;
+        debug_assert!(self.first <= number && number <= read);
+
+        let segment: BlockId = self.segments[(number - self.first) as usize];
+        if number < read {
+            return Ok(Some(segment));
+        }
+        let must_exist: bool = number == self.first && self.first_in_segment > 0;
+        if segment.index() >= self.blocks {
+            if must_exist {
+                return Err(Error::Corrupt);
+            }
+            return Ok(None);
+        }
+        if let Some(found) = self.read_segment_header(number).await? {
+            return Ok(Some(found));
+        }
+        if must_exist {
+            return Err(Error::Corrupt);
+        }
+        self.check_bad_segment(segment, number).await?;
+        Ok(None)
+    }
+
+    /// Checks whether a segment with a bad header holds committed flushes after `self.sequence`.
+    ///
+    /// # Note
+    /// - A torn first write into a new segment can leave at most one flush at its first block.
+    /// - That flush must start at `self.sequence + 1` when reading cleanly reached this segment.
+    async fn check_bad_segment(&self, segment: BlockId, number: u64) -> Result<(), Error> {
+        let first_record: u64 = segment.index().saturating_add(1);
+        let available: u64 =
+            LogSegment::RECORD_BLOCKS.min(self.blocks.saturating_sub(first_record));
+        if available == 0 {
+            return Ok(());
+        }
+        let buffer: BlockBuf = self
+            .file
+            .read(
+                BlockId::new(first_record),
+                BlockBuf::new(available as usize),
+            )
+            .await?;
+        let bytes: &[u8] = buffer.as_bytes();
+        let segment_start: Option<u64> = number
+            .checked_mul(LogSegment::RECORD_BLOCKS)
+            .and_then(|block| block.checked_mul(Self::BLOCK_SIZE));
+        let allow_first_unsynced: bool = segment_start == Some(self.offset);
+        let expected_next: Option<u64> = self.sequence.checked_add(1);
+        let mut seen_later: bool = false;
+        let mut pos: usize = 0;
+        while pos < bytes.len() {
+            let Some((payload_len, payload_checksum)) = LogRecord::decode_flush_header(
+                &bytes[pos..pos + LogRecord::FLUSH_HEADER_LEN],
+                self.salt,
+            ) else {
+                pos += BlockBuf::BLOCK_SIZE;
+                continue;
+            };
+            let Some(total) = (LogRecord::FLUSH_HEADER_LEN as u64)
+                .checked_add(payload_len)
+                .and_then(|len| usize::try_from(len).ok())
+            else {
+                pos += BlockBuf::BLOCK_SIZE;
+                continue;
+            };
+            let Some(end) = pos.checked_add(total) else {
+                pos += BlockBuf::BLOCK_SIZE;
+                continue;
+            };
+            if end > bytes.len() {
+                pos += BlockBuf::BLOCK_SIZE;
+                continue;
+            }
+            let payload: &[u8] = &bytes[pos + LogRecord::FLUSH_HEADER_LEN..end];
+            let Some(records) =
+                LogRecord::decode_flush_payload(payload, self.salt, payload_checksum)?
+            else {
+                pos += BlockBuf::BLOCK_SIZE;
+                continue;
+            };
+            let first_seq: u64 = records[0].sequence();
+            if first_seq > self.sequence {
+                if !seen_later
+                    && allow_first_unsynced
+                    && pos == 0
+                    && Some(first_seq) == expected_next
+                {
+                    seen_later = true;
+                } else {
+                    return Err(Error::Corrupt);
+                }
+            }
+            pos = end.next_multiple_of(BlockBuf::BLOCK_SIZE);
+        }
+        Ok(())
     }
 }
 
@@ -553,7 +665,12 @@ mod tests {
     fn next_record_from_first() {
         let bytes: Vec<u8> = log_file(3, &flush(&[small(1), small(2)]));
         assert_eq!(read_file(&bytes, 3, 0), (vec![1, 2], blocks(&[3, 259])));
-        assert_eq!(read_file(&bytes, 0, 0), (Vec::default(), blocks(&[0])));
+        assert_eq!(
+            try_read_from(&bytes, position(0, 0, 0)),
+            Err(Error::Corrupt)
+        );
+        let far: Vec<u8> = log_file(LogSegment::BLOCKS, &flush(&[small(1), small(2)]));
+        assert_eq!(read_file(&far, 0, 0), (Vec::default(), blocks(&[0])));
     }
 
     #[test]
@@ -592,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn next_record_up_to_a_bad_segment() {
+    fn next_record_rejects_a_bad_segment_with_committed_flushes() {
         let mut records: Vec<Vec<u8>> = Vec::default();
         for sequence in 1..=300 {
             records.push(flush(&[small(sequence)]));
@@ -602,13 +719,64 @@ mod tests {
         let test_cases: &[(&str, usize)] = &[("checksum", header + 30), ("salt", header + 4)];
         for (name, at) in test_cases {
             bytes[*at] ^= 1;
-            let (sequences, segments) = read_file(&bytes, 0, 0);
-            assert_eq!(sequences, (1..=255).collect::<Vec<u64>>(), "case: {name}");
-            assert_eq!(segments, blocks(&[0, 256]), "case: {name}");
+            assert_eq!(
+                try_read_from(&bytes, position(0, 0, 0)),
+                Err(Error::Corrupt),
+                "case: {name}"
+            );
             bytes[*at] ^= 1;
         }
         let whole: (Vec<u64>, Vec<BlockId>) = read_file(&bytes, 0, 0);
         assert_eq!(whole, ((1..=300).collect(), blocks(&[0, 256, 512])));
+    }
+
+    #[test]
+    fn next_record_stops_cleanly_at_unsynced_torn_segment_header() {
+        let mut records: Vec<Vec<u8>> = small_flushes(1..257);
+        let mut bytes: Vec<u8> = log_file(0, &records.concat());
+        let header: usize = LogSegment::BLOCKS as usize * BLOCK;
+        bytes[header + 30] ^= 1;
+        assert_eq!(
+            read_file(&bytes, 0, 0),
+            ((1..=255).collect(), blocks(&[0, 256]))
+        );
+
+        // A single flush with a skipped sequence in a bad segment is corrupt.
+        records[255] = flush(&[small(257)]);
+        let mut skipped: Vec<u8> = log_file(0, &records.concat());
+        skipped[header + 30] ^= 1;
+        assert_eq!(
+            try_read_from(&skipped, position(0, 0, 0)),
+            Err(Error::Corrupt)
+        );
+
+        // A valid flush at the second block of a bad segment is corrupt.
+        let mut shifted_records: Vec<Vec<u8>> = small_flushes(1..256);
+        shifted_records.push(vec![0; BLOCK]);
+        shifted_records.push(flush(&[small(256)]));
+        let mut shifted: Vec<u8> = log_file(0, &shifted_records.concat());
+        shifted[header + 30] ^= 1;
+        assert_eq!(
+            try_read_from(&shifted, position(0, 0, 0)),
+            Err(Error::Corrupt)
+        );
+    }
+
+    #[test]
+    fn next_record_rejects_corrupt_mid_segment_start_header() {
+        let mut bytes: Vec<u8> = log_file(0, &small_flushes(1..301).concat());
+        let header: usize = LogSegment::BLOCKS as usize * BLOCK;
+        bytes[header + 30] ^= 1;
+        assert_eq!(
+            try_read_from(&bytes, position(256, 260, 260)),
+            Err(Error::Corrupt)
+        );
+        // Truncating before the mid-segment header is also corrupt.
+        let short: &[u8] = &bytes[..header];
+        assert_eq!(
+            try_read_from(short, position(256, 260, 260)),
+            Err(Error::Corrupt)
+        );
     }
 
     #[test]

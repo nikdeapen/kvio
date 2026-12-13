@@ -221,6 +221,9 @@ impl DiskStore {
                 Self::write_replayed(file, allocator, store).await?;
             }
         }
+        if reader.sequence() < header.sequence {
+            return Err(Error::Corrupt);
+        }
         Ok(())
     }
 
@@ -1399,6 +1402,31 @@ mod tests {
         let existing: Error = block_on(DiskStore::create(path.path())).unwrap_err();
         assert_eq!(kind(existing), Some(ErrorKind::AlreadyExists));
         assert_eq!(std::fs::read(path.path()).unwrap(), b"2");
+    }
+
+    #[test]
+    fn open_fails_when_log_stops_before_header_sequence() {
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+        let transaction: DiskTransaction<'_> = store.begin();
+        assert_eq!(block_on(transaction.set(b"a", b"1")), Ok(()));
+        assert!(block_on(transaction.commit_with_durability(Durability::Deferred)).is_ok());
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        drop(store);
+
+        let header: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+        assert!(header.log.sequence < header.sequence);
+        let record_block: BlockId = BlockId::new(
+            header.log.segment.index() + 1 + header.log.block % LogSegment::RECORD_BLOCKS,
+        );
+        block_on(file.write(record_block, BlockBuf::new(1))).unwrap();
+        block_on(file.sync()).unwrap();
+
+        assert_eq!(
+            block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap_err(),
+            Error::Corrupt
+        );
     }
 
     #[test]
