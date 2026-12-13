@@ -578,11 +578,11 @@ impl Tree {
     /// Gets the index of the child of the `step` that merges with the child after it.
     ///
     /// # Note
-    /// - It's the child of the step, unless that's the last child. Then it's the one before.
-    /// - It gives nothing if the parent has one child, or if the two don't fit in one page.
+    /// - It tries the child after the step's child first, then the child before it.
+    /// - It gives nothing if the parent has one child, or if neither sibling fits in one page.
     ///
     /// # Errors
-    /// - The child of the two that is yet to be read.
+    /// - The sibling that is yet to be read, if no loaded sibling fits.
     fn merge_index(&self, step: Step) -> Result<Option<usize>, MissingPage> {
         let Ok(Page::Inner(parent)) = self.pages.page(step.page) else {
             return Ok(None);
@@ -590,11 +590,32 @@ impl Tree {
         let Some(last) = parent.keys().len().checked_sub(1) else {
             return Ok(None);
         };
-        let index: usize = step.index.min(last);
+        let mut missing: Option<MissingPage> = None;
+        if step.index <= last {
+            match self.can_merge(parent, step.index) {
+                Ok(true) => return Ok(Some(step.index)),
+                Ok(false) => {}
+                Err(page) => missing = Some(page),
+            }
+        }
+        if let Some(left) = step.index.checked_sub(1) {
+            match self.can_merge(parent, left) {
+                Ok(true) => return Ok(Some(left)),
+                Ok(false) => {}
+                Err(page) => missing = missing.or(Some(page)),
+            }
+        }
+        missing.map_or(Ok(None), Err)
+    }
+
+    /// Checks whether the child at the `index` of the `parent` fits in one page with the next one.
+    ///
+    /// # Errors
+    /// - The child of the two that is yet to be read.
+    fn can_merge(&self, parent: &InnerPage, index: usize) -> Result<bool, MissingPage> {
         let left: &Page = self.pages.page(parent.children()[index])?;
         let right: &Page = self.pages.page(parent.children()[index + 1])?;
-        let merged: usize = left.merged_len(&parent.keys()[index], right);
-        Ok((merged <= Page::MAX_LEN).then_some(index))
+        Ok(left.merged_len(&parent.keys()[index], right) <= Page::MAX_LEN)
     }
 
     /// Gets a page that is yet to be read, which the page that waits to merge needs.
@@ -2393,5 +2414,30 @@ mod tests {
         checkpoint(&mut file, &mut tree, &model);
         load_range(&mut tree, &file.file, Bound::Unbounded, Bound::Unbounded);
         check(&tree, &model, 3);
+    }
+
+    #[test]
+    fn a_shrunk_leaf_merges_left_when_its_right_sibling_is_too_large() {
+        let mut tree: Tree = Tree::default();
+        let mut model: Model = Model::default();
+        let mut keys: KeyWrites = KeyWrites::default();
+        keys.insert(b"a".to_vec(), Some(vec![1; 10]));
+        for i in 0u32..80 {
+            keys.insert(format!("m{i:03}").into_bytes(), Some(vec![2; 60]));
+        }
+        let mut huge: Vec<u8> = vec![b'z'; Page::MAX_LEN];
+        huge[0] = b'z';
+        keys.insert(huge, Some(vec![3; 10]));
+        apply(&mut tree, &mut model, 1, keys);
+        let before: usize = children(&tree, tree.root);
+        assert!(before >= 3, "children: {before}");
+        let ranges: Vec<KeyRange> = vec![(
+            Bound::Included(b"m".to_vec()),
+            Bound::Excluded(b"n".to_vec()),
+        )];
+        apply_to_model(&mut model, 2, &ranges, &KeyWrites::default());
+        tree.apply(2, ranges, KeyWrites::default());
+        assert_eq!(children(&tree, tree.root), 2);
+        check(&tree, &model, 2);
     }
 }
