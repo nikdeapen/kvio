@@ -21,6 +21,9 @@ pub enum Error {
     /// The store's file is corrupt.
     Corrupt,
 
+    /// The store options aren't valid.
+    InvalidOptions,
+
     /// An I/O operation failed.
     Io {
         kind: io::ErrorKind,
@@ -49,6 +52,7 @@ impl Display for Error {
             Self::FileInUse => f.write_str("the store's file is open in another store"),
             Self::UnknownFormat => f.write_str("the file isn't a store of a known format"),
             Self::Corrupt => f.write_str("the store's file is corrupt"),
+            Self::InvalidOptions => f.write_str("the store options aren't valid"),
             Self::Io {
                 kind,
                 os_code: Some(code),
@@ -98,6 +102,10 @@ mod tests {
             "the file isn't a store of a known format"
         );
         assert_eq!(Error::Corrupt.to_string(), "the store's file is corrupt");
+        assert_eq!(
+            Error::InvalidOptions.to_string(),
+            "the store options aren't valid"
+        );
         assert_eq!(kind.to_string(), "I/O error: entity not found");
         assert!(os.to_string().ends_with("(os error 2)"));
     }

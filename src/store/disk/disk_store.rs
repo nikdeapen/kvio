@@ -76,8 +76,10 @@ impl DiskStore {
     /// - The file is durable once this returns.
     ///
     /// # Errors
+    /// - [Error::InvalidOptions] if the `options` aren't valid.
     /// - An I/O error with `AlreadyExists` if there is a file at the `path`.
     pub async fn create_with(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self, Error> {
+        options.validate()?;
         let path: &Path = path.as_ref();
         let file: StdFile = StdFile::create(path)?;
         let mut created: CreatedFile<'_> = CreatedFile { path: Some(path) };
@@ -97,6 +99,7 @@ impl DiskStore {
         file: StoreFile,
         options: DiskOptions,
     ) -> Result<Self, Error> {
+        options.validate()?;
         let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
         let store: IndexStore<Tree> = IndexStore::default();
         store.write().set_cache_bytes(options.cache_bytes);
@@ -126,8 +129,10 @@ impl DiskStore {
     /// - It opens the store as [DiskStore::open] does.
     ///
     /// # Errors
+    /// - [Error::InvalidOptions] if the `options` aren't valid.
     /// - The errors of [DiskStore::open].
     pub async fn open_with(path: impl AsRef<Path>, options: DiskOptions) -> Result<Self, Error> {
+        options.validate()?;
         let file: StdFile = StdFile::open(path.as_ref())?;
         Self::open_in_with(StoreFile::Std(file), options).await
     }
@@ -144,10 +149,12 @@ impl DiskStore {
     /// Opens the [DiskStore] in the `file` with the `options`, as [DiskStore::open] does.
     ///
     /// # Errors
+    /// - [Error::InvalidOptions] if the `options` aren't valid.
     /// - [Error::Corrupt] if the tree's root page or the map isn't whole.
     /// - [Error::Corrupt] if a page that the log's commits change isn't whole.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub(crate) async fn open_in_with(file: StoreFile, options: DiskOptions) -> Result<Self, Error> {
+        options.validate()?;
         let opened: StoreHeader = StoreHeader::read(&file).await?;
         let map: FreeMap = FreeMap::read(&file, opened.map).await?;
         let mut tree: Tree = Tree::read(&file, opened.root, opened.sequence).await?;
@@ -691,6 +698,41 @@ mod tests {
             }
         ));
         drop(store);
+    }
+
+    #[test]
+    fn invalid_options_fail_before_opening_file() {
+        let path: TempPath = TempPath::new("invalid_options_fail_before_opening_file");
+        let bad_cache: DiskOptions = DiskOptions {
+            cache_bytes: 0,
+            ..DiskOptions::default()
+        };
+        let bad_log: DiskOptions = DiskOptions {
+            checkpoint_log_bytes: 0,
+            ..DiskOptions::default()
+        };
+        assert_eq!(
+            block_on(DiskStore::create_with(path.path(), bad_cache)).unwrap_err(),
+            Error::InvalidOptions
+        );
+        assert!(!path.path().exists());
+        assert_eq!(
+            block_on(DiskStore::open_with(path.path(), bad_log)).unwrap_err(),
+            Error::InvalidOptions
+        );
+        let file: FaultFile = FaultFile::new();
+        assert_eq!(
+            block_on(DiskStore::create_in_with(
+                StoreFile::Fault(file.clone()),
+                bad_cache
+            ))
+            .unwrap_err(),
+            Error::InvalidOptions
+        );
+        assert_eq!(
+            block_on(DiskStore::open_in_with(StoreFile::Fault(file), bad_log)).unwrap_err(),
+            Error::InvalidOptions
+        );
     }
 
     #[test]

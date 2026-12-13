@@ -1,3 +1,6 @@
+use crate::Error;
+use crate::disk::BlockBuf;
+
 /// The options of a [DiskStore](crate::disk::DiskStore).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct DiskOptions {
@@ -10,6 +13,7 @@ pub struct DiskOptions {
     /// - Past it, changed pages are written to the file before the next checkpoint, then dropped.
     /// - A page stays while a page below it is in memory.
     /// - A read or commit keeps the pages it uses while it loads missing ones, even past it.
+    /// - Must be at least [DiskOptions::MIN_CACHE_BYTES].
     pub cache_bytes: usize,
 
     /// The number of bytes of log that the store's automatic checkpoints wait for.
@@ -18,11 +22,18 @@ pub struct DiskOptions {
     /// - [DiskStore::run_checkpoints](crate::disk::DiskStore::run_checkpoints) writes them.
     /// - It writes one once the log after the latest checkpoint is this long.
     /// - The log's length is its blocks in the file, and its records that are yet to be written.
+    /// - Must be at least [DiskOptions::MIN_CHECKPOINT_LOG_BYTES].
     pub checkpoint_log_bytes: u64,
 }
 
 impl DiskOptions {
     //! Constants
+
+    /// The fewest bytes of pages that a store can keep in memory.
+    pub const MIN_CACHE_BYTES: usize = BlockBuf::BLOCK_SIZE;
+
+    /// The fewest bytes of log that automatic checkpoints can wait for.
+    pub const MIN_CHECKPOINT_LOG_BYTES: u64 = BlockBuf::BLOCK_SIZE as u64;
 
     /// The number of bytes of pages that a store keeps in memory by default.
     pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -36,6 +47,23 @@ impl DiskOptions {
         cache_bytes: 8 * 1024,
         checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
     };
+}
+
+impl DiskOptions {
+    //! Validation
+
+    /// Checks that the options are within valid bounds.
+    ///
+    /// # Errors
+    /// - [Error::InvalidOptions] if any option is below its minimum.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.cache_bytes < Self::MIN_CACHE_BYTES
+            || self.checkpoint_log_bytes < Self::MIN_CHECKPOINT_LOG_BYTES
+        {
+            return Err(Error::InvalidOptions);
+        }
+        Ok(())
+    }
 }
 
 impl Default for DiskOptions {
@@ -59,5 +87,37 @@ mod tests {
     #[test]
     fn default_checkpoints_at_64_mib_of_log() {
         assert_eq!(DiskOptions::default().checkpoint_log_bytes, 64 << 20);
+    }
+
+    #[test]
+    fn validate_bounds() {
+        let valid: DiskOptions = DiskOptions {
+            cache_bytes: DiskOptions::MIN_CACHE_BYTES,
+            checkpoint_log_bytes: DiskOptions::MIN_CHECKPOINT_LOG_BYTES,
+        };
+        assert_eq!(valid.validate(), Ok(()));
+        assert_eq!(DiskOptions::default().validate(), Ok(()));
+
+        let invalid: [DiskOptions; 4] = [
+            DiskOptions {
+                cache_bytes: 0,
+                ..valid
+            },
+            DiskOptions {
+                cache_bytes: DiskOptions::MIN_CACHE_BYTES - 1,
+                ..valid
+            },
+            DiskOptions {
+                checkpoint_log_bytes: 0,
+                ..valid
+            },
+            DiskOptions {
+                checkpoint_log_bytes: DiskOptions::MIN_CHECKPOINT_LOG_BYTES - 1,
+                ..valid
+            },
+        ];
+        for options in invalid {
+            assert_eq!(options.validate(), Err(Error::InvalidOptions));
+        }
     }
 }
