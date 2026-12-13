@@ -108,7 +108,7 @@ impl Page {
         }
         match self {
             Self::Leaf(leaf) => Self::leaf_cuts(leaf, added),
-            Self::Inner(inner) => Self::cuts_of(&inner.child_lens(), 2),
+            Self::Inner(inner) => Self::inner_cuts(&inner.child_lens()),
         }
     }
 
@@ -170,6 +170,32 @@ impl Page {
         cuts.push(cut);
         let after: Vec<usize> = Self::cuts_of(&lens[cut..], 1);
         cuts.extend(after.into_iter().map(|after| cut + after));
+        cuts
+    }
+
+    /// Gets where to cut children of the `lens` into inner pages that fit in a block.
+    ///
+    /// # Note
+    /// - Each inner page has at least two children.
+    /// - Cutting at a child promotes its separator key to the parent, so the new page starts with
+    ///   only that child's block id.
+    fn inner_cuts(lens: &[usize]) -> Vec<usize> {
+        let total: usize = Self::HEADER_LEN + lens.iter().sum::<usize>();
+        let target: usize = total.div_ceil(total.div_ceil(Self::MAX_LEN));
+        let mut cuts: Vec<usize> = Vec::default();
+        let (mut first, mut len): (usize, usize) = (0, Self::HEADER_LEN);
+        for (index, &item) in lens.iter().enumerate() {
+            let can_cut: bool = index - first >= 2 && lens.len() - index >= 2;
+            let last_cut: bool =
+                index + 2 == lens.len() && len + item + lens[index + 1] > Self::MAX_LEN;
+            let is_full: bool = len >= target || len + item > Self::MAX_LEN || last_cut;
+            if is_full && can_cut {
+                cuts.push(index);
+                (first, len) = (index, Self::HEADER_LEN + InnerPage::CHILD_LEN);
+            } else {
+                len += item;
+            }
+        }
         cuts
     }
 
@@ -362,6 +388,23 @@ mod tests {
         for (lens, min_items, expected) in test_cases {
             let cuts: Vec<usize> = Page::cuts_of(lens, *min_items);
             assert_eq!(cuts, *expected, "lens: {lens:?}, min_items: {min_items}");
+        }
+    }
+
+    #[test]
+    fn inner_cuts() {
+        let max: usize = Page::MAX_LEN;
+        let test_cases: &[(&[usize], &[usize])] = &[
+            (&[8, max], &[]),
+            (&[8, 100, max], &[]),
+            (&[8, max, 100, 100], &[2]),
+            (&[8, 1016, 3016, 1016], &[2]),
+            (&[8, 100, 100, max, 100, 100], &[3]),
+            (&[8, 100, 100, max, 100, 100, 100], &[3]),
+        ];
+        for (lens, expected) in test_cases {
+            let cuts: Vec<usize> = Page::inner_cuts(lens);
+            assert_eq!(cuts, *expected, "lens: {lens:?}");
         }
     }
 

@@ -33,7 +33,6 @@
 - Validate extreme `DiskOptions` values such as `cache_bytes == 0` and `checkpoint_log_bytes == 0`.
 - Revisit the dropped-checkpoint header overwrite assumption in `StoreHeader` before backing `BlockFile` with truly asynchronous I/O.
 - Leave `DiskSnapshot` output buffers unmodified if a stored large-value read fails partway through `get_many_into` or `scan_into`.
-- Account for the promoted separator key in `Page::cuts_of` for `InnerPage` so oversized inner pages split properly instead of staying unsplit or over-splitting.
 - Track a stuck state for early writes so commits don't rescan all dirty pages when no page is eligible to write early.
 - Try merging with the left sibling as well as the right in `Tree::merge_index` so empty leaves aren't stranded beside an oversized right sibling.
 - Deduplicate `PageTable::resized`, avoid the duplicate `encoded_len` walk in `Tree::balance`, and optimize `Tree::delete_range` so it doesn't clone all keys and descend the tree once per key.
