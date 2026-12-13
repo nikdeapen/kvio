@@ -594,13 +594,25 @@ impl PageTable {
         *self.holds().entry(time).or_default() += 1;
     }
 
+    /// Poisons the holds lock for tests.
+    #[cfg(test)]
+    pub(crate) fn poison_holds(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.holds();
+            panic!("poison holds");
+        }));
+    }
+
     /// Releases a hold of the pages used at the `time` or later.
+    ///
+    /// # Note
+    /// - Returns `false` if the holds lock is poisoned.
     ///
     /// # Panics
     /// - If there is no such hold.
-    pub(crate) fn release(&self, time: u64) {
+    pub(crate) fn release(&self, time: u64) -> bool {
         let Ok(mut holds) = self.holds.lock() else {
-            return;
+            return false;
         };
         debug_assert!(holds.contains_key(&time));
 
@@ -611,6 +623,7 @@ impl PageTable {
             }
         }
         self.stuck.store(false, Ordering::Release);
+        true
     }
 
     /// Drops pages from memory until they count for the `target` number of bytes or fewer.
@@ -1098,7 +1111,13 @@ mod tests {
                 true,
             ),
             ("hold", |table, _, _| table.hold(5), true),
-            ("release", |table, _, _| table.release(0), false),
+            (
+                "release",
+                |table, _, _| {
+                    let _ = table.release(0);
+                },
+                false,
+            ),
             (
                 "remove",
                 |table, [child, _, _], _| assert!(table.remove(child).is_some()),

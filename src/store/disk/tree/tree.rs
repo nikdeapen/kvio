@@ -264,8 +264,7 @@ impl Index for Tree {
     }
 
     fn release(&self, time: u64) -> bool {
-        self.pages.release(time);
-        self.is_over_cache()
+        self.pages.release(time) && self.is_over_cache()
     }
 
     fn trim(&mut self) {
@@ -2507,5 +2506,17 @@ mod tests {
         check_in(&saved, &file, &at_v1, 1);
         let _ = store.write().save(image);
         check(&store.read(), &model, 2);
+    }
+
+    #[test]
+    fn held_uses_drop_does_not_trim_when_holds_lock_is_poisoned() {
+        use crate::{HeldUses, IndexStore};
+
+        let store: IndexStore<Tree> = IndexStore::default();
+        store.write().set_cache_bytes(0);
+        let held: HeldUses<'_, Tree> = HeldUses::new(&store, 0);
+        store.read().pages.poison_holds();
+        assert!(!store.read().release(0));
+        drop(held);
     }
 }
