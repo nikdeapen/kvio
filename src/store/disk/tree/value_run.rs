@@ -1,4 +1,4 @@
-use crate::disk::{BlockBuf, BlockChain, BlockFile, BlockId, Encoding, StoreHeader};
+use crate::disk::{BlockBuf, BlockFile, BlockId, Encoding, StoreHeader};
 use crate::{Buffers, Error};
 
 /// Where a large value of a [Tree](crate::disk::Tree) is in a file: a run of blocks of its own.
@@ -123,7 +123,7 @@ impl ValueRun {
     /// - The buffer is left as it was if the read fails.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if the blocks go past the end of the file, or don't hold the value.
+    /// - [Error::Corrupt] if the blocks go past the end of the file, or don't hold the value.
     pub(crate) async fn read(
         &self,
         file: &impl BlockFile,
@@ -131,17 +131,17 @@ impl ValueRun {
     ) -> Result<(), Error> {
         let count: u64 = Self::blocks_for(self.len);
         let (Ok(blocks), Ok(len)) = (usize::try_from(count), usize::try_from(self.len)) else {
-            return Err(BlockChain::CORRUPT);
+            return Err(Error::Corrupt);
         };
         let file_blocks: u64 = file.blocks().await?;
         let end: Option<u64> = self.first.index().checked_add(count);
         if end.is_none_or(|end| end > file_blocks) {
-            return Err(BlockChain::CORRUPT);
+            return Err(Error::Corrupt);
         }
         let buffer: BlockBuf = file.read(self.first, BlockBuf::new(blocks)).await?;
         let bytes: &[u8] = &buffer.as_bytes()[..len];
         if crc32c::crc32c(bytes) != self.checksum {
-            return Err(BlockChain::CORRUPT);
+            return Err(Error::Corrupt);
         }
         Buffers::set_bytes(value, Some(bytes));
         Ok(())
@@ -231,7 +231,7 @@ mod tests {
         for (name, run) in [("other value", other), ("past the end", past)] {
             let mut buffer: Vec<u8> = b"old".to_vec();
             let read: Result<(), Error> = block_on(run.read(&file, &mut buffer));
-            assert_eq!(read, Err(BlockChain::CORRUPT), "case: {name}");
+            assert_eq!(read, Err(Error::Corrupt), "case: {name}");
             assert_eq!(buffer, b"old", "case: {name}");
         }
     }

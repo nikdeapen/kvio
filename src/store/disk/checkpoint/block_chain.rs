@@ -1,7 +1,6 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId};
 use std::collections::HashSet;
-use std::io::ErrorKind;
 use std::slice::ChunksExactMut;
 
 /// The rules for bytes that are stored over a chain of blocks.
@@ -17,12 +16,6 @@ impl BlockChain {
 
     /// The bytes that one block holds.
     pub(crate) const PART_LEN: usize = BlockBuf::BLOCK_SIZE - Self::PART_AT;
-
-    /// The error of a chain that isn't whole.
-    pub(crate) const CORRUPT: Error = Error::Io {
-        kind: ErrorKind::InvalidData,
-        os_code: None,
-    };
 
     /// The mark of a chain's block.
     const MARK: [u8; 4] = *b"kvch";
@@ -122,7 +115,7 @@ impl BlockChain {
     /// - It gives the chain's bytes, and its blocks in order.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if the chain isn't whole, or leaves the file, or loops.
+    /// - [Error::Corrupt] if the chain isn't whole, or leaves the file, or loops.
     pub(crate) async fn read<F: BlockFile>(
         file: &F,
         first: BlockId,
@@ -134,7 +127,7 @@ impl BlockChain {
         let mut next: u64 = first.index();
         while next != Self::END {
             if next >= len {
-                return Err(Self::CORRUPT);
+                return Err(Error::Corrupt);
             }
             let id: BlockId = BlockId::new(next);
             if !blocks.is_empty() {
@@ -142,12 +135,12 @@ impl BlockChain {
                     seen.insert(blocks[0]);
                 }
                 if !seen.insert(id) {
-                    return Err(Self::CORRUPT);
+                    return Err(Error::Corrupt);
                 }
             }
             blocks.push(id);
             let block: BlockBuf = file.read(id, BlockBuf::new(1)).await?;
-            next = Self::part(block.as_bytes(), &mut bytes).ok_or(Self::CORRUPT)?;
+            next = Self::part(block.as_bytes(), &mut bytes).ok_or(Error::Corrupt)?;
         }
         Ok((bytes, blocks))
     }
@@ -264,13 +257,13 @@ mod tests {
         let read = || block_on(BlockChain::read(&file, written[0]));
         assert!(read().is_ok());
         change(&file, written[1], 100);
-        assert_eq!(read(), Err(BlockChain::CORRUPT));
+        assert_eq!(read(), Err(Error::Corrupt));
         change(&file, written[1], 100);
         link(&file, written[2], written[0].index());
-        assert_eq!(read(), Err(BlockChain::CORRUPT));
+        assert_eq!(read(), Err(Error::Corrupt));
         link(&file, written[2], 5);
-        assert_eq!(read(), Err(BlockChain::CORRUPT));
+        assert_eq!(read(), Err(Error::Corrupt));
         let zeros = block_on(BlockChain::read(&file, BlockId::new(0)));
-        assert_eq!(zeros, Err(BlockChain::CORRUPT));
+        assert_eq!(zeros, Err(Error::Corrupt));
     }
 }

@@ -9,7 +9,6 @@ use crate::{
     Set, SetStamped, Store,
 };
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
 use std::ops::{Bound, Range, RangeBounds};
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -72,14 +71,6 @@ fn assert_within_cache(store: &DiskStore, options: DiskOptions, case: &str) {
 fn entries(store: &DiskStore) -> Result<Vec<KeyValue>, Error> {
     let (start, end): (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
     block_on(store.scan(start, end, Direction::Forward, usize::MAX))
-}
-
-/// Gets the kind of the I/O `error`.
-fn kind(error: Error) -> Option<ErrorKind> {
-    match error {
-        Error::Io { kind, .. } => Some(kind),
-        _ => None,
-    }
 }
 
 #[test]
@@ -336,18 +327,12 @@ fn a_broken_leaf_fails_only_its_reads() {
     tear(&file, block);
     let store: DiskStore = open(&file);
     assert_eq!(block_on(store.get(&key(0))), Ok(Some(value(0))));
-    assert_eq!(
-        kind(block_on(store.get(&first)).unwrap_err()),
-        Some(ErrorKind::InvalidData)
-    );
-    assert_eq!(
-        kind(entries(&store).unwrap_err()),
-        Some(ErrorKind::InvalidData)
-    );
+    assert_eq!(block_on(store.get(&first)).unwrap_err(), Error::Corrupt);
+    assert_eq!(entries(&store).unwrap_err(), Error::Corrupt);
     let sequence: u64 = store.sequence();
     assert_eq!(
-        kind(block_on(store.set(&first, b"x")).unwrap_err()),
-        Some(ErrorKind::InvalidData)
+        block_on(store.set(&first, b"x")).unwrap_err(),
+        Error::Corrupt
     );
     assert_eq!(store.sequence(), sequence);
     assert_eq!(block_on(store.set(&key(0), b"x")), Ok(()));

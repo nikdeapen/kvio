@@ -97,7 +97,7 @@ pub(crate) trait Index: Send + Sync {
     /// Loads the `missing` part of the index from the `file`.
     ///
     /// # Errors
-    /// - An I/O error if the part can't be read, or with `InvalidData` if it isn't whole.
+    /// - An I/O error if the part can't be read, or [Error::Corrupt] if it isn't whole.
     fn load(
         file: &Self::File,
         missing: Self::Missing,
@@ -149,7 +149,7 @@ pub(crate) trait Index: Send + Sync {
     /// - A version that sees the value must be pinned while it's read.
     ///
     /// # Errors
-    /// - An I/O error if the value can't be read, or with `InvalidData` if it isn't whole.
+    /// - An I/O error if the value can't be read, or [Error::Corrupt] if it isn't whole.
     fn read_value(
         file: &Self::File,
         stored: Self::Stored,

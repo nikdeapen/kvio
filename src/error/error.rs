@@ -18,6 +18,9 @@ pub enum Error {
     /// The file isn't a store of a format this crate knows.
     UnknownFormat,
 
+    /// The store's file is corrupt.
+    Corrupt,
+
     /// An I/O operation failed.
     Io {
         kind: io::ErrorKind,
@@ -45,6 +48,7 @@ impl Display for Error {
             Self::UnknownSavepoint => f.write_str("the savepoint isn't in the transaction"),
             Self::FileInUse => f.write_str("the store's file is open in another store"),
             Self::UnknownFormat => f.write_str("the file isn't a store of a known format"),
+            Self::Corrupt => f.write_str("the store's file is corrupt"),
             Self::Io {
                 kind,
                 os_code: Some(code),
@@ -93,6 +97,7 @@ mod tests {
             Error::UnknownFormat.to_string(),
             "the file isn't a store of a known format"
         );
+        assert_eq!(Error::Corrupt.to_string(), "the store's file is corrupt");
         assert_eq!(kind.to_string(), "I/O error: entity not found");
         assert!(os.to_string().ends_with("(os error 2)"));
     }

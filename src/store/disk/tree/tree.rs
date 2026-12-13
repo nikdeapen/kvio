@@ -1012,7 +1012,7 @@ impl Tree {
     /// - Their old values are dropped at the next commit, since no read can see them.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if the root page isn't whole.
+    /// - [Error::Corrupt] if the root page isn't whole.
     pub(crate) async fn read(
         file: &impl BlockFile,
         root: BlockId,
@@ -1052,14 +1052,14 @@ impl Tree {
     /// - Its large values stay in the file. A read reads them from there.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if the page isn't whole, or isn't at the level of the missing one.
+    /// - [Error::Corrupt] if the page isn't whole, or isn't at the level of the missing one.
     pub(crate) async fn load_page(
         file: &impl BlockFile,
         missing: MissingPage,
     ) -> Result<LoadedPage, Error> {
         let (page, children, blocks): ReadPage = Self::read_page(file, missing.block).await?;
         if page.level() != missing.level {
-            return Err(BlockChain::CORRUPT);
+            return Err(Error::Corrupt);
         }
         Ok(LoadedPage {
             missing,
@@ -1075,11 +1075,10 @@ impl Tree {
     /// - It gives the page, the first block of each of its children, and its own blocks.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if the page isn't whole.
+    /// - [Error::Corrupt] if the page isn't whole.
     async fn read_page(file: &impl BlockFile, first: BlockId) -> Result<ReadPage, Error> {
         let (bytes, blocks): (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
-        let (page, children): (Page, Vec<BlockId>) =
-            Page::decode(&bytes).ok_or(BlockChain::CORRUPT)?;
+        let (page, children): (Page, Vec<BlockId>) = Page::decode(&bytes).ok_or(Error::Corrupt)?;
         if let Page::Leaf(leaf) = &page {
             let file_blocks: u64 = file.blocks().await?;
             let valid: bool = leaf.runs().all(|run| {
@@ -1090,7 +1089,7 @@ impl Tree {
                 end.is_some_and(|end| end <= file_blocks)
             });
             if !valid {
-                return Err(BlockChain::CORRUPT);
+                return Err(Error::Corrupt);
             }
         }
         Ok((page, children, blocks))
@@ -2066,7 +2065,7 @@ mod tests {
                 block_on(BlockChain::write(&file, &blocks, bytes)).unwrap();
             }
             let read: Result<Tree, Error> = block_on(Tree::read_all(&file, BlockId::new(0), 1));
-            assert_eq!(read.err(), Some(BlockChain::CORRUPT), "case: {name}");
+            assert_eq!(read.err(), Some(Error::Corrupt), "case: {name}");
         }
         let file: MemoryFile = MemoryFile::new();
         block_on(BlockChain::write(&file, &[BlockId::new(0)], &leaf)).unwrap();
@@ -2451,7 +2450,7 @@ mod tests {
         let block: BlockId = BlockId::new(2);
         block_on(BlockChain::write(&file, &[block], &bytes)).unwrap();
         let read: Result<Tree, Error> = block_on(Tree::read(&file, block, 1));
-        assert_eq!(read.unwrap_err(), BlockChain::CORRUPT);
+        assert_eq!(read.unwrap_err(), Error::Corrupt);
     }
 
     #[test]

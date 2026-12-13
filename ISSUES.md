@@ -1,9 +1,5 @@
 # Issues
 
-## Error
-
-- Add a distinct corruption error variant instead of reusing `Error::Io` with `ErrorKind::InvalidData`.
-
 ## Store
 
 - Let gets scale with threads, since each one writes to the index's read lock, which every read shares.

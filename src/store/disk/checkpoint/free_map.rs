@@ -117,13 +117,13 @@ impl FreeMap {
     /// Reads the map whose last part starts at the `last` block of the `file`.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if a part isn't whole, or a file can't have the map.
+    /// - [Error::Corrupt] if a part isn't whole, or a file can't have the map.
     pub(crate) async fn read(file: &impl BlockFile, last: BlockId) -> Result<Self, Error> {
         let parts: Vec<(Vec<u8>, Vec<BlockId>)> = Self::read_parts(file, last).await?;
         let mut free: BlockRuns = BlockRuns::default();
         let (mut len, mut freed): (u64, BlockRuns) = (0, BlockRuns::default());
         for (bytes, _) in &parts {
-            (len, freed) = Self::apply(bytes, &mut free).ok_or(BlockChain::CORRUPT)?;
+            (len, freed) = Self::apply(bytes, &mut free).ok_or(Error::Corrupt)?;
         }
         let parts = parts.into_iter().map(|(_, blocks)| blocks);
         let map: Self = Self {
@@ -132,7 +132,7 @@ impl FreeMap {
             freed,
             parts: MapParts::new(parts.collect()),
         };
-        map.is_whole().then_some(map).ok_or(BlockChain::CORRUPT)
+        map.is_whole().then_some(map).ok_or(Error::Corrupt)
     }
 
     /// Reads the parts of the map from the base on, each as its bytes and its blocks.
@@ -141,7 +141,7 @@ impl FreeMap {
     /// - The last part starts at the `last` block of the `file`.
     ///
     /// # Errors
-    /// - [BlockChain::CORRUPT] if a part isn't whole, or the parts loop.
+    /// - [Error::Corrupt] if a part isn't whole, or the parts loop.
     async fn read_parts(
         file: &impl BlockFile,
         last: BlockId,
@@ -152,10 +152,10 @@ impl FreeMap {
         while next != Self::NO_PART {
             let first: BlockId = BlockId::new(next);
             if !seen.insert(first) {
-                return Err(BlockChain::CORRUPT);
+                return Err(Error::Corrupt);
             }
             let part: (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
-            next = Self::before(&part.0).ok_or(BlockChain::CORRUPT)?;
+            next = Self::before(&part.0).ok_or(Error::Corrupt)?;
             parts.push(part);
         }
         parts.reverse();
@@ -434,10 +434,7 @@ mod tests {
             write(&file, 4, bytes);
             let read: Result<FreeMap, Error> = block_on(FreeMap::read(&file, BlockId::new(4)));
             assert_eq!(read.is_ok(), *whole, "case: {name}");
-            assert!(
-                read.is_ok() || read == Err(BlockChain::CORRUPT),
-                "case: {name}"
-            );
+            assert!(read.is_ok() || read == Err(Error::Corrupt), "case: {name}");
         }
     }
 }

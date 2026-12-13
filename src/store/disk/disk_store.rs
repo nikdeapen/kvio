@@ -1,7 +1,7 @@
 use crate::disk::{
-    BlockAllocator, BlockChain, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions,
-    DiskSnapshot, DiskTransaction, FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment,
-    MapImage, PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
+    BlockAllocator, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions, DiskSnapshot,
+    DiskTransaction, FreeMap, Log, LogPosition, LogReader, LogRecord, LogSegment, MapImage,
+    PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage,
 };
 use crate::transact::Isolation;
 use crate::{Error, Index, IndexRead, IndexStore, KeyRange, KeyWrites, Store};
@@ -112,8 +112,8 @@ impl DiskStore {
     /// - A crash can cut the log short. Then the commits before the cut are kept, and no others.
     ///
     /// # Errors
-    /// - An I/O error with `InvalidData` if the tree's root page or the map isn't whole.
-    /// - An I/O error with `InvalidData` if a page that the log's commits change isn't whole.
+    /// - [Error::Corrupt] if the tree's root page or the map isn't whole.
+    /// - [Error::Corrupt] if a page that the log's commits change isn't whole.
     /// - [Error::FileInUse] if the file is open in another store.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -144,8 +144,8 @@ impl DiskStore {
     /// Opens the [DiskStore] in the `file` with the `options`, as [DiskStore::open] does.
     ///
     /// # Errors
-    /// - An I/O error with `InvalidData` if the tree's root page or the map isn't whole.
-    /// - An I/O error with `InvalidData` if a page that the log's commits change isn't whole.
+    /// - [Error::Corrupt] if the tree's root page or the map isn't whole.
+    /// - [Error::Corrupt] if a page that the log's commits change isn't whole.
     /// - [Error::UnknownFormat] if the file isn't a store.
     pub(crate) async fn open_in_with(file: StoreFile, options: DiskOptions) -> Result<Self, Error> {
         let opened: StoreHeader = StoreHeader::read(&file).await?;
@@ -159,7 +159,7 @@ impl DiskStore {
             .iter()
             .any(|segment| segment.index() < StoreHeader::END)
         {
-            return Err(BlockChain::CORRUPT);
+            return Err(Error::Corrupt);
         }
         let held = segments.iter().map(|segment| LogSegment::run(*segment));
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
@@ -1164,7 +1164,7 @@ mod tests {
         drop(store);
         tear(&file, root, 100);
         let broken = block_on(DiskStore::open_in(StoreFile::Fault(file)));
-        assert_eq!(kind(broken.unwrap_err()), Some(ErrorKind::InvalidData));
+        assert_eq!(broken.unwrap_err(), Error::Corrupt);
     }
 
     /// Reads the run of the first large value of the root of the store in the `file`.
@@ -1189,7 +1189,7 @@ mod tests {
         drop(store);
         tear(&file, map, 30);
         let broken = block_on(DiskStore::open_in(StoreFile::Fault(file)));
-        assert_eq!(kind(broken.unwrap_err()), Some(ErrorKind::InvalidData));
+        assert_eq!(broken.unwrap_err(), Error::Corrupt);
     }
 
     #[test]
@@ -1209,8 +1209,7 @@ mod tests {
             block_on(store.get(b"a")).map(drop),
             block_on(store.scan(all.0, all.1, Direction::Forward, 10)).map(drop),
         ];
-        let broken: [Result<(), Option<ErrorKind>>; 2] = broken.map(|read| read.map_err(kind));
-        assert_eq!(broken, [Err(Some(ErrorKind::InvalidData)); 2]);
+        assert_eq!(broken, [Err(Error::Corrupt); 2]);
         assert_eq!(block_on(store.exists(b"a")), Ok(true));
         assert_eq!(block_on(store.get(b"b")), Ok(Some(b"2".to_vec())));
         let keys = block_on(store.scan_keys(all.0, all.1, Direction::Forward, 10));
@@ -1219,13 +1218,13 @@ mod tests {
         let mut values: Vec<Option<Vec<u8>>> = vec![Some(b"keep".to_vec())];
         let failed: Error =
             block_on(snapshot.get_many_into(&[b"b", b"a"], &mut values)).unwrap_err();
-        assert_eq!(kind(failed), Some(ErrorKind::InvalidData));
+        assert_eq!(failed, Error::Corrupt);
         assert_eq!(values, vec![Some(b"keep".to_vec())]);
         let mut scanned: Vec<KeyValue> = vec![entry(b"keep", b"value")];
         let failed: Error =
             block_on(snapshot.scan_into(all.0, all.1, Direction::Forward, 10, &mut scanned))
                 .unwrap_err();
-        assert_eq!(kind(failed), Some(ErrorKind::InvalidData));
+        assert_eq!(failed, Error::Corrupt);
         assert_eq!(scanned, vec![entry(b"keep", b"value")]);
     }
 
