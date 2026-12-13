@@ -289,6 +289,9 @@ impl Index for Tree {
         ranges: &[KeyRange],
         mut keys: impl Iterator<Item = &'k [u8]>,
     ) -> Option<MissingPage> {
+        if !self.pages.has_unread() {
+            return None;
+        }
         let in_ranges: Option<MissingPage> = ranges.iter().find_map(|(start, end)| {
             let (start, end) = (
                 start.as_ref().map(Vec::as_slice),
@@ -297,7 +300,7 @@ impl Index for Tree {
             let mut entries = self.range(start, end, Direction::Forward);
             entries.find_map(Result::err)
         });
-        let in_keys = || keys.find_map(|key| self.path(key).err());
+        let in_keys = || keys.find_map(|key| self.leaf(key).err());
         let mut waiting = self.shrunk.iter();
         let in_merges = || waiting.find_map(|(key, level)| self.missing_merge(key, *level));
         in_ranges.or_else(in_keys).or_else(in_merges)
@@ -516,14 +519,13 @@ impl Tree {
         let Some(Page::Leaf(leaf)) = self.pages.page_mut(id) else {
             return;
         };
-        let is_added: bool = leaf.get(key).is_none();
         let mut retired: Vec<BlockId> = Vec::default();
-        let is_written: bool = leaf.write(key, version, value, horizon, &mut retired);
-        let stale: Option<u64> = leaf.get(key).and_then(LeafEntry::stale_version);
-        self.pages.retire(retired);
-        if !is_written {
+        let Some((is_added, stale)) =
+            leaf.write_tracked(key, version, value, horizon, &mut retired)
+        else {
             return;
-        }
+        };
+        self.pages.retire(retired);
         if let Some(stale) = stale {
             self.queue_stale(stale, key);
         }

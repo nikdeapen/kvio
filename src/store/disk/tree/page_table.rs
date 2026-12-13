@@ -54,6 +54,9 @@ pub(crate) struct PageTable {
     /// The changed pages in memory.
     changed: PageSet,
 
+    /// The number of pages in the table that are yet to be read from the file.
+    unread: usize,
+
     /// The pages to drop next, most recently used first, each with the time of its last use then.
     picks: Vec<(u64, PageId)>,
 
@@ -418,6 +421,7 @@ impl PageTable {
     /// - It's yet to be read. It's given as the [MissingPage] to read.
     pub(crate) fn add_unread(&mut self, block: BlockId, level: u8) -> MissingPage {
         let added: u64 = self.tick();
+        self.unread += 1;
         let id: PageId = self.add_slot(SlotPage::Unread { block, level }, added);
         MissingPage {
             id,
@@ -499,6 +503,9 @@ impl PageTable {
 
         let time: u64 = self.tick();
         let slot: Slot = mem::take(&mut self.slots[id.index()]);
+        if matches!(slot.page, SlotPage::Unread { .. }) {
+            self.unread -= 1;
+        }
         self.slots[id.index()].added = time;
         self.memory_len -= slot.counted_len();
         self.retired.extend(slot.blocks().iter().copied());
@@ -523,6 +530,7 @@ impl PageTable {
         let used: u64 = self.tick();
         let memory: InMemory = InMemory::new(page, blocks, missing.added, used);
         self.memory_len += memory.len;
+        self.unread -= 1;
         self.slots[missing.id.index()].page = SlotPage::InMemory(Box::new(memory));
         self.place(missing.id);
     }
@@ -530,6 +538,11 @@ impl PageTable {
 
 impl PageTable {
     //! Memory
+
+    /// Checks whether any page in the table is yet to be read from the file.
+    pub(crate) fn has_unread(&self) -> bool {
+        self.unread > 0
+    }
 
     /// Gets the number of bytes that the pages count for, as of the last count.
     ///
@@ -558,7 +571,14 @@ impl PageTable {
             let members = slots.filter(|(_, slot)| is_member(slot));
             members.map(|(index, _)| PageId::new(index)).collect()
         };
-        self.unchanged.ids().eq(ids_of(&is_unchanged)) && self.changed.ids().eq(ids_of(&is_changed))
+        let unread: usize = self
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot.page, SlotPage::Unread { .. }))
+            .count();
+        self.unread == unread
+            && self.unchanged.ids().eq(ids_of(&is_unchanged))
+            && self.changed.ids().eq(ids_of(&is_changed))
     }
 
     /// Counts the lengths of the pages that may have changed since they were counted.
@@ -802,6 +822,7 @@ impl PageTable {
             panic!("the page isn't in memory: {id:?}");
         };
         slot.added = time;
+        self.unread += 1;
         self.memory_len -= memory.len;
         self.place(id);
         if let Page::Inner(inner) = memory.page.as_ref() {
@@ -815,6 +836,9 @@ impl PageTable {
     fn free_slot(&mut self, id: PageId) {
         debug_assert!(self.slots[id.index()].memory().is_none());
 
+        if matches!(self.slots[id.index()].page, SlotPage::Unread { .. }) {
+            self.unread -= 1;
+        }
         let added: u64 = self.tick();
         self.slots[id.index()] = Slot {
             added,

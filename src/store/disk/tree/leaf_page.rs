@@ -142,6 +142,7 @@ impl LeafPage {
     /// - The versions of the key that no read from the `horizon` on can see are dropped.
     /// - The blocks of the runs of the dropped versions go to the `retired` blocks.
     /// - It gives whether the page changed.
+    #[cfg(test)]
     pub(crate) fn write(
         &mut self,
         key: &[u8],
@@ -150,6 +151,19 @@ impl LeafPage {
         horizon: u64,
         retired: &mut Vec<BlockId>,
     ) -> bool {
+        self.write_tracked(key, version, value, horizon, retired)
+            .is_some()
+    }
+
+    /// Writes `value` to `key` in one lookup, returning `(is_added, stale_version)` if changed.
+    pub(crate) fn write_tracked(
+        &mut self,
+        key: &[u8],
+        version: u64,
+        value: Option<Vec<u8>>,
+        horizon: u64,
+        retired: &mut Vec<BlockId>,
+    ) -> Option<(bool, Option<u64>)> {
         match (self.search(key), value) {
             (Ok(index), value) => {
                 let entry: &mut LeafEntry = &mut self.entries[index];
@@ -158,9 +172,11 @@ impl LeafPage {
                 entry.write(version, value, horizon, retired);
                 if entry.is_empty() {
                     self.entries.remove(index);
+                    Some((false, None))
                 } else {
                     self.entries_encoded_len += entry.encoded_len();
                     self.large_len += entry.large_len();
+                    Some((false, entry.stale_version()))
                 }
             }
             (Err(index), Some(value)) => {
@@ -168,10 +184,10 @@ impl LeafPage {
                 self.entries_encoded_len += entry.encoded_len();
                 self.large_len += entry.large_len();
                 self.entries.insert(index, entry);
+                Some((true, None))
             }
-            (Err(_), None) => return false,
+            (Err(_), None) => None,
         }
-        true
     }
 
     /// Deletes the live entries between the `start` and the `end`, at the `version`.
