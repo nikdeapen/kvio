@@ -385,7 +385,9 @@ impl Tree {
         let is_added: bool = leaf.get(key).is_none();
         let mut retired: Vec<BlockId> = Vec::default();
         let is_written: bool = leaf.write(key, version, value, horizon, &mut retired);
-        let is_stale: bool = leaf.get(key).is_some_and(|entry| entry.len() > 1);
+        let is_stale: bool = leaf
+            .get(key)
+            .is_some_and(|entry| entry.stale_version().is_some());
         self.pages.retire(retired);
         if !is_written {
             return;
@@ -979,7 +981,10 @@ impl Tree {
     /// - A leaf that was read can have old values that no read can see now.
     fn add_stale(&mut self, leaf: &LeafPage) {
         let version: u64 = self.version;
-        let stale = leaf.entries().iter().filter(|entry| entry.len() > 1);
+        let stale = leaf
+            .entries()
+            .iter()
+            .filter(|entry| entry.stale_version().is_some());
         self.stale
             .extend(stale.map(|entry| (version, entry.key.clone())));
     }

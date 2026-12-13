@@ -103,6 +103,7 @@ impl LeafEntry {
     }
 
     /// Gets the number of versions.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.versions.len()
     }
@@ -110,6 +111,21 @@ impl LeafEntry {
     /// Gets the version of the newest commit that wrote the key, unless the entry has no versions.
     pub(crate) fn newest(&self) -> Option<u64> {
         self.versions.first().map(|newest| newest.version)
+    }
+
+    /// Gets the lowest horizon at which pruning drops a version, if any version can be dropped.
+    pub(crate) fn stale_version(&self) -> Option<u64> {
+        if self.versions.len() > 1 {
+            Some(self.versions[self.versions.len() - 2].version)
+        } else if self
+            .versions
+            .first()
+            .is_some_and(|version| version.value.is_none())
+        {
+            Some(0)
+        } else {
+            None
+        }
     }
 
     /// Checks whether the entry has no versions left.
@@ -235,6 +251,13 @@ impl LeafEntry {
             let is_value: bool = self.versions[seen].value.is_some();
             let dropped = self.versions.drain(seen + usize::from(is_value)..);
             retired.extend(dropped.flat_map(|version| version.run_blocks()));
+        }
+        while self
+            .versions
+            .last()
+            .is_some_and(|version| version.value.is_none())
+        {
+            self.versions.pop();
         }
         self.versions.len() != len
     }
@@ -517,6 +540,17 @@ mod tests {
         let mut retired: Vec<BlockId> = Vec::default();
         replaced.write(1, Some(b"1".to_vec()), 0, &mut retired);
         assert_eq!(retired, run.blocks());
+    }
+
+    #[test]
+    fn prune_drops_trailing_deletes() {
+        let mut deleted: LeafEntry = entry(&[(2, None), (3, None)]);
+        assert!(deleted.prune(2, &mut Vec::default()));
+        assert!(deleted.is_empty());
+        let mut replaced: LeafEntry = entry(&[(2, None), (3, None), (4, Some(b"4"))]);
+        assert!(replaced.prune(2, &mut Vec::default()));
+        assert_eq!(versions(&replaced), [(4, Some(b"4".as_slice()))]);
+        assert_eq!(replaced.stale_version(), None);
     }
 
     #[test]
