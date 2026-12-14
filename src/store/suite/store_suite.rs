@@ -227,6 +227,7 @@ macro_rules! store_suite {
             @topic $new; prefixes_and_batches;
             prefix_operations,
             batch_writes_are_atomic,
+            scan_cursor_paginates,
         );
         $crate::store::suite::store_suite!(
             @topic $new; randomized;

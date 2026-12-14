@@ -1,6 +1,7 @@
 use crate::store::suite::block_on;
 use crate::transact::Transaction;
-use crate::{Delete, DeleteRange, Direction, KeyValue, Set, Store};
+use crate::{Delete, DeleteRange, Direction, KeyValue, ScanCursor, Set, Store};
+use std::ops::Bound;
 
 /// Tests prefix scanning, counting, and deletion including `0xff` and empty prefixes.
 pub(crate) fn prefix_operations<S: Store>(store: &S) {
@@ -89,4 +90,80 @@ pub(crate) fn batch_writes_are_atomic<S: Store>(store: &S) {
     assert_eq!(block_on(store.get(b"t1")), Ok(Some(b"a".to_vec())));
     assert_eq!(block_on(store.get(b"t2")), Ok(Some(b"b".to_vec())));
     assert_eq!(block_on(store.get(b"k2")), Ok(None));
+}
+
+/// Tests streaming cursor pagination in forward, reverse, prefix, and batch modes.
+pub(crate) fn scan_cursor_paginates<S: Store>(store: &S) {
+    block_on(store.set_many(&[
+        (b"", b"empty"),
+        (b"a/1", b"1"),
+        (b"a/2", b"2"),
+        (b"a/3", b"3"),
+        (b"a/4", b"4"),
+        (b"a/5", b"5"),
+        (b"b/1", b"b1"),
+    ]))
+    .unwrap();
+
+    let snapshot = store.snapshot();
+    // Forward pagination across multiple small batches.
+    let mut forward: Vec<KeyValue> = Vec::default();
+    let mut cursor = ScanCursor::new(
+        &snapshot,
+        Bound::Unbounded,
+        Bound::Unbounded,
+        Direction::Forward,
+        2,
+    );
+    while let Some((key, value)) = block_on(cursor.next()).unwrap() {
+        forward.push((key.to_vec(), value.to_vec()));
+    }
+    assert_eq!(forward.len(), 7);
+    assert_eq!(forward[0], (b"".to_vec(), b"empty".to_vec()));
+    assert_eq!(forward[6], (b"b/1".to_vec(), b"b1".to_vec()));
+
+    // Reverse pagination including reaching the empty key.
+    let mut reverse: Vec<KeyValue> = Vec::default();
+    let mut rev_cursor = ScanCursor::new(
+        &snapshot,
+        Bound::Unbounded,
+        Bound::Unbounded,
+        Direction::Reverse,
+        3,
+    );
+    while let Some(batch) = block_on(rev_cursor.next_batch()).unwrap() {
+        reverse.extend_from_slice(batch);
+    }
+    forward.reverse();
+    assert_eq!(reverse, forward);
+
+    // Prefix cursor on a transaction sees uncommitted writes and deletes.
+    let tx = store.begin();
+    block_on(tx.set(b"a/6", b"6")).unwrap();
+    block_on(tx.delete(b"a/2")).unwrap();
+    let mut prefix_keys: Vec<Vec<u8>> = Vec::default();
+    let mut prefix_cursor = ScanCursor::prefix(&tx, b"a/", Direction::Forward, 2);
+    while let Some((key, _)) = block_on(prefix_cursor.next()).unwrap() {
+        prefix_keys.push(key.to_vec());
+    }
+    assert_eq!(
+        prefix_keys,
+        vec![
+            b"a/1".to_vec(),
+            b"a/3".to_vec(),
+            b"a/4".to_vec(),
+            b"a/5".to_vec(),
+            b"a/6".to_vec(),
+        ]
+    );
+
+    // Inverted bounds yield nothing immediately, and batch_size 0 clamps to 1.
+    let mut empty = ScanCursor::new(
+        &snapshot,
+        Bound::Included(b"z"),
+        Bound::Included(b"a"),
+        Direction::Forward,
+        0,
+    );
+    assert_eq!(block_on(empty.next()).unwrap(), None);
 }
