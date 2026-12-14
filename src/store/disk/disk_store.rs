@@ -1,8 +1,8 @@
 use crate::disk::{
-    BlockAllocator, BlockBuf, BlockFile, BlockId, CheckpointTurn, Checkpoints, DiskOptions,
-    DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log, LogPosition,
-    LogReader, LogRecord, LogSegment, MapImage, PendingImage, StdFile, StoreFile, StoreHeader,
-    Tree, TreeImage, ValueRun,
+    BlockAllocator, BlockBuf, BlockFile, BlockId, BlockRuns, CheckpointTurn, Checkpoints,
+    DiskOptions, DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log,
+    LogPosition, LogReader, LogRecord, LogSegment, MapImage, PendingImage, StdFile, StoreFile,
+    StoreHeader, Tree, TreeImage, ValueRun,
 };
 use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::path::Path;
 
 /// A key-value store in a file.
@@ -213,14 +213,35 @@ impl DiskStore {
         let store: IndexStore<Tree> = IndexStore::new(tree);
         let segments: Vec<BlockId> =
             LogReader::read_segments(&file, opened.log, opened.salt).await?;
-        if segments
-            .iter()
-            .any(|segment| segment.index() < StoreHeader::END)
-        {
-            return Err(Error::Corrupt);
+        let mut map_blocks: BlockRuns = BlockRuns::default();
+        for block in map.parts().blocks() {
+            map_blocks.insert(block.index()..block.index() + 1);
         }
+        let mut log_runs: BlockRuns = BlockRuns::default();
+        for segment in &segments {
+            if segment.index() < StoreHeader::END {
+                return Err(Error::Corrupt);
+            }
+            let run: Range<u64> = LogSegment::run(*segment);
+            if run.end > BlockId::MAX_INDEX + 1
+                || log_runs.is_overlapping(&run)
+                || map_blocks.is_overlapping(&run)
+            {
+                return Err(Error::Corrupt);
+            }
+            log_runs.insert(run);
+        }
+        let root_runs: Vec<Range<u64>> = store.read().root_runs();
         let held = segments.iter().map(|segment| LogSegment::run(*segment));
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
+        for run in &root_runs {
+            if allocator.is_free_or_past(run)
+                || map_blocks.is_overlapping(run)
+                || log_runs.is_overlapping(run)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
         Self::replay(&file, &mut allocator, opened, &store).await?;
         let header: StoreHeader =
             if Self::is_clean_open(&file, &mut allocator, &store, opened, &segments).await? {
@@ -368,7 +389,7 @@ impl DiskStore {
         // The position comes before the image, so every commit after the image is after it.
         let start: LogPosition = self.log.position();
         let latest: StoreHeader = turn.header();
-        let Some(image) = self.image(latest.sequence) else {
+        let Some(image) = self.image(latest.sequence).await? else {
             return Ok(());
         };
         let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
@@ -545,11 +566,26 @@ impl DiskStore {
     /// # Note
     /// - Its pages take free blocks of the file. So does its map of the free blocks.
     /// - The map is made once the tree is unlocked, so commits don't wait for it.
-    fn image(&self, latest: u64) -> Option<TreeImage> {
-        let mut image: TreeImage = self.pages_image(latest)?;
-        let map: MapImage = self.log.map_image(image.freed());
+    ///
+    /// # Errors
+    /// - [Error::Corrupt] if the retired blocks disagree with the block allocator.
+    async fn image(&self, latest: u64) -> Result<Option<TreeImage>, Error> {
+        let Some(mut image) = self.pages_image(latest) else {
+            return Ok(None);
+        };
+        if image.has_block_conflict() {
+            self.log.free(&image.blocks()).await;
+            return Err(Error::Corrupt);
+        }
+        let map: MapImage = match self.log.map_image(image.freed()) {
+            Ok(map) => map,
+            Err(error) => {
+                self.log.free(&image.blocks()).await;
+                return Err(error);
+            }
+        };
         image.add_map(map);
-        Some(image)
+        Ok(Some(image))
     }
 
     /// Makes an image of the changed pages without a map, as [DiskStore::image] does.
@@ -606,7 +642,7 @@ impl DiskStore {
         number: u64,
         segments: &[BlockId],
     ) -> Result<StoreHeader, Error> {
-        let image: TreeImage = Self::image_with_map(allocator, store, segments);
+        let image: TreeImage = Self::image_with_map(allocator, store, segments)?;
         image.write(file).await?;
         let header: StoreHeader = Self::write_header(file, allocator, number, &image).await?;
         let free: Vec<BlockId> = store.write().save(image);
@@ -622,21 +658,27 @@ impl DiskStore {
     /// # Note
     /// - Its pages and its map take free blocks of the `allocator`.
     /// - The old log's `segments` are free in the map.
+    ///
+    /// # Errors
+    /// - [Error::Corrupt] if the retired blocks or segments disagree with the block allocator.
     fn image_with_map(
         allocator: &mut BlockAllocator,
         store: &IndexStore<Tree>,
         segments: &[BlockId],
-    ) -> TreeImage {
+    ) -> Result<TreeImage, Error> {
         let plan: ImagePlan = store.read().plan_image();
         let mut image: TreeImage = plan.encode(|count| allocator.alloc_run(count));
+        if image.has_block_conflict() {
+            return Err(Error::Corrupt);
+        }
         let freed = image
             .freed()
             .iter()
             .map(|block| block.index()..block.index() + 1);
         let log = segments.iter().map(|segment| LogSegment::run(*segment));
-        let map: MapImage = allocator.map_image(freed.chain(log));
+        let map: MapImage = allocator.try_map_image(freed.chain(log))?;
         image.add_map(map);
-        image
+        Ok(image)
     }
 
     /// Writes the header with the `number`, which names the root page and the map of the `image`.
@@ -2003,6 +2045,97 @@ mod tests {
             );
             assert_eq!(std::fs::read(path.path()).unwrap(), *bytes, "case: {name}");
         }
+    }
+
+    #[test]
+    fn open_rejects_cross_structure_block_conflicts() {
+        use crate::disk::BlockChange;
+
+        let make_store = || -> (FaultFile, StoreHeader) {
+            let file: FaultFile = FaultFile::new();
+            let store: DiskStore =
+                block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+            assert_eq!(block_on(store.set(b"k", b"v")), Ok(()));
+            assert_eq!(block_on(store.close()), Ok(()));
+            let header: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+            (file, header)
+        };
+
+        // Reject overlapping log segments when segment 0 names segment 0 + 1 as next.
+        {
+            let (file, header): (FaultFile, StoreHeader) = make_store();
+            let seg0: LogSegment = LogSegment {
+                salt: header.salt,
+                number: 0,
+                next: BlockId::new(header.log.segment.index() + 1),
+            };
+            block_on(file.write(header.log.segment, seg0.to_block())).unwrap();
+            block_on(file.sync()).unwrap();
+            assert_eq!(
+                block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap_err(),
+                Error::Corrupt
+            );
+        }
+
+        // Reject a log segment that overlaps the free map block.
+        {
+            let (file, mut header): (FaultFile, StoreHeader) = make_store();
+            header.log.segment = BlockId::new(header.map.index());
+            header.number += 1;
+            block_on(header.write(&file)).unwrap();
+            assert_eq!(
+                block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap_err(),
+                Error::Corrupt
+            );
+        }
+
+        // Reject a root block that is marked free in the free map.
+        {
+            let (file, header): (FaultFile, StoreHeader) = make_store();
+            let root: u64 = header.root.index();
+            let len: u64 = header.log.segment.index() + LogSegment::BLOCKS;
+            let changes: [BlockChange; 1] = [BlockChange::Freed(root..root + 1)];
+            let bytes: Vec<u8> =
+                FreeMap::encode(None, len, changes.into_iter(), &BlockRuns::default());
+            block_on(BlockChain::write(&file, &[header.map], &bytes)).unwrap();
+            block_on(file.sync()).unwrap();
+            assert_eq!(
+                block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap_err(),
+                Error::Corrupt
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_returns_corrupt_when_lazy_page_was_marked_free() {
+        use crate::disk::BlockChange;
+
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+        // Insert enough keys to create a two-level tree with multiple leaf pages.
+        for i in 0u32..200 {
+            let key: String = format!("k{i:04}");
+            assert_eq!(block_on(store.set(key.as_bytes(), &[7; 80])), Ok(()));
+        }
+        assert_eq!(block_on(store.close()), Ok(()));
+        let header: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+        let (root_bytes, _): (Vec<u8>, Vec<BlockId>) =
+            block_on(BlockChain::read(&file, header.root)).unwrap();
+        let (_, children): (Page, Vec<BlockId>) = Page::decode(&root_bytes).unwrap();
+        assert!(!children.is_empty());
+        let victim: u64 = children[0].index();
+        // Rewrite FreeMap so the unread child leaf is marked free while root stays allocated.
+        let len: u64 = header.log.segment.index() + LogSegment::BLOCKS;
+        let changes: [BlockChange; 1] = [BlockChange::Freed(victim..victim + 1)];
+        let bytes: Vec<u8> = FreeMap::encode(None, len, changes.into_iter(), &BlockRuns::default());
+        block_on(BlockChain::write(&file, &[header.map], &bytes)).unwrap();
+        block_on(file.sync()).unwrap();
+
+        let store: DiskStore = block_on(DiskStore::open_in(StoreFile::Fault(file))).unwrap();
+        // Modifying a key in the victim leaf and checkpointing must return Corrupt, not panic.
+        assert_eq!(block_on(store.set(b"k0000", b"updated")), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Err(Error::Corrupt));
     }
 
     crate::store::suite::store_suite!(new_store());

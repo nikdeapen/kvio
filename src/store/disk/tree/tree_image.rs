@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::disk::{
-    BlockChain, BlockFile, BlockId, MapImage, Page, PageId, PageImage, ValueImage, ValueRun,
+    BlockChain, BlockFile, BlockId, BlockRuns, MapImage, Page, PageId, PageImage, ValueImage,
+    ValueRun,
 };
 use std::sync::Arc;
 
@@ -234,6 +235,26 @@ impl TreeImage {
         let values = self.values.iter().flat_map(|value| value.run.blocks());
         let map = self.map.blocks().iter().copied();
         pages.chain(values).chain(map).collect()
+    }
+
+    /// Checks whether any retired block overlaps a newly allocated block of this image.
+    pub(crate) fn has_block_conflict(&self) -> bool {
+        if self.freed.is_empty() {
+            return false;
+        }
+        let mut allocated: BlockRuns = BlockRuns::default();
+        for page in &self.pages {
+            for block in &page.blocks {
+                allocated.add(block.index()..block.index() + 1);
+            }
+        }
+        for value in &self.values {
+            let start: u64 = value.run.first().index();
+            allocated.add(start..start + ValueRun::blocks_for(value.run.len()));
+        }
+        self.freed
+            .iter()
+            .any(|block| allocated.is_overlapping(&(block.index()..block.index() + 1)))
     }
 }
 

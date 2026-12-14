@@ -514,25 +514,25 @@ impl<F: BlockFile> Log<F> {
     /// - Save it once its checkpoint is on disk. See [Log::save_map].
     /// - A new base is encoded while the allocator is unlocked, so a flush doesn't wait for it.
     ///
-    /// # Panics
-    /// - If one of the `freed` blocks isn't in use.
-    pub(crate) fn map_image(&self, freed: &[BlockId]) -> MapImage {
-        match self.start_map(freed) {
-            MapStart::Part(image) => image,
+    /// # Errors
+    /// - [Error::Corrupt] if a freed block is invalid, already free, duplicated, or in the map.
+    pub(crate) fn map_image(&self, freed: &[BlockId]) -> Result<MapImage, Error> {
+        match self.start_map(freed)? {
+            MapStart::Part(image) => Ok(image),
             MapStart::Base(mut base) => {
                 base.encode();
-                self.allocator().end_base(base)
+                Ok(self.allocator().end_base(base))
             }
         }
     }
 
     /// Starts the image of the map that [Log::map_image] makes.
-    fn start_map(&self, freed: &[BlockId]) -> MapStart {
+    fn start_map(&self, freed: &[BlockId]) -> Result<MapStart, Error> {
         let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
         let segments: Vec<BlockId> = self.state().segments.clone();
         let segments = segments.iter().map(|segment| LogSegment::run(*segment));
         let freed = freed.iter().map(|block| block.index()..block.index() + 1);
-        allocator.start_map(freed.chain(segments))
+        allocator.try_start_map(freed.chain(segments))
     }
 
     /// Saves the map of the last image made, once its checkpoint is on disk.
@@ -1113,7 +1113,7 @@ mod tests {
         assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
         assert_eq!(block_on(log.sync()), Ok(()));
         let first: BlockId = log.alloc_run(2);
-        let image: MapImage = log.map_image(&[first]);
+        let image: MapImage = log.map_image(&[first]).unwrap();
         assert_eq!(image.first(), BlockId::new(515));
         block_on(image.write(log.file())).unwrap();
         let (part, _): (Vec<u8>, Vec<BlockId>) =

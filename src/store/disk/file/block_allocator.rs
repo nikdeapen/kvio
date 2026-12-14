@@ -1,5 +1,7 @@
+use crate::Error;
 use crate::disk::{
     BlockChain, BlockChange, BlockId, BlockRuns, FreeMap, MapBase, MapImage, MapParts, MapStart,
+    StoreHeader,
 };
 use std::mem;
 use std::ops::Range;
@@ -126,6 +128,14 @@ impl BlockAllocator {
             .find_run(count)
             .is_some_and(|start| start < block.index())
     }
+
+    /// Checks whether any block in `run` is out of bounds or already free.
+    pub(crate) fn is_free_or_past(&self, run: &Range<u64>) -> bool {
+        run.start < StoreHeader::END
+            || run.start >= run.end
+            || run.end > self.len
+            || self.free.is_overlapping(run)
+    }
 }
 
 impl BlockAllocator {
@@ -212,39 +222,66 @@ impl BlockAllocator {
     /// - Its blocks are free blocks, taken one at a time.
     /// - Save it once its checkpoint is on disk. See [BlockAllocator::save_map].
     ///
-    /// # Panics
-    /// - If a freed block is free now, or past the length.
-    pub(crate) fn map_image(&mut self, freed: impl IntoIterator<Item = Range<u64>>) -> MapImage {
-        match self.start_map(freed) {
-            MapStart::Part(image) => image,
+    /// # Errors
+    /// - [Error::Corrupt] if a freed run is invalid, already free, duplicated, or in the map.
+    pub(crate) fn try_map_image(
+        &mut self,
+        freed: impl IntoIterator<Item = Range<u64>>,
+    ) -> Result<MapImage, Error> {
+        match self.try_start_map(freed)? {
+            MapStart::Part(image) => Ok(image),
             MapStart::Base(mut base) => {
                 base.encode();
-                self.end_base(base)
+                Ok(self.end_base(base))
             }
         }
     }
 
-    /// Starts the image of the map as [BlockAllocator::map_image] makes it.
+    /// Makes the image of the map as [BlockAllocator::try_map_image] does, panicking on corruption.
+    #[cfg(test)]
+    pub(crate) fn map_image(&mut self, freed: impl IntoIterator<Item = Range<u64>>) -> MapImage {
+        self.try_map_image(freed)
+            .expect("freed runs must be valid and in use")
+    }
+
+    /// Starts the image of the map as [BlockAllocator::try_map_image] makes it.
     ///
     /// # Note
     /// - It gives the image of a part, or a new base to encode, then to end.
     /// - The base has the free blocks until it ends. See [BlockAllocator::end_base].
     ///
-    /// # Panics
-    /// - If a freed block is free now, or past the length.
-    pub(crate) fn start_map(&mut self, freed: impl IntoIterator<Item = Range<u64>>) -> MapStart {
-        self.unsaved.append(&mut self.changes);
+    /// # Errors
+    /// - [Error::Corrupt] if a freed run is invalid, already free, duplicated, or in the map.
+    pub(crate) fn try_start_map(
+        &mut self,
+        freed: impl IntoIterator<Item = Range<u64>>,
+    ) -> Result<MapStart, Error> {
         let mut runs: BlockRuns = BlockRuns::default();
         for run in freed {
-            debug_assert!(run.end <= self.len && !self.free.is_overlapping(&run));
-
+            if self.is_free_or_past(&run) || runs.is_overlapping(&run) {
+                return Err(Error::Corrupt);
+            }
             runs.insert(run);
         }
+        for block in self.map.blocks() {
+            let run: Range<u64> = block.index()..block.index() + 1;
+            if runs.is_overlapping(&run) {
+                return Err(Error::Corrupt);
+            }
+        }
+        self.unsaved.append(&mut self.changes);
         let len: usize = FreeMap::encoded_len(self.unsaved.len(), runs.len());
         match self.map.is_due(BlockChain::blocks_for(len)) {
-            true => MapStart::Base(self.start_base(runs)),
-            false => MapStart::Part(self.part_image(runs)),
+            true => Ok(MapStart::Base(self.start_base(runs))),
+            false => Ok(MapStart::Part(self.part_image(runs))),
         }
+    }
+
+    /// Starts the image of the map as [BlockAllocator::try_start_map] does, panicking on corruption.
+    #[cfg(test)]
+    pub(crate) fn start_map(&mut self, freed: impl IntoIterator<Item = Range<u64>>) -> MapStart {
+        self.try_start_map(freed)
+            .expect("freed runs must be valid and in use")
     }
 
     /// Starts a new base of the map, which frees the `freed` blocks.
@@ -636,5 +673,31 @@ mod tests {
                 "held: {held:?}"
             );
         }
+    }
+
+    #[test]
+    fn try_start_map_rejects_inconsistent_runs() {
+        let mut allocator: BlockAllocator = BlockAllocator::new(20);
+        allocator.free_run(5..7);
+        let base: MapImage = allocator.map_image([]);
+        let map_block: u64 = base.blocks()[0].index();
+        allocator.save_map();
+        let cases: &[(&str, &[Run])] = &[
+            ("in header", &[(1, 2)]),
+            ("empty run", &[(8, 8)]),
+            ("past length", &[(19, 21)]),
+            ("already free", &[(6, 8)]),
+            ("duplicate freed", &[(10, 12), (11, 13)]),
+            ("overlaps saved map", &[(map_block, map_block + 1)]),
+        ];
+        for (name, runs) in cases {
+            let iter = runs.iter().map(|(start, end)| *start..*end);
+            assert_eq!(
+                allocator.try_start_map(iter).err(),
+                Some(Error::Corrupt),
+                "case: {name}"
+            );
+        }
+        assert!(allocator.try_start_map(std::iter::once(10..12)).is_ok());
     }
 }

@@ -1,5 +1,5 @@
 use crate::disk::{BlockBuf, Encoding};
-use crate::{Error, KeyRange, KeyWrites};
+use crate::{Bounds, Error, KeyRange, KeyWrites};
 use std::ops::Bound;
 
 /// The record of a commit in a [Log](crate::disk::Log).
@@ -40,6 +40,12 @@ impl LogRecord {
 
     /// The tag of a key that is set to a value.
     const SET: u8 = 1;
+
+    /// The fewest bytes an encoded range occupies.
+    const MIN_RANGE_LEN: usize = 2;
+
+    /// The fewest bytes an encoded key write occupies.
+    const MIN_KEY_LEN: usize = 9;
 }
 
 impl LogRecord {
@@ -250,8 +256,9 @@ impl LogRecord {
     /// Decodes the `body` of a record.
     fn decode_body(mut body: &[u8]) -> Option<Self> {
         let sequence: u64 = Encoding::take_number(&mut body)?;
-        let ranges: Vec<KeyRange> = Self::take_list(&mut body, Self::take_range)?;
-        let keys: KeyWrites = Self::take_list(&mut body, Self::take_key)?;
+        let ranges: Vec<KeyRange> =
+            Self::take_list(&mut body, Self::MIN_RANGE_LEN, Self::take_range)?;
+        let keys: KeyWrites = Self::take_list(&mut body, Self::MIN_KEY_LEN, Self::take_key)?;
         body.is_empty().then_some(Self {
             sequence,
             ranges,
@@ -262,15 +269,25 @@ impl LogRecord {
     /// Takes a list from the front of the `bytes`, with each item taken by the `take`.
     fn take_list<T, C: FromIterator<T>>(
         bytes: &mut &[u8],
+        min_item_len: usize,
         take: fn(&mut &[u8]) -> Option<T>,
     ) -> Option<C> {
         let len: u64 = Encoding::take_number(bytes)?;
+        if len > (bytes.len() / min_item_len) as u64 {
+            return None;
+        }
         (0..len).map(|_| take(bytes)).collect()
     }
 
-    /// Takes a range from the front of the `bytes`.
+    /// Takes a non-empty range from the front of the `bytes`.
     fn take_range(bytes: &mut &[u8]) -> Option<KeyRange> {
-        Some((Self::take_bound(bytes)?, Self::take_bound(bytes)?))
+        let start: Bound<Vec<u8>> = Self::take_bound(bytes)?;
+        let end: Bound<Vec<u8>> = Self::take_bound(bytes)?;
+        let empty: bool = Bounds::is_empty(
+            start.as_ref().map(Vec::as_slice),
+            end.as_ref().map(Vec::as_slice),
+        );
+        (!empty).then_some((start, end))
     }
 
     /// Takes a key and its value from the front of the `bytes`.
@@ -383,7 +400,7 @@ mod tests {
                 Bound::Excluded(b"a".to_vec()),
                 Bound::Included(b"b".to_vec()),
             ),
-            (Bound::Unbounded, Bound::Excluded(Vec::default())),
+            (Bound::Excluded(Vec::default()), Bound::Unbounded),
         ];
         let test_cases: &[(u64, Vec<KeyRange>, KeyWrites)] = &[
             (1, Vec::default(), KeyWrites::default()),
@@ -436,6 +453,44 @@ mod tests {
             (
                 "body after",
                 record(&[number(1), number(0), number(0), vec![0]]),
+            ),
+            (
+                "huge range count",
+                record(&[number(1), number(u64::MAX), number(0)]),
+            ),
+            (
+                "huge key count",
+                record(&[number(1), number(0), number(u64::MAX)]),
+            ),
+            (
+                "inverted range",
+                encode(
+                    1,
+                    &[(
+                        Bound::Included(b"b".to_vec()),
+                        Bound::Included(b"a".to_vec()),
+                    )],
+                    &KeyWrites::default(),
+                ),
+            ),
+            (
+                "empty excluded range",
+                encode(
+                    1,
+                    &[(
+                        Bound::Excluded(b"a".to_vec()),
+                        Bound::Excluded(b"a".to_vec()),
+                    )],
+                    &KeyWrites::default(),
+                ),
+            ),
+            (
+                "empty unbounded range",
+                encode(
+                    1,
+                    &[(Bound::Unbounded, Bound::Excluded(Vec::default()))],
+                    &KeyWrites::default(),
+                ),
             ),
         ];
         for (name, record) in test_cases {

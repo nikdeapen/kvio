@@ -47,7 +47,6 @@ impl FreeMap {
     //! Properties
 
     /// Gets where the map is.
-    #[cfg(test)]
     pub(crate) fn parts(&self) -> &MapParts {
         &self.parts
     }

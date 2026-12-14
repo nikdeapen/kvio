@@ -152,8 +152,8 @@ impl StoreHeader {
             },
             salt: number()?,
         };
-        let valid: bool = header.number.checked_add(Self::PLACES).is_some()
-            && header.sequence < u64::MAX
+        let valid: bool = header.number <= u64::MAX / 2
+            && header.sequence <= u64::MAX / 2
             && header.log.sequence <= header.sequence
             && header
                 .log
@@ -275,7 +275,9 @@ mod tests {
         let recheck = |bytes: &mut [u8], at: usize, value: u64| recheck_at(bytes, at, value, 0);
         assert_eq!(recheck_at(&mut bytes.clone(), 8, u64::MAX, 1), None);
         assert_eq!(recheck_at(&mut bytes.clone(), 8, u64::MAX - 1, 0), None);
+        assert_eq!(recheck_at(&mut bytes.clone(), 8, u64::MAX - 2, 1), None);
         assert_eq!(recheck(&mut bytes.clone(), 16, u64::MAX), None);
+        assert_eq!(recheck(&mut bytes.clone(), 16, u64::MAX / 2 + 1), None);
         assert_eq!(recheck(&mut bytes.clone(), 40, u64::MAX), None);
         assert_eq!(recheck(&mut bytes.clone(), 40, BlockId::MAX_INDEX), None);
         assert_eq!(recheck(&mut bytes.clone(), 24, 0), None);

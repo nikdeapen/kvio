@@ -7,7 +7,7 @@ use crate::{Bounds, Direction, Error, Index, IndexEntry, KeyRange, KeyValue, Key
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::mem;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
@@ -297,6 +297,9 @@ impl Index for Tree {
                 start.as_ref().map(Vec::as_slice),
                 end.as_ref().map(Vec::as_slice),
             );
+            if Bounds::is_empty(start, end) {
+                return None;
+            }
             let mut entries = self.range(start, end, Direction::Forward);
             entries.find_map(Result::err)
         });
@@ -995,6 +998,23 @@ impl Tree {
             }
         }
         blocks
+    }
+
+    /// Gets the disk block ranges held by the root page and its large values.
+    pub(crate) fn root_runs(&self) -> Vec<Range<u64>> {
+        let mut runs: Vec<Range<u64>> = self
+            .pages
+            .blocks(self.root)
+            .iter()
+            .map(|block| block.index()..block.index() + 1)
+            .collect();
+        if let Some(Page::Leaf(leaf)) = self.pages.peek(self.root) {
+            for run in leaf.runs() {
+                let start: u64 = run.first().index();
+                runs.push(start..start + ValueRun::blocks_for(run.len()));
+            }
+        }
+        runs
     }
 }
 
