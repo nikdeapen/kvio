@@ -49,6 +49,18 @@ impl<S: Store> Set for S {
         transaction.commit().await?;
         Ok(())
     }
+
+    async fn set_many(&self, entries: &[(&[u8], &[u8])]) -> Result<(), Error> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let transaction: S::Transaction<'_> = self.begin();
+        for (key, value) in entries {
+            transaction.set(key, value).await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
 }
 
 impl<S: Store> SetStamped for S {
@@ -65,6 +77,18 @@ impl<S: Store> Delete for S {
     async fn delete(&self, key: &[u8]) -> Result<(), Error> {
         let transaction: S::Transaction<'_> = self.begin();
         transaction.delete(key).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_many(&self, keys: &[&[u8]]) -> Result<(), Error> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let transaction: S::Transaction<'_> = self.begin();
+        for key in keys {
+            transaction.delete(key).await?;
+        }
         transaction.commit().await?;
         Ok(())
     }

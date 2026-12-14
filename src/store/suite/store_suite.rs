@@ -224,6 +224,11 @@ macro_rules! store_suite {
             ignores_open_transactions,
         );
         $crate::store::suite::store_suite!(
+            @topic $new; prefixes_and_batches;
+            prefix_operations,
+            batch_writes_are_atomic,
+        );
+        $crate::store::suite::store_suite!(
             @topic $new; randomized;
             store_operations,
             transactions,

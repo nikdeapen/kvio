@@ -1,4 +1,5 @@
-pub(crate) use bounds::*;
+pub(crate) use bounds::Bounds;
+pub use bounds::{prefix_bounds, prefix_end};
 pub(crate) use buffers::*;
 pub use count_range::*;
 pub use delete::*;

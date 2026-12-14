@@ -1,5 +1,30 @@
 use std::ops::Bound;
 
+/// Computes the exclusive upper bound key for keys starting with `prefix`.
+///
+/// # Note
+/// - Returns `None` when `prefix` is empty or consists only of `0xff` bytes.
+pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let pos: usize = prefix.iter().rposition(|byte| *byte < u8::MAX)?;
+    let mut end: Vec<u8> = prefix[..=pos].to_vec();
+    end[pos] += 1;
+    Some(end)
+}
+
+/// Returns the inclusive start and exclusive end bounds covering all keys with `prefix`.
+///
+/// # Note
+/// - Handles empty prefixes and trailing `0xff` bytes without overflow.
+pub fn prefix_bounds(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    let start: Bound<Vec<u8>> = if prefix.is_empty() {
+        Bound::Unbounded
+    } else {
+        Bound::Included(prefix.to_vec())
+    };
+    let end: Bound<Vec<u8>> = prefix_end(prefix).map_or(Bound::Unbounded, Bound::Excluded);
+    (start, end)
+}
+
 /// The checks on the bounds of a range of keys.
 pub(crate) struct Bounds;
 
@@ -51,5 +76,32 @@ mod tests {
         assert!(!Bounds::is_empty(Bound::Unbounded, Bound::Unbounded));
         assert!(Bounds::is_empty(Bound::Unbounded, excluded(b"")));
         assert!(!Bounds::is_empty(Bound::Unbounded, included(b"")));
+    }
+
+    #[test]
+    fn prefix_bounds_cases() {
+        assert_eq!(prefix_end(b""), None);
+        assert_eq!(prefix_end(&[0xff]), None);
+        assert_eq!(prefix_end(&[0xff, 0xff]), None);
+        assert_eq!(prefix_end(b"a"), Some(b"b".to_vec()));
+        assert_eq!(prefix_end(b"log/"), Some(b"log0".to_vec()));
+        assert_eq!(prefix_end(&[0x01, 0xff]), Some(vec![0x02]));
+        assert_eq!(
+            prefix_end(&[0x01, 0x02, 0xff, 0xff]),
+            Some(vec![0x01, 0x03])
+        );
+
+        assert_eq!(prefix_bounds(b""), (Bound::Unbounded, Bound::Unbounded));
+        assert_eq!(
+            prefix_bounds(&[0xff, 0xff]),
+            (Bound::Included(vec![0xff, 0xff]), Bound::Unbounded)
+        );
+        assert_eq!(
+            prefix_bounds(b"user/"),
+            (
+                Bound::Included(b"user/".to_vec()),
+                Bound::Excluded(b"user0".to_vec())
+            )
+        );
     }
 }
