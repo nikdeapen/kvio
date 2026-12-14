@@ -32,6 +32,21 @@ pub struct DiskOptions {
     /// - Needs the `lz4` feature. A store reads compressed values only with it.
     /// - It's `false` by default.
     pub compress_values: bool,
+
+    /// The number of free bytes inside the file at which the store's background compaction runs.
+    ///
+    /// # Note
+    /// - [DiskStore::run_compaction](crate::disk::DiskStore::run_compaction) compacts the file.
+    /// - It compacts while the free bytes are at least this, and the percent below too.
+    /// - Free blocks at the end of the file aren't counted, since the file is cut there.
+    pub compact_free_bytes: u64,
+
+    /// The percent of the file that is free at which the store's background compaction runs.
+    ///
+    /// # Note
+    /// - It compacts while this much of the file is free, and the bytes above too.
+    /// - Must be at most 100.
+    pub compact_free_percent: u8,
 }
 
 impl DiskOptions {
@@ -49,12 +64,20 @@ impl DiskOptions {
     /// The number of bytes of log that a store's automatic checkpoints wait for by default.
     pub const DEFAULT_CHECKPOINT_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
+    /// The number of free bytes at which a store's background compaction runs by default.
+    pub const DEFAULT_COMPACT_FREE_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// The percent of the file that is free at which a store's background compaction runs by default.
+    pub const DEFAULT_COMPACT_FREE_PERCENT: u8 = 25;
+
     /// Options with a small cache, so a store drops its pages and writes them early.
     #[cfg(test)]
     pub(crate) const SMALL_CACHE: Self = Self {
         cache_bytes: 8 * 1024,
         checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
         compress_values: false,
+        compact_free_bytes: Self::DEFAULT_COMPACT_FREE_BYTES,
+        compact_free_percent: Self::DEFAULT_COMPACT_FREE_PERCENT,
     };
 }
 
@@ -66,10 +89,12 @@ impl DiskOptions {
     /// # Errors
     /// - [Error::InvalidOptions] if any option is below its minimum.
     /// - [Error::InvalidOptions] if values are to be compressed without the `lz4` feature.
+    /// - [Error::InvalidOptions] if the percent of free blocks is over 100.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.cache_bytes < Self::MIN_CACHE_BYTES
             || self.checkpoint_log_bytes < Self::MIN_CHECKPOINT_LOG_BYTES
             || (self.compress_values && !cfg!(feature = "lz4"))
+            || self.compact_free_percent > 100
         {
             return Err(Error::InvalidOptions);
         }
@@ -83,6 +108,8 @@ impl Default for DiskOptions {
             cache_bytes: Self::DEFAULT_CACHE_BYTES,
             checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
             compress_values: false,
+            compact_free_bytes: Self::DEFAULT_COMPACT_FREE_BYTES,
+            compact_free_percent: Self::DEFAULT_COMPACT_FREE_PERCENT,
         }
     }
 }
@@ -107,11 +134,13 @@ mod tests {
             cache_bytes: DiskOptions::MIN_CACHE_BYTES,
             checkpoint_log_bytes: DiskOptions::MIN_CHECKPOINT_LOG_BYTES,
             compress_values: false,
+            compact_free_bytes: 0,
+            compact_free_percent: 100,
         };
         assert_eq!(valid.validate(), Ok(()));
         assert_eq!(DiskOptions::default().validate(), Ok(()));
 
-        let invalid: [DiskOptions; 4] = [
+        let invalid: [DiskOptions; 5] = [
             DiskOptions {
                 cache_bytes: 0,
                 ..valid
@@ -126,6 +155,10 @@ mod tests {
             },
             DiskOptions {
                 checkpoint_log_bytes: DiskOptions::MIN_CHECKPOINT_LOG_BYTES - 1,
+                ..valid
+            },
+            DiskOptions {
+                compact_free_percent: 101,
                 ..valid
             },
         ];

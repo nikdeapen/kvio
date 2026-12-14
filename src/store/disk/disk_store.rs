@@ -1,8 +1,8 @@
 use crate::disk::{
     BlockAllocator, BlockBuf, BlockFile, BlockId, BlockRuns, CheckpointTurn, Checkpoints,
-    DiskOptions, DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan, FlushHold, FreeMap,
-    ImagePlan, Log, LogPosition, LogReader, LogRecord, LogSegment, MapImage, Page, PendingImage,
-    StdFile, StoreFile, StoreHeader, Tree, TreeImage, ValueRun,
+    CompactRun, CompactStep, DiskOptions, DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan,
+    FlushHold, FreeMap, ImagePlan, Log, LogPosition, LogReader, LogRecord, LogSegment, MapImage,
+    MissingPage, Page, PendingImage, StdFile, StoreFile, StoreHeader, Tree, TreeImage, ValueRun,
 };
 use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::mem;
 use std::ops::{Bound, Range};
 use std::path::Path;
 
@@ -63,6 +64,15 @@ impl DiskStore {
 
     /// The number of entries scanned per batch while writing a backup.
     const BACKUP_BATCH: usize = 64;
+
+    /// The number of leaves that a step of compaction goes through, at most.
+    const COMPACT_LEAVES: usize = 64;
+
+    /// The number of pages that a step of compaction touches, at most.
+    const COMPACT_PAGES: usize = 128;
+
+    /// The number of passes through the tree that a compaction makes, at most.
+    const COMPACT_PASSES: usize = 32;
 }
 
 impl DiskStore {
@@ -584,15 +594,149 @@ impl DiskStore {
     /// - Reads and commits continue concurrently while compaction runs.
     /// - Relocates live pages, large values, free map parts, and log segments into lower blocks.
     /// - Truncates trailing free blocks off the end of the file when done.
+    /// - It passes through the tree in steps, until a pass doesn't shrink the file.
     ///
     /// # Errors
     /// - The error that failed the store.
     /// - [Error::Corrupt] if a page, value, or allocator invariant is violated.
     /// - An I/O error if reading, writing, or truncating the file fails.
     pub async fn compact(&self) -> Result<(), Error> {
-        const MAX_PASSES: usize = 32;
-        const PAGE_BATCH: usize = 128;
+        let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
+        self.log.check()?;
+        if self.store.sequence() > turn.header().sequence || turn.has_unconfirmed_header() {
+            self.write_compact_checkpoint(&turn, false).await?;
+        }
+        for _ in 0..Self::COMPACT_PASSES {
+            let len: u64 = self.log.allocator_len();
+            let mut cursor: Option<Vec<u8>> = None;
+            let mut moved: bool = false;
+            loop {
+                let (step_moved, is_pass_done): (bool, bool) =
+                    self.compact_step(&turn, &mut cursor).await?;
+                moved |= step_moved;
+                if is_pass_done {
+                    break;
+                }
+            }
+            if !moved || self.log.allocator_len() >= len {
+                break;
+            }
+        }
+        self.compact_tail(&turn).await
+    }
 
+    /// Compacts the file in steps while much of it is free, until stopped, failed, or dropped.
+    ///
+    /// # Note
+    /// - It's for a task of its own, beside the tasks that commit.
+    /// - It looks at the file once it starts, then after each checkpoint.
+    /// - It compacts while the free blocks are as many as both of the options set.
+    /// - Each step takes the turn of checkpoints for a few leaves of the tree, then writes one.
+    /// - So commits go on during a step, and checkpoints go on between steps.
+    /// - At the end of each pass through the tree, it shrinks the file as [DiskStore::compact] does.
+    /// - A pass that moves nothing isn't made again until the free blocks change.
+    /// - Call [DiskStore::stop_compaction] to end it gracefully after any step it is taking.
+    /// - See [DiskOptions::compact_free_bytes] and [DiskOptions::compact_free_percent].
+    ///
+    /// # Errors
+    /// - The error that failed the store.
+    /// - [Error::Corrupt] if a page, value, or allocator invariant is violated.
+    /// - An I/O error if reading, writing, or truncating the file fails.
+    pub async fn run_compaction(&self) -> Result<(), Error> {
+        let mut cursor: Option<Vec<u8>> = None;
+        let mut moved: bool = false;
+        let mut idle: Option<(u64, u64)> = None;
+        while !self.checkpoints.is_stopped() {
+            let free: (u64, u64) = (self.log.allocator_len(), self.log.free_summary().1);
+            if self.is_fragmented() && idle != Some(free) {
+                let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
+                self.log.check()?;
+                let (step_moved, is_pass_done): (bool, bool) =
+                    self.compact_step(&turn, &mut cursor).await?;
+                moved |= step_moved;
+                if !is_pass_done {
+                    continue;
+                }
+                self.compact_tail(&turn).await?;
+                if mem::take(&mut moved) {
+                    continue;
+                }
+                idle = Some((self.log.allocator_len(), self.log.free_summary().1));
+            }
+            let latest: u64 = self.checkpoints.latest().number;
+            if !self.checkpoints.newer(latest).await {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops [DiskStore::run_compaction] after any step it is taking.
+    ///
+    /// # Note
+    /// - A task waiting for a checkpoint wakes and returns `Ok(())`.
+    /// - Calling it more than once has no further effect.
+    pub fn stop_compaction(&self) {
+        self.checkpoints.stop_newer();
+    }
+
+    /// Checks whether the free blocks are as many as both of the options set.
+    fn is_fragmented(&self) -> bool {
+        let len: u64 = self.log.allocator_len();
+        let (_, free): (Option<u64>, u64) = self.log.free_summary();
+        let free_bytes: u64 = free.saturating_mul(BlockBuf::BLOCK_SIZE as u64);
+        let percent: u64 = self.options.compact_free_percent as u64;
+        free > 0
+            && free_bytes >= self.options.compact_free_bytes
+            && free.saturating_mul(100) >= len.saturating_mul(percent)
+    }
+
+    /// Takes a step of compaction from the `cursor`, and writes a checkpoint if it moved anything.
+    ///
+    /// # Note
+    /// - The pages and the large values at or past the block of the live blocks' count are moved.
+    /// - That's as many as the free blocks before it, so they all fit there.
+    /// - It gives whether it moved anything, and whether the pass through the tree is done.
+    async fn compact_step(
+        &self,
+        turn: &CheckpointTurn<'_>,
+        cursor: &mut Option<Vec<u8>>,
+    ) -> Result<(bool, bool), Error> {
+        let file: &StoreFile = self.log.file();
+        let len: u64 = self.log.allocator_len();
+        let (_, free): (Option<u64>, u64) = self.log.free_summary();
+        let height: usize = self.store.read().height();
+        let budget: usize = (free as usize)
+            .saturating_sub(height)
+            .min(Self::COMPACT_PAGES);
+        if budget == 0 {
+            *cursor = None;
+            return Ok((false, true));
+        }
+        let mut step: CompactStep = CompactStep::new(
+            cursor.take(),
+            len.saturating_sub(free),
+            Self::COMPACT_LEAVES,
+            budget,
+        );
+        let attempt = || {
+            let result: Result<(), MissingPage> = self.store.write().compact_step(&mut step);
+            result.map_err(ReadStop::Missing)
+        };
+        self.store.retry(file, attempt).await?;
+        let (touched, is_pass_done): (usize, bool) = (step.touched(), step.is_pass_done());
+        let (next, runs): (Option<Vec<u8>>, Vec<CompactRun>) = step.into_parts();
+        *cursor = next;
+        let moved_values: usize = self.move_runs(runs).await?;
+        let moved: bool = touched > 0 || moved_values > 0;
+        if moved {
+            self.write_compact_checkpoint(turn, false).await?;
+        }
+        Ok((moved, is_pass_done))
+    }
+
+    /// Moves the large values of the `runs` to free blocks before them, and gives how many moved.
+    async fn move_runs(&self, runs: Vec<CompactRun>) -> Result<usize, Error> {
         struct PendingRun<'a> {
             store: &'a IndexStore<Tree>,
             run: Option<(BlockId, u64)>,
@@ -608,90 +752,59 @@ impl DiskStore {
             }
         }
 
-        let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
-        self.log.check()?;
         let file: &StoreFile = self.log.file();
-        if self.store.sequence() > turn.header().sequence || turn.has_unconfirmed_header() {
-            self.write_compact_checkpoint(&turn, false).await?;
-        }
         let mut value_buf: Vec<u8> = Vec::default();
-        for _ in 0..MAX_PASSES {
-            let (Some(min_block), free_blocks): (Option<u64>, u64) = self.log.free_summary() else {
-                break;
+        let mut moved: usize = 0;
+        for (key, version, old_run) in runs {
+            let count: u64 = ValueRun::blocks_for(old_run.len());
+            if !self.log.has_free_run_before(count, old_run.first()) {
+                continue;
+            }
+            old_run.read_bytes(file, &mut value_buf).await?;
+            let new_first: BlockId = self.log.alloc_run(count);
+            let mut pending_run: PendingRun<'_> = PendingRun {
+                store: &self.store,
+                run: Some((new_first, count)),
             };
-            let height: usize = self.store.read().height();
-            let budget: usize = (free_blocks as usize)
-                .saturating_sub(height)
-                .min(PAGE_BATCH);
-            let mut runs: Vec<(Vec<u8>, u64, ValueRun)> = Vec::default();
-            let touched: usize = self
+            if new_first.index() >= old_run.first().index() {
+                pending_run.run = None;
+                self.log.free(&new_first.run(count)).await;
+                continue;
+            }
+            let new_run: ValueRun = old_run.moved_to(new_first);
+            new_run.write(file, &value_buf).await?;
+            let replaced: bool = self
                 .store
-                .retry(file, || {
-                    runs.clear();
-                    self.store
-                        .write()
-                        .compact_step(min_block, budget, &mut runs)
-                        .map_err(ReadStop::Missing)
-                })
-                .await?;
-            let mut moved_values: usize = 0;
-            for (key, version, old_run) in runs {
-                let count: u64 = ValueRun::blocks_for(old_run.len());
-                if !self.log.has_free_run_before(count, old_run.first()) {
-                    continue;
-                }
-                old_run.read_bytes(file, &mut value_buf).await?;
-                let new_first: BlockId = self.log.alloc_run(count);
-                let mut pending_run: PendingRun<'_> = PendingRun {
-                    store: &self.store,
-                    run: Some((new_first, count)),
-                };
-                if new_first.index() >= old_run.first().index() {
-                    pending_run.run = None;
-                    self.log.free(&new_first.run(count)).await;
-                    continue;
-                }
-                let new_run: ValueRun = old_run.moved_to(new_first);
-                new_run.write(file, &value_buf).await?;
-                if self
-                    .store
-                    .write()
-                    .replace_run(&key, version, old_run, new_run)
-                {
-                    pending_run.run = None;
-                    moved_values += 1;
-                } else {
-                    pending_run.run = None;
-                    self.log.free(&new_run.blocks()).await;
-                }
-            }
-            if touched == 0 && moved_values == 0 {
-                break;
-            }
-            let before_len: u64 = self.log.allocator_len();
-            self.write_compact_checkpoint(&turn, false).await?;
-            let (after_min, _): (Option<u64>, u64) = self.log.free_summary();
-            let after_len: u64 = self.log.allocator_len();
-            if after_len >= before_len && after_min <= Some(min_block) {
-                break;
+                .write()
+                .replace_run(&key, version, old_run, new_run);
+            pending_run.run = None;
+            match replaced {
+                true => moved += 1,
+                false => self.log.free(&new_run.blocks()).await,
             }
         }
+        Ok(moved)
+    }
+
+    /// Moves the log and the free map to lower blocks if they can go there, then shrinks the file.
+    async fn compact_tail(&self, turn: &CheckpointTurn<'_>) -> Result<(), Error> {
         if self.log.segment_to_relocate().is_some() {
             for _ in 0..2 {
                 if self.log.segment_to_relocate().is_none() {
                     break;
                 }
-                self.relocate_log_and_map(&turn).await?;
+                self.relocate_log_and_map(turn).await?;
             }
         } else if self.log.map_needs_compaction() {
-            self.write_compact_checkpoint(&turn, true).await?;
+            self.write_compact_checkpoint(turn, true).await?;
             for _ in 0..2 {
                 if self.log.segment_to_relocate().is_none() {
                     break;
                 }
-                self.relocate_log_and_map(&turn).await?;
+                self.relocate_log_and_map(turn).await?;
             }
         }
+        let file: &StoreFile = self.log.file();
         let _hold: FlushHold<'_, StoreFile> = self.log.hold_flush().await?;
         let len: u64 = self.log.allocator_len();
         if file.blocks().await? > len {

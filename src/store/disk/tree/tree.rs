@@ -1,7 +1,7 @@
 use crate::disk::{
-    BlockChain, BlockFile, BlockId, BlockRuns, EarlyPlan, ImagePlan, ImageSave, InnerPage,
-    LeafEntry, LeafPage, LoadedPage, MissingPage, Page, PageId, PageImage, PageTable, PlanNode,
-    StoreFile, StoreHeader, TreeImage, TreeRange, ValueImage, ValueRun,
+    BlockChain, BlockFile, BlockId, BlockRuns, CompactStep, EarlyPlan, ImagePlan, ImageSave,
+    InnerPage, LeafEntry, LeafPage, LoadedPage, MissingPage, Page, PageId, PageImage, PageTable,
+    PlanNode, StoreFile, StoreHeader, TreeImage, TreeRange, ValueImage, ValueRun,
 };
 use crate::{Bounds, Direction, Error, Index, IndexEntry, KeyRange, KeyValue, KeyWrites};
 use std::cmp::Reverse;
@@ -1026,46 +1026,39 @@ impl Tree {
         runs
     }
 
-    /// Touches up to `budget` highest-block unchanged pages above `min_block` and collects runs.
+    /// Takes the compaction `step` through its leaves, from its cursor on.
+    ///
+    /// # Note
+    /// - On each path down to a leaf, the lowest page to move is touched with the pages above it.
+    /// - The leaf's large values to move are added to the step's runs.
     ///
     /// # Errors
-    /// - The next [MissingPage] that must be loaded to continue scanning the tree.
-    pub(crate) fn compact_step(
-        &mut self,
-        min_block: u64,
-        budget: usize,
-        runs: &mut Vec<(Vec<u8>, u64, ValueRun)>,
-    ) -> Result<usize, MissingPage> {
-        let mut candidates: Vec<(u64, Vec<Step>, PageId)> = Vec::default();
-        let mut stack: Vec<(Vec<Step>, PageId)> = vec![(Vec::default(), self.root)];
-        while let Some((steps, id)) = stack.pop() {
-            let page: &Page = self.pages.page(id)?;
-            if let Some(max_block) = self.pages.blocks(id).iter().map(|b| b.index()).max()
-                && max_block > min_block
-                && !self.pages.is_changed(id)
-            {
-                candidates.push((max_block, steps.clone(), id));
+    /// - The next [MissingPage] to load. The leaves before it are done, so a retry goes on from it.
+    pub(crate) fn compact_step(&mut self, step: &mut CompactStep) -> Result<(), MissingPage> {
+        while !step.is_done() {
+            let RangeLeaf { steps, id, next } = self.range_path(step.start())?;
+            if let Page::Leaf(leaf) = self.pages.page(id)? {
+                leaf.stored_runs_from(step.cutoff(), step.runs_mut());
             }
-            match page {
-                Page::Leaf(leaf) => leaf.stored_runs_from(min_block + 1, runs),
-                Page::Inner(inner) => {
-                    for (index, child) in inner.children().iter().enumerate().rev() {
-                        let mut child_steps: Vec<Step> = steps.clone();
-                        child_steps.push(Step { page: id, index });
-                        stack.push((child_steps, *child));
-                    }
-                }
+            let path: Vec<PageId> = steps.iter().map(|down| down.page).chain([id]).collect();
+            let is_moved = |id: &PageId| {
+                !self.pages.is_changed(*id)
+                    && self
+                        .pages
+                        .blocks(*id)
+                        .iter()
+                        .any(|b| b.index() >= step.cutoff())
+            };
+            if let Some(depth) = path.iter().rposition(is_moved) {
+                let unchanged = path[..=depth]
+                    .iter()
+                    .filter(|id| !self.pages.is_changed(**id));
+                step.add_touched(unchanged.count());
+                self.touch(&steps[..depth], path[depth]);
             }
+            step.end_leaf(next);
         }
-        candidates.sort_unstable_by_key(|entry| Reverse(entry.0));
-        candidates.truncate(budget);
-        runs.sort_unstable_by_key(|entry| Reverse(entry.2.first()));
-        runs.truncate(budget.max(1));
-        let touched: usize = candidates.len();
-        for (_, steps, id) in candidates {
-            self.touch(&steps, id);
-        }
-        Ok(touched)
+        Ok(())
     }
 
     /// Gets the height of the tree, in pages from the root to a leaf.

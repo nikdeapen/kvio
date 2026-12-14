@@ -163,6 +163,9 @@ async fn usage() -> Result<(), Error> {
 A task that runs `DiskStore::run_checkpoints` writes a checkpoint each time the log is long, and
 stops cleanly when `DiskStore::stop_checkpoints` is called.
 
+A task that runs `DiskStore::run_compaction` compacts the file in steps while much of it is free,
+and stops cleanly when `DiskStore::stop_compaction` is called.
+
 ## Features
 
 - `lz4`: `DiskOptions::compress_values` compresses large values with LZ4 in their runs of blocks.

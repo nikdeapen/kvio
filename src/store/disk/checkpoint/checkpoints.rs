@@ -32,6 +32,12 @@ struct CheckpointsState {
 
     /// The tasks that wait for the turn.
     waiters: Waiters,
+
+    /// Whether the tasks that wait for newer checkpoints are stopped.
+    stopped: bool,
+
+    /// The tasks that wait for a newer checkpoint.
+    newer: Waiters,
 }
 
 /// The turn of a task to write the next checkpoint of a store.
@@ -53,6 +59,8 @@ impl Checkpoints {
             latest,
             writing: false,
             waiters: Waiters::default(),
+            stopped: false,
+            newer: Waiters::default(),
         };
         Self {
             state: Mutex::new(state),
@@ -106,6 +114,43 @@ impl Checkpoints {
 }
 
 impl Checkpoints {
+    //! Newer Checkpoints
+
+    /// Waits until the latest checkpoint's header has a number other than the `number`.
+    ///
+    /// # Note
+    /// - It gives `false` once the waits are stopped. See [Checkpoints::stop_newer].
+    pub(crate) fn newer(&self, number: u64) -> impl Future<Output = bool> + Send {
+        poll_fn(move |context| {
+            let mut state: MutexGuard<CheckpointsState> = self.state();
+            if state.stopped {
+                return Poll::Ready(false);
+            }
+            if state.latest.number != number {
+                return Poll::Ready(true);
+            }
+            state.newer.add_waker(context.waker());
+            Poll::Pending
+        })
+    }
+
+    /// Checks whether the waits for newer checkpoints are stopped.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.state().stopped
+    }
+
+    /// Stops the tasks that wait for newer checkpoints, and wakes them.
+    pub(crate) fn stop_newer(&self) {
+        let newer: Waiters = {
+            let mut state: MutexGuard<CheckpointsState> = self.state();
+            state.stopped = true;
+            state.newer.take()
+        };
+        newer.wake_all();
+    }
+}
+
+impl Checkpoints {
     //! Early Writes
 
     /// Takes the turn to write the next checkpoint, unless a task has it.
@@ -148,9 +193,13 @@ impl CheckpointTurn<'_> {
 
     /// Makes the checkpoint with the `header` the latest one.
     pub(crate) fn replace(&self, header: StoreHeader) {
-        let mut state: MutexGuard<CheckpointsState> = self.checkpoints.state();
-        state.latest = header;
-        state.next_number = header.number + 1;
+        let newer: Waiters = {
+            let mut state: MutexGuard<CheckpointsState> = self.checkpoints.state();
+            state.latest = header;
+            state.next_number = header.number + 1;
+            state.newer.take()
+        };
+        newer.wake_all();
     }
 }
 
@@ -268,5 +317,30 @@ mod tests {
         turn.replace(header(number));
         drop(turn);
         assert_eq!(checkpoints.into_parts(), (header(5), 6));
+    }
+
+    #[test]
+    fn newer_waits_for_a_replaced_header_or_a_stop() {
+        let checkpoints: Checkpoints = Checkpoints::new(header(0));
+        assert!(block_on(checkpoints.newer(7)));
+        let flag: Arc<WakeFlag> = Arc::new(WakeFlag::default());
+        let waker: Waker = Waker::from(flag.clone());
+        let mut context: Context = Context::from_waker(&waker);
+        let mut newer: Pin<&mut _> = pin!(checkpoints.newer(0));
+        assert!(newer.as_mut().poll(&mut context).is_pending());
+        block_on(checkpoints.turn()).replace(header(1));
+        assert!(flag.is_woken());
+        assert_eq!(newer.as_mut().poll(&mut context), Poll::Ready(true));
+
+        let flag: Arc<WakeFlag> = Arc::new(WakeFlag::default());
+        let waker: Waker = Waker::from(flag.clone());
+        let mut context: Context = Context::from_waker(&waker);
+        let mut stopped: Pin<&mut _> = pin!(checkpoints.newer(1));
+        assert!(stopped.as_mut().poll(&mut context).is_pending());
+        assert!(!checkpoints.is_stopped());
+        checkpoints.stop_newer();
+        assert!(flag.is_woken() && checkpoints.is_stopped());
+        assert_eq!(stopped.as_mut().poll(&mut context), Poll::Ready(false));
+        assert!(!block_on(checkpoints.newer(7)));
     }
 }
