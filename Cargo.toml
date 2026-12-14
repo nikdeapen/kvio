@@ -26,6 +26,12 @@ module_inception = "allow"
 crc32c = "0.6"
 getrandom = { version = "0.4", features = ["std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7", optional = true }
+
+[features]
+io-uring = ["dep:io-uring"]
+
 [dev-dependencies]
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time"] }
 
