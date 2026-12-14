@@ -1002,9 +1002,9 @@ mod tests {
         assert_eq!(log.append(3, &[], &set(b"c", b"3")), Ok(()));
     }
 
-    /// Reads the bytes of the file at the `path`.
-    fn read(path: &TempPath) -> Vec<u8> {
-        std::fs::read(path.path()).unwrap()
+    /// Reads the bytes of the file of the `log`.
+    fn read(log: &Log<StdFile>) -> Vec<u8> {
+        log.file().contents()
     }
 
     /// Checks that the `bytes` from the `block` on are the framed `records`, then zeros to the end.
@@ -1023,7 +1023,7 @@ mod tests {
         let path: TempPath = TempPath::new("append_writes_nothing");
         let log: Log<StdFile> = new_log(&path);
         assert_eq!(log.append(1, &[], &set(b"a", b"1")), Ok(()));
-        assert_eq!(read(&path), Vec::<u8>::default());
+        assert_eq!(read(&log), Vec::<u8>::default());
     }
 
     #[test]
@@ -1034,7 +1034,7 @@ mod tests {
         assert_eq!(log.append(2, &[], &set(b"b", b"2")), Ok(()));
         assert_eq!(block_on(log.flush_to(1)), Ok(()));
         let records: [Vec<u8>; 2] = [record(1, b"a", b"1"), record(2, b"b", b"2")];
-        let bytes: Vec<u8> = read(&path);
+        let bytes: Vec<u8> = read(&log);
         assert_eq!(next_segment(&bytes, 1, 0), Some(1 + LogSegment::BLOCKS));
         assert_records(&bytes, 2, &records);
     }
@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(block_on(log.flush_to(1)), Ok(()));
         assert_eq!(log.append(2, &[], &set(b"b", b"2")), Ok(()));
         assert_eq!(block_on(log.sync()), Ok(()));
-        let bytes: Vec<u8> = read(&path);
+        let bytes: Vec<u8> = read(&log);
         assert_records(&bytes[..3 * BLOCK], 2, &[record(1, b"a", b"1")]);
         assert_records(&bytes, 3, &[record(2, b"b", b"2")]);
     }
@@ -1059,7 +1059,7 @@ mod tests {
         let value: Vec<u8> = vec![7; 2 * BLOCK];
         assert_eq!(log.append(1, &[], &set(b"a", &value)), Ok(()));
         assert_eq!(block_on(log.sync()), Ok(()));
-        let bytes: Vec<u8> = read(&path);
+        let bytes: Vec<u8> = read(&log);
         assert_eq!(bytes.len(), 5 * BLOCK);
         assert_records(&bytes, 2, &[record(1, b"a", &value)]);
     }
@@ -1083,7 +1083,7 @@ mod tests {
         let log: Log<StdFile> = new_log(&path);
         assert_eq!(block_on(log.sync()), Ok(()));
         assert_eq!(block_on(log.flush_to(0)), Ok(()));
-        assert_eq!(read(&path), Vec::<u8>::default());
+        assert_eq!(read(&log), Vec::<u8>::default());
     }
 
     #[test]
@@ -1276,10 +1276,10 @@ mod tests {
         let value: Vec<u8> = vec![7; filling(LogSegment::RECORD_BLOCKS)];
         assert_eq!(log.append(1, &[], &set(b"a", &value)), Ok(()));
         assert_eq!(block_on(log.sync()), Ok(()));
-        assert_eq!(read(&path).len(), 257 * BLOCK);
+        assert_eq!(read(&log).len(), 257 * BLOCK);
         assert_eq!(log.append(2, &[], &set(b"b", b"2")), Ok(()));
         assert_eq!(block_on(log.sync()), Ok(()));
-        let bytes: Vec<u8> = read(&path);
+        let bytes: Vec<u8> = read(&log);
         assert_eq!(next_segment(&bytes, 257, 1), Some(513));
         assert_records(&bytes, 258, &[record(2, b"b", b"2")]);
         drop(log);
@@ -1292,7 +1292,7 @@ mod tests {
         let log: Log<StdFile> = new_log(&path);
         append_across_segments(&log);
         assert_eq!(block_on(log.sync()), Ok(()));
-        let bytes: Vec<u8> = read(&path);
+        let bytes: Vec<u8> = read(&log);
         let nexts: Vec<Option<u64>> = (0..3)
             .map(|n| next_segment(&bytes, 1 + 256 * n, n))
             .collect();
