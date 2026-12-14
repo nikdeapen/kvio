@@ -1,3 +1,6 @@
+mod common;
+
+use common::{Executor, Rng, TempPath};
 use kvio::disk::{DiskOptions, DiskStore, DiskTransaction};
 use kvio::transact::Durability;
 use kvio::{
@@ -6,127 +9,9 @@ use kvio::{
 };
 use std::hint::black_box;
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
-use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
+use std::thread;
 use std::time::{Duration, Instant};
-
-/// Temporary file path removed automatically on drop.
-struct TempPath {
-    path: PathBuf,
-}
-
-impl TempPath {
-    /// Creates a unique path in the system temporary directory.
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
-        let file_name: String = format!("kvio-bench-{}-{id}-{name}", std::process::id());
-        let path: PathBuf = std::env::temp_dir().join(file_name);
-        let _ = std::fs::remove_file(&path);
-        Self { path }
-    }
-
-    /// Gets the path.
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Thread waker reused across polls to avoid per-operation allocation overhead.
-struct ThreadWaker {
-    thread: Thread,
-    woken: AtomicBool,
-}
-
-impl ThreadWaker {
-    /// Parks until woken.
-    fn park(&self) {
-        while !self.woken.swap(false, Ordering::Acquire) {
-            thread::park();
-        }
-    }
-}
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.woken.store(true, Ordering::Release);
-        self.thread.unpark();
-    }
-}
-
-/// Reusable single-thread future executor with minimal per-poll overhead.
-struct Executor {
-    thread_waker: Arc<ThreadWaker>,
-    waker: Waker,
-}
-
-impl Executor {
-    /// Creates an executor bound to the current thread.
-    fn new() -> Self {
-        let thread_waker: Arc<ThreadWaker> = Arc::new(ThreadWaker {
-            thread: thread::current(),
-            woken: AtomicBool::new(false),
-        });
-        let waker: Waker = Waker::from(thread_waker.clone());
-        Self {
-            thread_waker,
-            waker,
-        }
-    }
-
-    /// Polls `future` to completion on the current thread.
-    fn block_on<F: Future>(&self, future: F) -> F::Output {
-        let mut future = pin!(future);
-        let mut context: Context<'_> = Context::from_waker(&self.waker);
-        loop {
-            match future.as_mut().poll(&mut context) {
-                Poll::Ready(output) => return output,
-                Poll::Pending => self.thread_waker.park(),
-            }
-        }
-    }
-}
-
-/// Deterministic xorshift64 generator for reproducible workloads.
-struct Rng {
-    state: u64,
-}
-
-impl Rng {
-    /// Creates a generator with a non-zero seed.
-    fn new(seed: u64) -> Self {
-        Self { state: seed.max(1) }
-    }
-
-    /// Generates the next pseudo-random integer.
-    fn next_u64(&mut self) -> u64 {
-        let mut x: u64 = self.state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.state = x;
-        x
-    }
-
-    /// Generates a value in `0..bound`.
-    fn below(&mut self, bound: u64) -> u64 {
-        self.next_u64() % bound
-    }
-}
 
 /// Formats a fixed-width sortable key for `index`.
 fn make_key(index: u64) -> [u8; 16] {
