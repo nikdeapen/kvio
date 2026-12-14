@@ -1,8 +1,10 @@
+use crate::Error;
 use crate::disk::{
-    BlockAllocator, BlockBuf, BlockFile, BlockId, LogPosition, LogRecord, LogSegment, MapImage,
-    MapStart, Waiters,
+    BlockAllocator, BlockBuf, BlockFile, BlockId, EncodedRecord, LogPosition, LogRecord,
+    LogSegment, MapImage, MapStart, Waiters,
 };
-use crate::{Error, KeyRange, KeyWrites};
+#[cfg(test)]
+use crate::{KeyRange, KeyWrites};
 use std::future::poll_fn;
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -294,17 +296,38 @@ impl<F: BlockFile> Log<F> {
     ///
     /// # Panics
     /// - If the `sequence` isn't the one after the last record.
+    #[cfg(test)]
     pub(crate) fn append(
         &self,
         sequence: u64,
         ranges: &[KeyRange],
         keys: &KeyWrites,
     ) -> Result<(), Error> {
+        self.append_encoded(sequence, EncodedRecord::new(ranges, keys))
+    }
+
+    /// Appends the `record` as the one of the commit with the `sequence` number.
+    ///
+    /// # Note
+    /// - The record was encoded before, so this sets its sequence number and checksum only.
+    /// - An empty buffer too small for the record takes the record's bytes, so they aren't copied.
+    ///
+    /// # Errors
+    /// - The error that failed the log.
+    ///
+    /// # Panics
+    /// - If the `sequence` isn't the one after the last record.
+    pub(crate) fn append_encoded(&self, sequence: u64, record: EncodedRecord) -> Result<(), Error> {
+        let bytes: Vec<u8> = record.into_bytes(self.salt, sequence);
         let mut state: MutexGuard<LogState> = self.state();
         self.check()?;
         debug_assert_eq!(sequence, state.appended + 1);
 
-        LogRecord::encode(&mut state.unframed, self.salt, sequence, ranges, keys);
+        if state.unframed.is_empty() && state.unframed.capacity() < bytes.len() {
+            state.unframed = bytes;
+        } else {
+            state.unframed.extend_from_slice(&bytes);
+        }
         state.appended = sequence;
         let grown: Waiters = state.take_grown();
         drop(state);

@@ -1,8 +1,8 @@
-use crate::disk::{DiskStore, Log, StoreFile, Tree};
+use crate::disk::{DiskStore, EncodedRecord, Log, StoreFile, Tree};
 use crate::transact::{Durability, Isolation, Savepoint, Transaction};
 use crate::{
     CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, IndexTransaction,
-    KeyValue, Scan, ScanKeys, Set, SetStamped,
+    KeyRange, KeyValue, KeyWrites, Scan, ScanKeys, Set, SetStamped,
 };
 use std::ops::Bound;
 
@@ -130,9 +130,10 @@ impl Transaction for DiskTransaction<'_> {
     async fn commit_with_durability(self, durability: Durability) -> Result<u64, Error> {
         let (store, log): (&DiskStore, &Log<StoreFile>) = (self.store, self.store.log());
         let mut logged: bool = false;
-        let commit = self.transaction.commit_logged(|sequence, ranges, keys| {
+        let encode = |ranges: &[KeyRange], keys: &KeyWrites| EncodedRecord::new(ranges, keys);
+        let commit = self.transaction.commit_logged(encode, |sequence, record| {
             logged = true;
-            log.append(sequence, ranges, keys)
+            log.append_encoded(sequence, record)
         });
         let sequence: u64 = commit.await?;
         if logged && durability == Durability::Immediate {

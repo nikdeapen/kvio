@@ -279,7 +279,10 @@ mod tests {
         let file: StoreFile = StoreFile::Fault(FaultFile::new());
         let transaction: IndexTransaction<Tree> = store.begin(Isolation::Serializable, &file);
         assert_eq!(block_on(transaction.set(b"a", b"1")), Ok(()));
-        assert_eq!(block_on(transaction.commit_logged(|_, _, _| Ok(()))), Ok(1));
+        assert_eq!(
+            block_on(transaction.commit_logged(|_, _| (), |_, ()| Ok(()))),
+            Ok(1)
+        );
         let snapshots: [DiskSnapshot; 2] = [
             DiskSnapshot::new(&store, &file),
             DiskSnapshot::new(&store, &file),

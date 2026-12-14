@@ -49,6 +49,13 @@ struct AccessSet {
     savepoints: Vec<(Savepoint, usize)>,
 }
 
+/// How a commit's record is encoded and appended to a log, with the record once it's encoded.
+struct CommitLog<R, E, A> {
+    encode: E,
+    append: A,
+    record: Option<R>,
+}
+
 /// A value to read from the index's file, with an optional per-read pin that keeps it there.
 type PinnedValue<'a, I> = (<I as Index>::Stored, Option<PinnedVersion<'a, I>>);
 
@@ -753,20 +760,24 @@ impl<I: Index> IndexTransaction<'_, I> {
 impl<I: Index> IndexTransaction<'_, I> {
     //! Commit
 
-    /// Commits the transaction, and hands its writes to the `log` before they apply.
+    /// Commits the transaction, and hands its writes to a log before they apply.
     ///
     /// # Note
-    /// - The `log` gets the commit's sequence number, its deleted ranges and its written keys.
+    /// - The `encode` makes the commit's record from its deleted ranges and its written keys.
+    /// - The `append` gets the commit's sequence number and its record.
+    /// - The record is encoded before the index is locked, unless it has stamped keys.
+    /// - So the lock is held while the record gets its sequence number, and not while it's encoded.
     /// - A commit that wrote nothing isn't logged, and gets the sequence number it saw last.
     /// - The parts of the index that the commit needs are loaded first.
     ///
     /// # Errors
     /// - [Error::Conflict] if it conflicts with another transaction.
-    /// - The error of the `log`, in which case the commit doesn't happen.
+    /// - The error of the `append`, in which case the commit doesn't happen.
     /// - The error of a load, in which case the commit doesn't happen.
-    pub(crate) async fn commit_logged(
+    pub(crate) async fn commit_logged<R>(
         self,
-        mut log: impl FnMut(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
+        encode: impl Fn(&[KeyRange], &KeyWrites) -> R,
+        append: impl FnMut(u64, R) -> Result<(), Error>,
     ) -> Result<u64, Error> {
         let (store, isolation, file, snapshot): (
             &IndexStore<I>,
@@ -782,6 +793,14 @@ impl<I: Index> IndexTransaction<'_, I> {
         if access.writes.is_empty() {
             return Ok(access.version);
         }
+        let mut log: CommitLog<R, _, _> = CommitLog {
+            record: None,
+            encode,
+            append,
+        };
+        if let Some((ranges, keys)) = access.writes.unsequenced_parts() {
+            log.record = Some((log.encode)(&ranges, keys));
+        }
         let attempt = || Self::try_commit(store, isolation, &mut access, &mut log);
         store.retry(file, attempt).await
     }
@@ -789,6 +808,7 @@ impl<I: Index> IndexTransaction<'_, I> {
     /// Commits the writes of the `access` to the `store`, and hands them to the `log` first.
     ///
     /// # Note
+    /// - The `log` encodes the record, unless it was encoded before, then appends it.
     /// - Under `Serializable`, a transaction that read nothing has nothing to check.
     /// - Under `Snapshot`, writes conflict with any commit after the snapshot that touched them.
     /// - The keys it writes are kept for the other transactions that read, to check against.
@@ -796,12 +816,16 @@ impl<I: Index> IndexTransaction<'_, I> {
     ///
     /// # Errors
     /// - [ReadStop::Missing] with a part of the index that the commit needs, to load first.
-    fn try_commit(
+    fn try_commit<R, E, A>(
         store: &IndexStore<I>,
         isolation: Isolation,
         access: &mut AccessSet,
-        log: &mut impl FnMut(u64, &[KeyRange], &KeyWrites) -> Result<(), Error>,
-    ) -> Result<u64, ReadStop<I::Missing>> {
+        log: &mut CommitLog<R, E, A>,
+    ) -> Result<u64, ReadStop<I::Missing>>
+    where
+        E: Fn(&[KeyRange], &KeyWrites) -> R,
+        A: FnMut(u64, R) -> Result<(), Error>,
+    {
         if access.conflicted {
             return Err(ReadStop::Failed(Error::Conflict));
         }
@@ -868,7 +892,11 @@ impl<I: Index> IndexTransaction<'_, I> {
         }
         let writes: Writes = mem::take(&mut access.writes);
         let (ranges, keys): (Vec<KeyRange>, KeyWrites) = writes.into_parts(sequence);
-        log(sequence, &ranges, &keys)?;
+        let record: R = match log.record.take() {
+            Some(record) => record,
+            None => (log.encode)(&ranges, &keys),
+        };
+        (log.append)(sequence, record)?;
         access.later = None;
         let (index, recent): (&mut I, &mut RecentWrites) = index.split_mut();
         let written = || Self::written(index, &ranges, &keys);
@@ -1083,7 +1111,7 @@ mod tests {
 
     /// Commits the `transaction`.
     fn commit(transaction: IndexTransaction<MemoryIndex>) -> Result<u64, Error> {
-        block_on(transaction.commit_logged(|_, _, _| Ok(())))
+        block_on(transaction.commit_logged(|_, _| (), |_, ()| Ok(())))
     }
 
     /// Commits a transaction on the `store` that sets the `key`, or deletes it without a `value`.
