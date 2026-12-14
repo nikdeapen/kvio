@@ -530,6 +530,7 @@ pub(crate) struct StdFile {
 impl Drop for StdFile {
     fn drop(&mut self) {
         self.in_flight.wait_all();
+        let _ = self.file.unlock();
     }
 }
 
@@ -866,5 +867,16 @@ mod tests {
         drop(guard);
         assert!(flag.is_woken());
         assert_eq!(drain.as_mut().poll(&mut context), Poll::Ready(()));
+    }
+
+    #[test]
+    fn drop_unlocks_shared_open_file_description() {
+        let path: TempPath = TempPath::new("drop_unlocks_shared_open_file_description");
+        let file: StdFile = StdFile::create(path.path()).unwrap();
+        // A duplicated descriptor models a child process between fork and exec.
+        let inherited: File = file.file.try_clone().unwrap();
+        drop(file);
+        assert!(StdFile::open(path.path()).is_ok());
+        drop(inherited);
     }
 }
