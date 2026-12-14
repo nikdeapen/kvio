@@ -13,8 +13,11 @@ pub(crate) enum Page {
 impl Page {
     //! Constants
 
-    /// The bytes of an encoded page before its items: its kind, its level, and its number of items.
-    pub(crate) const HEADER_LEN: usize = 10;
+    /// The bytes of an encoded page before its prefix: its kind, level, number of items, and prefix length.
+    ///
+    /// # Note
+    /// - The prefix is the start that the page's keys share. Each key is stored without it.
+    pub(crate) const HEADER_LEN: usize = 18;
 
     /// The highest level of a page. A file can't hold a tree that tall.
     pub(crate) const MAX_LEVEL: u8 = 63;
@@ -35,6 +38,29 @@ impl Page {
 impl Default for Page {
     fn default() -> Self {
         Self::Leaf(LeafPage::default())
+    }
+}
+
+impl Page {
+    //! Prefixes
+
+    /// Gets the length of the start that the `first` and the `last` keys share.
+    pub(crate) fn common_len(first: &[u8], last: &[u8]) -> usize {
+        first
+            .iter()
+            .zip(last)
+            .take_while(|(first, last)| first == last)
+            .count()
+    }
+
+    /// Gets the length of the items of a page, once their keys are without the `prefix` length.
+    ///
+    /// # Note
+    /// - The `full` length is of the `items` with their whole keys. The prefix is stored once.
+    pub(crate) fn truncated_len(full: usize, items: usize, prefix: usize) -> usize {
+        debug_assert!(full >= items * prefix);
+
+        prefix + full - items * prefix
     }
 }
 
@@ -83,10 +109,10 @@ impl Page {
     pub(crate) fn merged_len(&self, key: &[u8], right: &Page) -> usize {
         debug_assert_eq!(self.is_leaf(), right.is_leaf());
 
-        let len: usize = self.encoded_len() + right.encoded_len() - Self::HEADER_LEN;
-        match self {
-            Self::Leaf(_) => len,
-            Self::Inner(_) => len + InnerPage::KEY_OVERHEAD + key.len(),
+        match (self, right) {
+            (Self::Leaf(left), Self::Leaf(right)) => left.merged_len(right),
+            (Self::Inner(left), Self::Inner(right)) => left.merged_len(key, right),
+            _ => usize::MAX,
         }
     }
 }
@@ -114,19 +140,24 @@ impl Page {
     pub(crate) fn cuts_over_max(&self, added: Option<&[u8]>) -> Vec<usize> {
         match self {
             Self::Leaf(leaf) => Self::leaf_cuts(leaf, added),
-            Self::Inner(inner) => Self::inner_cuts(&inner.child_lens()),
+            Self::Inner(inner) => Self::inner_cuts(&inner.child_lens(), inner.prefix_len()),
         }
     }
 
     /// Gets where to cut the `leaf`, which is too large, after a write added the `added` key.
+    ///
+    /// # Note
+    /// - The lengths are without the leaf's prefix, which each part has once.
+    /// - A part's own prefix is at least the leaf's, so each part fits.
     fn leaf_cuts(leaf: &LeafPage, added: Option<&[u8]>) -> Vec<usize> {
         let lens: Vec<usize> = leaf.entry_lens();
+        let base: usize = Self::HEADER_LEN + leaf.prefix_len();
         if let Some(index) = added.and_then(|key| leaf.ordered_index(key)) {
-            Self::ordered_cuts(&lens, index)
+            Self::ordered_cuts(&lens, index, base)
         } else if let Some(index) = added.and_then(|key| leaf.reverse_index(key)) {
-            Self::reverse_cuts(&lens, index)
+            Self::reverse_cuts(&lens, index, base)
         } else {
-            Self::cuts_of(&lens, 1)
+            Self::cuts_of(&lens, 1, base)
         }
     }
 
@@ -140,10 +171,10 @@ impl Page {
     ///
     /// # Panics
     /// - If the `index` is zero, or the entries fit in a block.
-    fn ordered_cuts(lens: &[usize], index: usize) -> Vec<usize> {
-        let len: usize = Self::HEADER_LEN + lens[..=index].iter().sum::<usize>();
+    fn ordered_cuts(lens: &[usize], index: usize, base: usize) -> Vec<usize> {
+        let len: usize = base + lens[..=index].iter().sum::<usize>();
         let cut: usize = index + usize::from(len <= Self::MAX_LEN);
-        Self::cuts_with(lens, cut)
+        Self::cuts_with(lens, cut, base)
     }
 
     /// Gets where to cut entries of the `lens`. The one at the `index` was written in reverse.
@@ -156,10 +187,10 @@ impl Page {
     ///
     /// # Panics
     /// - If the `index` is of the last entry, or the entries fit in a block.
-    fn reverse_cuts(lens: &[usize], index: usize) -> Vec<usize> {
-        let len: usize = Self::HEADER_LEN + lens[index..].iter().sum::<usize>();
+    fn reverse_cuts(lens: &[usize], index: usize, base: usize) -> Vec<usize> {
+        let len: usize = base + lens[index..].iter().sum::<usize>();
         let cut: usize = index + usize::from(len > Self::MAX_LEN);
-        Self::cuts_with(lens, cut)
+        Self::cuts_with(lens, cut, base)
     }
 
     /// Gets where to cut entries of the `lens`, with the `cut` among the cuts.
@@ -169,12 +200,12 @@ impl Page {
     ///
     /// # Panics
     /// - If the `cut` is zero or past the last entry.
-    fn cuts_with(lens: &[usize], cut: usize) -> Vec<usize> {
+    fn cuts_with(lens: &[usize], cut: usize, base: usize) -> Vec<usize> {
         debug_assert!(cut > 0 && cut < lens.len());
 
-        let mut cuts: Vec<usize> = Self::cuts_of(&lens[..cut], 1);
+        let mut cuts: Vec<usize> = Self::cuts_of(&lens[..cut], 1, base);
         cuts.push(cut);
-        let after: Vec<usize> = Self::cuts_of(&lens[cut..], 1);
+        let after: Vec<usize> = Self::cuts_of(&lens[cut..], 1, base);
         cuts.extend(after.into_iter().map(|after| cut + after));
         cuts
     }
@@ -182,14 +213,15 @@ impl Page {
     /// Gets where to cut children of the `lens` into inner pages that fit in a block.
     ///
     /// # Note
+    /// - The lengths are without the page's `prefix` length, which each part has once.
     /// - Each inner page has at least two children.
     /// - Cutting at a child promotes its separator key to the parent, so the new page starts with
     ///   only that child's block id.
-    fn inner_cuts(lens: &[usize]) -> Vec<usize> {
-        let total: usize = Self::HEADER_LEN + lens.iter().sum::<usize>();
-        let target: usize = total.div_ceil(total.div_ceil(Self::MAX_LEN));
+    fn inner_cuts(lens: &[usize], prefix: usize) -> Vec<usize> {
+        let base: usize = Self::HEADER_LEN + prefix;
+        let target: usize = Self::target_len(lens, base);
         let mut cuts: Vec<usize> = Vec::default();
-        let (mut first, mut len): (usize, usize) = (0, Self::HEADER_LEN);
+        let (mut first, mut len): (usize, usize) = (0, base);
         for (index, &item) in lens.iter().enumerate() {
             let can_cut: bool = index - first >= 2 && lens.len() - index >= 2;
             let last_cut: bool =
@@ -197,7 +229,7 @@ impl Page {
             let is_full: bool = len >= target || len + item > Self::MAX_LEN || last_cut;
             if is_full && can_cut {
                 cuts.push(index);
-                (first, len) = (index, Self::HEADER_LEN + InnerPage::CHILD_LEN);
+                (first, len) = (index, base + InnerPage::CHILD_LEN);
             } else {
                 len += item;
             }
@@ -209,20 +241,32 @@ impl Page {
     ///
     /// # Note
     /// - A page has at least `min_items`, so an item too large to fit can have a page of its own.
-    fn cuts_of(lens: &[usize], min_items: usize) -> Vec<usize> {
-        let total: usize = Self::HEADER_LEN + lens.iter().sum::<usize>();
-        let target: usize = total.div_ceil(total.div_ceil(Self::MAX_LEN));
+    /// - Each page has the `base` length before its items.
+    fn cuts_of(lens: &[usize], min_items: usize, base: usize) -> Vec<usize> {
+        let target: usize = Self::target_len(lens, base);
         let mut cuts: Vec<usize> = Vec::default();
-        let (mut first, mut len): (usize, usize) = (0, Self::HEADER_LEN);
+        let (mut first, mut len): (usize, usize) = (0, base);
         for (index, item) in lens.iter().enumerate() {
             let is_full: bool = len >= target || len + item > Self::MAX_LEN;
             if is_full && index - first >= min_items && lens.len() - index >= min_items {
                 cuts.push(index);
-                (first, len) = (index, Self::HEADER_LEN);
+                (first, len) = (index, base);
             }
             len += item;
         }
         cuts
+    }
+
+    /// Gets the length to fill each page to, so items of the `lens` fill as few pages as can be.
+    ///
+    /// # Note
+    /// - Each page has the `base` length before its items.
+    fn target_len(lens: &[usize], base: usize) -> usize {
+        let items: usize = lens.iter().sum();
+        let pages: usize = items
+            .div_ceil(Self::MAX_LEN.saturating_sub(base).max(1))
+            .max(1);
+        (items + pages * base).div_ceil(pages)
     }
 
     /// Moves the items from each of the `cuts` on to a new page, and gives the new pages.
@@ -283,11 +327,13 @@ impl Page {
             Self::Leaf(leaf) => {
                 buffer.extend_from_slice(&[Self::LEAF, 0]);
                 Encoding::put_number(&mut buffer, leaf.entries().len() as u64);
+                Encoding::put_bytes(&mut buffer, leaf.prefix());
                 leaf.encode(&mut buffer, new_run);
             }
             Self::Inner(inner) => {
                 buffer.extend_from_slice(&[Self::INNER, inner.level()]);
                 Encoding::put_number(&mut buffer, inner.keys().len() as u64);
+                Encoding::put_bytes(&mut buffer, inner.prefix());
                 inner.encode(children, &mut buffer);
             }
         }
@@ -303,14 +349,15 @@ impl Page {
         let kind: u8 = Encoding::take_tag(&mut bytes)?;
         let level: u8 = Encoding::take_tag(&mut bytes)?;
         let count: u64 = Encoding::take_number(&mut bytes)?;
+        let prefix: Vec<u8> = Encoding::take_bytes(&mut bytes)?;
         let decoded: (Self, Vec<BlockId>) = match (kind, level) {
             (Self::LEAF, 0) => (
-                Self::Leaf(LeafPage::decode(&mut bytes, count)?),
+                Self::Leaf(LeafPage::decode(&mut bytes, count, &prefix)?),
                 Vec::default(),
             ),
             (Self::INNER, 1..=Self::MAX_LEVEL) => {
                 let (inner, children): (InnerPage, Vec<BlockId>) =
-                    InnerPage::decode(&mut bytes, level, count)?;
+                    InnerPage::decode(&mut bytes, level, count, &prefix)?;
                 (Self::Inner(inner), children)
             }
             _ => return None,
@@ -322,7 +369,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{PageId, ValueRun};
+    use crate::disk::{LeafEntry, PageId, ValueRun};
 
     /// Gives a run for a large value, which the test has none of.
     fn no_run(_: &[u8], _: u64, _: &[u8]) -> ValueRun {
@@ -392,7 +439,7 @@ mod tests {
             (&[8, max, 100, 100], 2, &[2]),
         ];
         for (lens, min_items, expected) in test_cases {
-            let cuts: Vec<usize> = Page::cuts_of(lens, *min_items);
+            let cuts: Vec<usize> = Page::cuts_of(lens, *min_items, Page::HEADER_LEN);
             assert_eq!(cuts, *expected, "lens: {lens:?}, min_items: {min_items}");
         }
     }
@@ -409,7 +456,7 @@ mod tests {
             (&[8, 100, 100, max, 100, 100, 100], &[3]),
         ];
         for (lens, expected) in test_cases {
-            let cuts: Vec<usize> = Page::inner_cuts(lens);
+            let cuts: Vec<usize> = Page::inner_cuts(lens, 0);
             assert_eq!(cuts, *expected, "lens: {lens:?}");
         }
     }
@@ -427,7 +474,7 @@ mod tests {
             (&[100, max, 100], 1, &[1, 2]),
         ];
         for (lens, index, expected) in test_cases {
-            let cuts: Vec<usize> = Page::ordered_cuts(lens, *index);
+            let cuts: Vec<usize> = Page::ordered_cuts(lens, *index, Page::HEADER_LEN);
             assert_eq!(cuts, *expected, "lens: {lens:?}, index: {index}");
         }
     }
@@ -446,7 +493,7 @@ mod tests {
             (&[100, max, 100], 1, &[1, 2]),
         ];
         for (lens, index, expected) in test_cases {
-            let cuts: Vec<usize> = Page::reverse_cuts(lens, *index);
+            let cuts: Vec<usize> = Page::reverse_cuts(lens, *index, Page::HEADER_LEN);
             assert_eq!(cuts, *expected, "lens: {lens:?}, index: {index}");
         }
     }
@@ -511,5 +558,96 @@ mod tests {
             let page: Page = Page::Leaf(leaf);
             assert_eq!(page.cuts(Some(&[7, 0])), [18], "is rising: {is_rising}");
         }
+    }
+
+    /// Makes a leaf with a value of each of the `keys`.
+    fn leaf_of(keys: &[Vec<u8>]) -> LeafPage {
+        let mut leaf: LeafPage = LeafPage::default();
+        for key in keys {
+            assert!(leaf.write(key, 1, Some(vec![3; 20]), 0, &mut Vec::default()));
+        }
+        leaf
+    }
+
+    /// Makes an inner page with the `keys` between children with the ids from the `first` up.
+    fn inner_of(keys: &[Vec<u8>], first: usize) -> InnerPage {
+        let mut inner: InnerPage = InnerPage::new(PageId::new(first), 1);
+        let children = keys.iter().enumerate();
+        let children = children.map(|(index, key)| (key.clone(), PageId::new(first + index + 1)));
+        inner.insert(0, children.collect());
+        inner
+    }
+
+    /// The keys of a test page.
+    type Keys = Vec<Vec<u8>>;
+
+    /// Makes the keys of the `numbers` after the `prefix`.
+    fn keys(prefix: &[u8], numbers: std::ops::Range<u8>) -> Keys {
+        numbers.map(|number| [prefix, &[number]].concat()).collect()
+    }
+
+    #[test]
+    fn a_page_stores_the_prefix_of_its_keys_once() {
+        let leaf: LeafPage = leaf_of(&keys(b"table/users/", 0..40));
+        let full: usize = leaf.entries().iter().map(LeafEntry::encoded_len).sum();
+        assert_eq!(leaf.prefix(), b"table/users/");
+        assert_eq!(leaf.encoded_len(), Page::HEADER_LEN + 12 + full - 40 * 12);
+        let inner: InnerPage = inner_of(&keys(b"table/users/", 1..9), 0);
+        assert_eq!(inner.prefix(), b"table/users/");
+        let blocks: Vec<BlockId> = (5..14).map(BlockId::new).collect();
+        for (page, children) in [(Page::Leaf(leaf), &[][..]), (Page::Inner(inner), &blocks)] {
+            let bytes: Vec<u8> = page.encode(children, &mut no_run);
+            assert_eq!(bytes.len(), page.encoded_len(), "leaf: {}", page.is_leaf());
+            let (decoded, decoded_children): (Page, Vec<BlockId>) = Page::decode(&bytes).unwrap();
+            assert_eq!(decoded_children, children, "leaf: {}", page.is_leaf());
+            if let (Page::Leaf(decoded), Page::Leaf(page)) = (&decoded, &page) {
+                assert_eq!(decoded, page);
+            }
+            if let (Page::Inner(decoded), Page::Inner(page)) = (&decoded, &page) {
+                assert_eq!(decoded.keys(), page.keys());
+            }
+        }
+    }
+
+    #[test]
+    fn merged_len_is_the_len_of_the_merged_page() {
+        let test_cases: [(&str, Keys, Keys); 4] = [
+            ("one prefix", keys(b"same/", 0..10), keys(b"same/", 20..30)),
+            ("two prefixes", keys(b"aa/", 0..10), keys(b"ab/", 0..10)),
+            ("empty right", keys(b"same/", 0..10), Vec::default()),
+            ("one key each", keys(b"x", 0..1), keys(b"y", 0..1)),
+        ];
+        for (name, left, right) in test_cases {
+            let mut page: Page = Page::Leaf(leaf_of(&left));
+            let other: Page = Page::Leaf(leaf_of(&right));
+            let len: usize = page.merged_len(&[], &other);
+            page.merge(Vec::default(), other);
+            assert_eq!(len, page.encoded_len(), "leaf: {name}");
+
+            let mut page: Page = Page::Inner(inner_of(&left, 0));
+            let other: Page = Page::Inner(inner_of(&right, 100));
+            let key: Vec<u8> = [left.last().unwrap().as_slice(), &[0]].concat();
+            let len: usize = page.merged_len(&key, &other);
+            page.merge(key, other);
+            assert_eq!(len, page.encoded_len(), "inner: {name}");
+        }
+    }
+
+    #[test]
+    fn a_leaf_with_a_long_prefix_is_cut_into_full_pages() {
+        let prefix: Vec<u8> = vec![9; 300];
+        let leaf: LeafPage = leaf_of(&keys(&prefix, 0..90));
+        let full: usize = leaf.entries().iter().map(LeafEntry::encoded_len).sum();
+        assert!(full > 6 * Page::MAX_LEN && leaf.encoded_len() > Page::MAX_LEN);
+        let mut page: Page = Page::Leaf(leaf);
+        let cuts: Vec<usize> = page.cuts(None);
+        assert_eq!(cuts.len(), 1);
+        let parts: Vec<(Vec<u8>, Page)> = page.split(&cuts, None);
+        assert!(page.encoded_len() <= Page::MAX_LEN);
+        assert!(
+            parts
+                .iter()
+                .all(|(_, part)| part.encoded_len() <= Page::MAX_LEN)
+        );
     }
 }

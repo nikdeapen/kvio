@@ -75,18 +75,52 @@ impl InnerPage {
             .partition_point(|separator| separator.as_slice() <= key)
     }
 
-    /// Gets the length of the encoded page.
-    pub(crate) fn encoded_len(&self) -> usize {
-        Page::HEADER_LEN + Self::CHILD_LEN * self.children.len() + self.keys_encoded_len
+    /// Gets the length of the start that the keys share.
+    pub(crate) fn prefix_len(&self) -> usize {
+        match (self.keys.first(), self.keys.last()) {
+            (Some(first), Some(last)) => Page::common_len(first, last),
+            _ => 0,
+        }
     }
 
-    /// Gets the length of each encoded child, with the key before it.
+    /// Gets the start that the keys share.
+    pub(crate) fn prefix(&self) -> &[u8] {
+        self.keys
+            .first()
+            .map_or(&[], |first| &first[..self.prefix_len()])
+    }
+
+    /// Gets the length of the encoded page.
+    pub(crate) fn encoded_len(&self) -> usize {
+        let (keys, prefix): (usize, usize) = (self.keys.len(), self.prefix_len());
+        let keys_len: usize = Page::truncated_len(self.keys_encoded_len, keys, prefix);
+        Page::HEADER_LEN + Self::CHILD_LEN * self.children.len() + keys_len
+    }
+
+    /// Gets the length of each encoded child, with the key before it without the prefix.
     pub(crate) fn child_lens(&self) -> Vec<usize> {
+        let prefix: usize = self.prefix_len();
         let after = self
             .keys
             .iter()
-            .map(|key| Self::KEY_OVERHEAD + key.len() + Self::CHILD_LEN);
+            .map(|key| Self::KEY_OVERHEAD + key.len() - prefix + Self::CHILD_LEN);
         [Self::CHILD_LEN].into_iter().chain(after).collect()
+    }
+
+    /// Gets the length of the encoded page that a merge of the `right` page would make.
+    ///
+    /// # Note
+    /// - The `key` goes between the children of the two pages.
+    pub(crate) fn merged_len(&self, key: &[u8], right: &InnerPage) -> usize {
+        let first: &[u8] = self.keys.first().map_or(key, Vec::as_slice);
+        let last: &[u8] = right.keys.last().map_or(key, Vec::as_slice);
+        let prefix: usize = Page::common_len(first, last);
+        let full: usize = self.keys_encoded_len + Self::KEY_OVERHEAD + key.len();
+        let full: usize = full + right.keys_encoded_len;
+        let keys: usize = self.keys.len() + 1 + right.keys.len();
+        let children: usize = self.children.len() + right.children.len();
+        let keys_len: usize = Page::truncated_len(full, keys, prefix);
+        Page::HEADER_LEN + Self::CHILD_LEN * children + keys_len
     }
 }
 
@@ -216,17 +250,18 @@ impl InnerPage {
     /// Appends the encoded page to the `buffer`, with the first block of each of the `children`.
     ///
     /// # Note
-    /// - It's the first child, then each key with the child after it.
-    /// - The page's header comes before them. See [Page::encode].
+    /// - It's the first child, then each key without the prefix, with the child after it.
+    /// - The page's header and prefix come before them. See [Page::encode].
     ///
     /// # Panics
     /// - If there isn't a block for each child.
     pub(crate) fn encode(&self, children: &[BlockId], buffer: &mut Vec<u8>) {
         debug_assert_eq!(children.len(), self.children.len());
 
+        let prefix: usize = self.prefix_len();
         Encoding::put_number(buffer, children[0].index());
         for (key, child) in self.keys.iter().zip(&children[1..]) {
-            Encoding::put_bytes(buffer, key);
+            Encoding::put_bytes(buffer, &key[prefix..]);
             Encoding::put_number(buffer, child.index());
         }
     }
@@ -234,9 +269,15 @@ impl InnerPage {
     /// Takes the page at the `level` with `count` keys from the front of the `bytes`.
     ///
     /// # Note
+    /// - Each key starts with the `prefix`.
     /// - It gives the page without its children, and the first block of each child.
     /// - It gives `None` if the bytes don't start with a whole page whose keys rise.
-    pub(crate) fn decode(bytes: &mut &[u8], level: u8, count: u64) -> Option<(Self, Vec<BlockId>)> {
+    pub(crate) fn decode(
+        bytes: &mut &[u8],
+        level: u8,
+        count: u64,
+        prefix: &[u8],
+    ) -> Option<(Self, Vec<BlockId>)> {
         let first: BlockId = Self::take_block(bytes)?;
         if count > (bytes.len() / Self::MIN_ITEM_LEN) as u64 {
             return None;
@@ -246,7 +287,7 @@ impl InnerPage {
         children.push(first);
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(count);
         for _ in 0..count {
-            keys.push(Encoding::take_bytes(bytes)?);
+            keys.push([prefix, Encoding::take_slice(bytes)?].concat());
             children.push(Self::take_block(bytes)?);
         }
         if !keys.is_sorted_by(|left, right| left < right) {
@@ -392,12 +433,12 @@ mod tests {
         assert_eq!(buffer.len() + Page::HEADER_LEN, page.encoded_len());
         let mut rest: &[u8] = &buffer;
         let (decoded, children): (InnerPage, Vec<BlockId>) =
-            InnerPage::decode(&mut rest, 1, 2).unwrap();
+            InnerPage::decode(&mut rest, 1, 2, &[]).unwrap();
         assert_eq!((keys(&decoded), children), (keys(&page), blocks.to_vec()));
         assert!(decoded.children().is_empty() && rest.is_empty());
         for len in 0..buffer.len() {
             assert!(
-                InnerPage::decode(&mut &buffer[..len], 1, 2).is_none(),
+                InnerPage::decode(&mut &buffer[..len], 1, 2, &[]).is_none(),
                 "len: {len}"
             );
         }
@@ -409,18 +450,18 @@ mod tests {
         let distinct: [BlockId; 3] = [BlockId::new(2), BlockId::new(3), BlockId::new(4)];
         page(&[b"b", b"def"]).encode(&distinct, &mut buffer);
         buffer[16] = b'x';
-        assert!(InnerPage::decode(&mut &buffer[..], 1, 2).is_none());
+        assert!(InnerPage::decode(&mut &buffer[..], 1, 2, &[]).is_none());
         let mut header_child: Vec<u8> = Vec::default();
         page(&[b"b"]).encode(&[BlockId::new(1), BlockId::new(2)], &mut header_child);
-        assert!(InnerPage::decode(&mut &header_child[..], 1, 1).is_none());
+        assert!(InnerPage::decode(&mut &header_child[..], 1, 1, &[]).is_none());
         let mut duplicate: Vec<u8> = Vec::default();
         page(&[b"b", b"def"]).encode(
             &[BlockId::new(2), BlockId::new(3), BlockId::new(2)],
             &mut duplicate,
         );
-        assert!(InnerPage::decode(&mut &duplicate[..], 1, 2).is_none());
+        assert!(InnerPage::decode(&mut &duplicate[..], 1, 2, &[]).is_none());
         let mut short: &[u8] = &buffer[..8];
-        assert!(InnerPage::decode(&mut short, 1, u64::MAX).is_none());
+        assert!(InnerPage::decode(&mut short, 1, u64::MAX, &[]).is_none());
     }
 
     #[test]

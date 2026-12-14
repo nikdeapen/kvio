@@ -2469,17 +2469,17 @@ mod tests {
         }
     }
 
-    /// Makes the key of the `number` after a long prefix, so few keys fit in a page.
+    /// Makes the key of the `number` before a long end, so few keys fit in a page.
     fn long_key(number: u64) -> Vec<u8> {
-        [[9; 400].as_slice(), &number.to_be_bytes()].concat()
+        [number.to_be_bytes().as_slice(), &[9; 400]].concat()
     }
 
-    /// Writes a tree of three levels or more with the values of 1000 long keys, and reads its root.
+    /// Writes a tree of three levels or more with the values of 3000 long keys, and reads its root.
     ///
     /// # Note
     /// - It gives the tree, its model and its file.
     fn three_levels() -> (Tree, Model, TestFile) {
-        let values: BTreeMap<Vec<u8>, Vec<u8>> = (0..1000)
+        let values: BTreeMap<Vec<u8>, Vec<u8>> = (0..3000)
             .map(|number| (long_key(number), vec![7; 100]))
             .collect();
         let model: Model = values
