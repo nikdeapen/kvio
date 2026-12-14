@@ -2,7 +2,6 @@ use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId, CrashWrite};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::slice::{ChunksExact, ChunksExactMut};
 use std::sync::{Mutex, MutexGuard};
 
 /// A block file held in memory that can simulate crashes.
@@ -164,9 +163,10 @@ impl BlockFile for MemoryFile {
         if first.index() + buffer.blocks() as u64 > contents.len {
             return Err(Error::from(std::io::Error::from(ErrorKind::UnexpectedEof)));
         }
-        let chunks: ChunksExactMut<u8> =
-            buffer.as_bytes_mut().chunks_exact_mut(BlockBuf::BLOCK_SIZE);
-        for (block, chunk) in (first.index()..).map(BlockId::new).zip(chunks) {
+        let (chunks, _) = buffer
+            .as_bytes_mut()
+            .as_chunks_mut::<{ BlockBuf::BLOCK_SIZE }>();
+        for (block, chunk) in (first.index()..).map(BlockId::new).zip(chunks.iter_mut()) {
             match contents.block(block) {
                 Some(bytes) => chunk.copy_from_slice(bytes),
                 None => chunk.fill(0),
@@ -178,8 +178,8 @@ impl BlockFile for MemoryFile {
 
     async fn write(&self, first: BlockId, buffer: BlockBuf) -> Result<BlockBuf, Error> {
         let mut contents: MutexGuard<Contents> = self.contents();
-        let chunks: ChunksExact<u8> = buffer.as_bytes().chunks_exact(BlockBuf::BLOCK_SIZE);
-        for (block, chunk) in (first.index()..).map(BlockId::new).zip(chunks) {
+        let (chunks, _) = buffer.as_bytes().as_chunks::<{ BlockBuf::BLOCK_SIZE }>();
+        for (block, chunk) in (first.index()..).map(BlockId::new).zip(chunks.iter()) {
             contents
                 .written
                 .entry(block)
@@ -210,9 +210,10 @@ mod tests {
     /// Creates a buffer where each block is filled with its byte from the `bytes`.
     fn filled(bytes: &[u8]) -> BlockBuf {
         let mut buffer: BlockBuf = BlockBuf::new(bytes.len());
-        let chunks: ChunksExactMut<u8> =
-            buffer.as_bytes_mut().chunks_exact_mut(BlockBuf::BLOCK_SIZE);
-        for (chunk, byte) in chunks.zip(bytes) {
+        let (chunks, _) = buffer
+            .as_bytes_mut()
+            .as_chunks_mut::<{ BlockBuf::BLOCK_SIZE }>();
+        for (chunk, byte) in chunks.iter_mut().zip(bytes) {
             chunk.fill(*byte);
         }
         buffer

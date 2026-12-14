@@ -76,8 +76,9 @@ impl StoreHeader {
         }
         let buffer: BlockBuf = BlockBuf::new(Self::PLACES as usize);
         let buffer: BlockBuf = file.read(BlockId::new(0), buffer).await?;
-        let places = buffer.as_bytes().chunks_exact(BlockBuf::BLOCK_SIZE);
+        let (places, _) = buffer.as_bytes().as_chunks::<{ BlockBuf::BLOCK_SIZE }>();
         let headers = places
+            .iter()
             .zip(0..)
             .filter_map(|(block, place)| Self::decode(block, place));
         headers
