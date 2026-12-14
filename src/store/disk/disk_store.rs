@@ -235,7 +235,8 @@ impl DiskStore {
         let held = segments.iter().map(|segment| LogSegment::run(*segment));
         let mut allocator: BlockAllocator = BlockAllocator::from_map(map, held);
         for run in &root_runs {
-            if allocator.is_free_or_past(run)
+            if run.start < StoreHeader::END
+                || allocator.is_free_or_past(run)
                 || map_blocks.is_overlapping(run)
                 || log_runs.is_overlapping(run)
             {

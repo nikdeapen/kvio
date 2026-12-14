@@ -1,7 +1,6 @@
 use crate::Error;
 use crate::disk::{
     BlockChain, BlockChange, BlockId, BlockRuns, FreeMap, MapBase, MapImage, MapParts, MapStart,
-    StoreHeader,
 };
 use std::mem;
 use std::ops::Range;
@@ -131,10 +130,7 @@ impl BlockAllocator {
 
     /// Checks whether any block in `run` is out of bounds or already free.
     pub(crate) fn is_free_or_past(&self, run: &Range<u64>) -> bool {
-        run.start < StoreHeader::END
-            || run.start >= run.end
-            || run.end > self.len
-            || self.free.is_overlapping(run)
+        run.start >= run.end || run.end > self.len || self.free.is_overlapping(run)
     }
 }
 
@@ -683,8 +679,8 @@ mod tests {
         let map_block: u64 = base.blocks()[0].index();
         allocator.save_map();
         let cases: &[(&str, &[Run])] = &[
-            ("in header", &[(1, 2)]),
             ("empty run", &[(8, 8)]),
+            ("reversed run", &[(9, 8)]),
             ("past length", &[(19, 21)]),
             ("already free", &[(6, 8)]),
             ("duplicate freed", &[(10, 12), (11, 13)]),
