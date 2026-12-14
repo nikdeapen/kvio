@@ -1,7 +1,7 @@
 use crate::disk::{
-    BlockChain, BlockFile, BlockId, EarlyPlan, ImagePlan, ImageSave, InnerPage, LeafEntry,
-    LeafPage, LoadedPage, MissingPage, Page, PageId, PageImage, PageTable, PlanNode, StoreFile,
-    TreeImage, TreeRange, ValueImage, ValueRun,
+    BlockChain, BlockFile, BlockId, BlockRuns, EarlyPlan, ImagePlan, ImageSave, InnerPage,
+    LeafEntry, LeafPage, LoadedPage, MissingPage, Page, PageId, PageImage, PageTable, PlanNode,
+    StoreFile, StoreHeader, TreeImage, TreeRange, ValueImage, ValueRun,
 };
 use crate::{Bounds, Direction, Error, Index, IndexEntry, KeyRange, KeyValue, KeyWrites};
 use std::cmp::Reverse;
@@ -310,9 +310,17 @@ impl Index for Tree {
         Self::load_page(file, missing).await
     }
 
-    fn add_loaded(&mut self, loaded: LoadedPage) {
+    fn add_loaded(&mut self, loaded: LoadedPage) -> Result<(), Error> {
         if !self.pages.is_missing(&loaded.missing) {
-            return;
+            return Ok(());
+        }
+        if let Page::Leaf(leaf) = &loaded.page
+            && leaf.max_version().is_some_and(|max| max > self.version)
+        {
+            return Err(Error::Corrupt);
+        }
+        if !self.fits_bounds(loaded.missing.id, &loaded.page) {
+            return Err(Error::Corrupt);
         }
         let LoadedPage {
             missing,
@@ -330,6 +338,7 @@ impl Index for Tree {
         }
         self.pages.add_read(&missing, page, blocks);
         self.trim();
+        Ok(())
     }
 
     fn use_time(missing: &MissingPage) -> u64 {
@@ -1087,7 +1096,7 @@ impl Tree {
             page,
             children,
             blocks,
-        });
+        })?;
         Ok(tree)
     }
 
@@ -1101,7 +1110,7 @@ impl Tree {
         let mut tree: Self = Self::read(file, root, version).await?;
         while let Some(missing) = tree.pages.unread() {
             let loaded: LoadedPage = Self::load_page(file, missing).await?;
-            tree.add_loaded(loaded);
+            tree.add_loaded(loaded)?;
         }
         Ok(tree)
     }
@@ -1137,22 +1146,89 @@ impl Tree {
     /// # Errors
     /// - [Error::Corrupt] if the page isn't whole.
     async fn read_page(file: &impl BlockFile, first: BlockId) -> Result<ReadPage, Error> {
+        if first.index() < StoreHeader::END {
+            return Err(Error::Corrupt);
+        }
         let (bytes, blocks): (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
+        if blocks.iter().any(|block| block.index() < StoreHeader::END) {
+            return Err(Error::Corrupt);
+        }
         let (page, children): (Page, Vec<BlockId>) = Page::decode(&bytes).ok_or(Error::Corrupt)?;
-        if let Page::Leaf(leaf) = &page {
-            let file_blocks: u64 = file.blocks().await?;
-            let valid: bool = leaf.runs().all(|run| {
-                let end: Option<u64> = run
-                    .first()
-                    .index()
-                    .checked_add(ValueRun::blocks_for(run.len()));
-                end.is_some_and(|end| end <= file_blocks)
-            });
-            if !valid {
-                return Err(Error::Corrupt);
+        match &page {
+            Page::Leaf(leaf) => {
+                let mut runs = leaf.runs().peekable();
+                if runs.peek().is_some() {
+                    let file_blocks: u64 = file.blocks().await?;
+                    let mut used: BlockRuns = BlockRuns::default();
+                    for block in &blocks {
+                        used.insert(block.index()..block.index() + 1);
+                    }
+                    for run in runs {
+                        let start: u64 = run.first().index();
+                        let end: u64 = start
+                            .checked_add(ValueRun::blocks_for(run.len()))
+                            .ok_or(Error::Corrupt)?;
+                        if end > file_blocks || used.is_overlapping(&(start..end)) {
+                            return Err(Error::Corrupt);
+                        }
+                        used.insert(start..end);
+                    }
+                }
+            }
+            Page::Inner(_) => {
+                if blocks.len() <= 4 {
+                    if children.iter().any(|child| blocks.contains(child)) {
+                        return Err(Error::Corrupt);
+                    }
+                } else {
+                    let own: HashSet<BlockId> = blocks.iter().copied().collect();
+                    if children.iter().any(|child| own.contains(child)) {
+                        return Err(Error::Corrupt);
+                    }
+                }
             }
         }
         Ok((page, children, blocks))
+    }
+
+    /// Checks whether the keys of `page` lie within the separator bounds of `id`.
+    fn fits_bounds(&self, id: PageId, page: &Page) -> bool {
+        if id == self.root {
+            return true;
+        }
+        let (first, last, is_inner): (&[u8], &[u8], bool) = match page {
+            Page::Leaf(leaf) => {
+                let (Some(first), Some(last)) = (leaf.entries().first(), leaf.entries().last())
+                else {
+                    return true;
+                };
+                (&first.key, &last.key, false)
+            }
+            Page::Inner(inner) => {
+                let (Some(first), Some(last)) = (inner.keys().first(), inner.keys().last()) else {
+                    return true;
+                };
+                (first, last, true)
+            }
+        };
+        let mut current: PageId = self.root;
+        let (mut low, mut high): (Option<&[u8]>, Option<&[u8]>) = (None, None);
+        while current != id {
+            let Some(Page::Inner(inner)) = self.pages.peek(current) else {
+                return false;
+            };
+            let index: usize = inner.child_index(first);
+            if let Some(left) = index.checked_sub(1) {
+                low = Some(inner.keys()[left].as_slice());
+            }
+            if let Some(right) = inner.keys().get(index) {
+                high = Some(right.as_slice());
+            }
+            current = inner.children()[index];
+        }
+        let low_ok: bool = !is_inner || low.is_none_or(|low| first > low);
+        let high_ok: bool = high.is_none_or(|high| last < high);
+        low_ok && high_ok
     }
 
     /// Queues the keys of the `leaf` with old values, to drop those values.
@@ -2110,26 +2186,48 @@ mod tests {
     #[test]
     fn read_a_broken_tree() {
         let leaf: Vec<u8> = Page::default().encode(&[], &mut no_run);
+        let mut high_version_leaf: LeafPage = LeafPage::default();
+        assert!(high_version_leaf.write(b"a", 2, Some(b"1".to_vec()), 0, &mut Vec::default()));
+        let high_version: Vec<u8> = Page::Leaf(high_version_leaf).encode(&[], &mut no_run);
+        let mut out_of_bounds_leaf: LeafPage = LeafPage::default();
+        assert!(out_of_bounds_leaf.write(b"z", 1, Some(b"1".to_vec()), 0, &mut Vec::default()));
+        let out_of_bounds: Vec<u8> = Page::Leaf(out_of_bounds_leaf).encode(&[], &mut no_run);
         let test_cases: &[(&str, &[Vec<u8>])] = &[
-            ("a root that names itself", &[inner_bytes([0, 0])]),
+            (
+                "a root that names itself",
+                &[inner_bytes([2, 3]), leaf.clone()],
+            ),
+            ("duplicate children", &[inner_bytes([3, 3]), leaf.clone()]),
             (
                 "leaves at two depths",
-                &[inner_bytes([1, 2]), leaf.clone(), inner_bytes([1, 1])],
+                &[inner_bytes([3, 4]), leaf.clone(), inner_bytes([5, 6])],
+            ),
+            ("leaf version above tree version", &[high_version]),
+            (
+                "leaf key outside parent bounds",
+                &[inner_bytes([3, 4]), out_of_bounds, leaf.clone()],
             ),
             ("not a page", &[b"not a page".to_vec()]),
         ];
         for (name, pages) in test_cases {
             let file: MemoryFile = MemoryFile::new();
-            for (index, bytes) in (0..).zip(pages.iter()) {
+            for (index, bytes) in (StoreHeader::END..).zip(pages.iter()) {
                 let blocks: [BlockId; 1] = [BlockId::new(index)];
                 block_on(BlockChain::write(&file, &blocks, bytes)).unwrap();
             }
-            let read: Result<Tree, Error> = block_on(Tree::read_all(&file, BlockId::new(0), 1));
+            let root: BlockId = BlockId::new(StoreHeader::END);
+            let read: Result<Tree, Error> = block_on(Tree::read_all(&file, root, 1));
             assert_eq!(read.err(), Some(Error::Corrupt), "case: {name}");
         }
         let file: MemoryFile = MemoryFile::new();
+        let root: BlockId = BlockId::new(StoreHeader::END);
+        block_on(BlockChain::write(&file, &[root], &leaf)).unwrap();
+        assert!(block_on(Tree::read_all(&file, root, 1)).is_ok());
         block_on(BlockChain::write(&file, &[BlockId::new(0)], &leaf)).unwrap();
-        assert!(block_on(Tree::read_all(&file, BlockId::new(0), 1)).is_ok());
+        assert_eq!(
+            block_on(Tree::read_all(&file, BlockId::new(0), 1)).err(),
+            Some(Error::Corrupt)
+        );
     }
 
     /// Writes the `tree`, which has the entries of the `model`, then reads its root back.
@@ -2168,7 +2266,7 @@ mod tests {
     /// Reads the `missing` page of the `tree` from the `file`, and adds it.
     fn load(tree: &mut Tree, file: &MemoryFile, missing: MissingPage) {
         let loaded: LoadedPage = block_on(Tree::load_page(file, missing)).unwrap();
-        tree.add_loaded(loaded);
+        tree.add_loaded(loaded).unwrap();
     }
 
     /// Reads every page of the `tree` from the `file` that a forward range of it needs.
@@ -2303,10 +2401,10 @@ mod tests {
         assert!(missing.level >= 1);
         let first: LoadedPage = block_on(Tree::load_page(&file, missing)).unwrap();
         let second: LoadedPage = block_on(Tree::load_page(&file, missing)).unwrap();
-        tree.add_loaded(first);
+        tree.add_loaded(first).unwrap();
         let pages: usize = tree.pages.len();
         assert!(!tree.pages.is_missing(&missing));
-        tree.add_loaded(second);
+        tree.add_loaded(second).unwrap();
         assert_eq!(tree.pages.len(), pages);
         load_range(&mut tree, &file, Bound::Unbounded, Bound::Unbounded);
         check(&tree, &model, 1);
@@ -2511,6 +2609,35 @@ mod tests {
         block_on(BlockChain::write(&file, &[block], &bytes)).unwrap();
         let read: Result<Tree, Error> = block_on(Tree::read(&file, block, 1));
         assert_eq!(read.unwrap_err(), Error::Corrupt);
+    }
+
+    #[test]
+    fn read_page_rejects_overlapping_value_runs() {
+        let file: MemoryFile = MemoryFile::new();
+        let large: Vec<u8> = vec![5; LeafEntry::MAX_INLINE + 1];
+        let mut leaf: LeafPage = LeafPage::default();
+        assert!(leaf.write(b"a", 1, Some(large.clone()), 1, &mut Vec::default()));
+        assert!(leaf.write(b"b", 1, Some(large.clone()), 1, &mut Vec::default()));
+        let run: ValueRun = ValueRun::new(BlockId::new(3), &large);
+        block_on(run.write(&file, &large)).unwrap();
+        let bytes: Vec<u8> = Page::Leaf(leaf).encode(&[], &mut |_, _, _| run);
+        let root: BlockId = BlockId::new(2);
+        block_on(BlockChain::write(&file, &[root], &bytes)).unwrap();
+        assert_eq!(
+            block_on(Tree::read(&file, root, 1)).err(),
+            Some(Error::Corrupt)
+        );
+
+        // A single ValueRun overlapping the leaf's own block is also rejected.
+        let mut single: LeafPage = LeafPage::default();
+        assert!(single.write(b"a", 1, Some(large.clone()), 1, &mut Vec::default()));
+        let self_run: ValueRun = ValueRun::new(root, &large);
+        let bytes: Vec<u8> = Page::Leaf(single).encode(&[], &mut |_, _, _| self_run);
+        block_on(BlockChain::write(&file, &[root], &bytes)).unwrap();
+        assert_eq!(
+            block_on(Tree::read(&file, root, 1)).err(),
+            Some(Error::Corrupt)
+        );
     }
 
     #[test]

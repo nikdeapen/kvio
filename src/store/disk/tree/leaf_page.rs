@@ -126,6 +126,11 @@ impl LeafPage {
         self.entries.iter().flat_map(LeafEntry::runs)
     }
 
+    /// Gets the newest commit version across all entries.
+    pub(crate) fn max_version(&self) -> Option<u64> {
+        self.entries.iter().filter_map(LeafEntry::newest).max()
+    }
+
     /// Gets the number of bytes of the values in memory.
     #[cfg(test)]
     pub(crate) fn bytes_len(&self) -> usize {
@@ -368,9 +373,13 @@ impl LeafPage {
     /// # Note
     /// - It gives `None` if the bytes don't start with whole entries whose keys rise.
     pub(crate) fn decode(bytes: &mut &[u8], count: u64) -> Option<Self> {
-        let entries: Vec<LeafEntry> = (0..count)
-            .map(|_| LeafEntry::decode(bytes))
-            .collect::<Option<Vec<LeafEntry>>>()?;
+        if count > (bytes.len() / LeafEntry::MIN_ENCODED_LEN) as u64 {
+            return None;
+        }
+        let mut entries: Vec<LeafEntry> = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            entries.push(LeafEntry::decode(bytes)?);
+        }
         let is_sorted: bool = entries.is_sorted_by(|left, right| left.key < right.key);
         is_sorted.then(|| Self::from_entries(entries))
     }
@@ -593,5 +602,12 @@ mod tests {
             let pages: Vec<(Vec<u8>, LeafPage)> = page.split(&[*cut], Some(added));
             assert_eq!(pages[0].0, *expected, "cut: {cut}, added: {added:?}");
         }
+    }
+
+    #[test]
+    fn decode_rejects_excessive_entry_count() {
+        let mut bytes: &[u8] = &[0; 64];
+        assert_eq!(LeafPage::decode(&mut bytes, u64::MAX), None);
+        assert_eq!(LeafPage::decode(&mut bytes, 3), None);
     }
 }

@@ -150,11 +150,19 @@ impl FreeMap {
         let mut seen: HashSet<BlockId> = HashSet::default();
         let mut next: u64 = last.index();
         while next != Self::NO_PART {
+            if !(StoreHeader::END..=BlockId::MAX_INDEX).contains(&next) {
+                return Err(Error::Corrupt);
+            }
             let first: BlockId = BlockId::new(next);
-            if !seen.insert(first) {
+            if seen.contains(&first) {
                 return Err(Error::Corrupt);
             }
             let part: (Vec<u8>, Vec<BlockId>) = BlockChain::read(file, first).await?;
+            for block in &part.1 {
+                if block.index() < StoreHeader::END || !seen.insert(*block) {
+                    return Err(Error::Corrupt);
+                }
+            }
             next = Self::before(&part.0).ok_or(Error::Corrupt)?;
             parts.push(part);
         }
@@ -206,7 +214,8 @@ impl FreeMap {
     /// - It gives `None` unless the bytes start with that, or with the index of a block.
     fn before(mut bytes: &[u8]) -> Option<u64> {
         let before: u64 = Encoding::take_number(&mut bytes)?;
-        (before == Self::NO_PART || before <= BlockId::MAX_INDEX).then_some(before)
+        (before == Self::NO_PART || (StoreHeader::END..=BlockId::MAX_INDEX).contains(&before))
+            .then_some(before)
     }
 
     /// Applies the changes of the part in the `bytes` to the `free` blocks.
@@ -219,8 +228,16 @@ impl FreeMap {
         let _: u64 = Encoding::take_number(bytes)?;
         let len: u64 = Encoding::take_number(bytes)?;
         let count: u64 = Encoding::take_number(bytes)?;
+        if count > (bytes.len() / BlockChange::ENCODED_LEN) as u64 {
+            return None;
+        }
         for _ in 0..count {
-            BlockChange::decode(bytes)?.apply(free);
+            let change: BlockChange = BlockChange::decode(bytes)?;
+            let run: &Range<u64> = change.run();
+            if run.start < StoreHeader::END || run.end > BlockId::MAX_INDEX + 1 {
+                return None;
+            }
+            change.apply(free);
         }
         let mut freed: BlockRuns = BlockRuns::default();
         while !bytes.is_empty() {
@@ -330,13 +347,30 @@ mod tests {
                 part(7, 20, &[], &[(2, 5), (4, 9)]),
                 false,
             ),
+            (
+                "a change in the header",
+                part(7, 20, &[(true, (1, 3))], &[]),
+                false,
+            ),
+            (
+                "a change past the last block",
+                part(7, 20, &[(true, (2, BlockId::MAX_INDEX + 2))], &[]),
+                false,
+            ),
         ];
         for (name, bytes, whole) in test_cases {
             let end: Option<(u64, BlockRuns)> = FreeMap::apply(bytes, &mut BlockRuns::default());
             assert_eq!(end.is_some(), *whole, "case: {name}");
         }
+        let mut huge_count: Vec<u8> = Vec::default();
+        for number in [FreeMap::NO_PART, 20, u64::MAX] {
+            Encoding::put_number(&mut huge_count, number);
+        }
+        assert_eq!(FreeMap::apply(&huge_count, &mut BlockRuns::default()), None);
         let past: Vec<u8> = part(BlockId::MAX_INDEX + 1, 20, &[], &[]);
         assert_eq!(FreeMap::before(&past), None);
+        assert_eq!(FreeMap::before(&part(0, 20, &[], &[])), None);
+        assert_eq!(FreeMap::before(&part(1, 20, &[], &[])), None);
         assert_eq!(FreeMap::before(&[1, 2, 3]), None);
     }
 
@@ -436,5 +470,41 @@ mod tests {
             assert_eq!(read.is_ok(), *whole, "case: {name}");
             assert!(read.is_ok() || read == Err(Error::Corrupt), "case: {name}");
         }
+        // Two parts sharing a non-head chain block must be rejected.
+        let file: MemoryFile = MemoryFile::new();
+        let big: Vec<(bool, Run)> = (0..300)
+            .map(|run| (true, (10 + 2 * run, 11 + 2 * run)))
+            .collect();
+        let base_bytes: Vec<u8> = part(u64::MAX, 700, &big, &[]);
+        assert_eq!(BlockChain::blocks_for(base_bytes.len()), 2);
+        block_on(BlockChain::write(
+            &file,
+            &[BlockId::new(2), BlockId::new(3)],
+            &base_bytes,
+        ))
+        .unwrap();
+        let delta_bytes: Vec<u8> = part(2, 700, &big, &[]);
+        block_on(BlockChain::write(
+            &file,
+            &[BlockId::new(4), BlockId::new(3)],
+            &delta_bytes,
+        ))
+        .unwrap();
+        assert_eq!(
+            block_on(FreeMap::read(&file, BlockId::new(4))),
+            Err(Error::Corrupt)
+        );
+        // A chain block in the header area must be rejected.
+        let file: MemoryFile = MemoryFile::new();
+        block_on(BlockChain::write(
+            &file,
+            &[BlockId::new(2), BlockId::new(1)],
+            &base_bytes,
+        ))
+        .unwrap();
+        assert_eq!(
+            block_on(FreeMap::read(&file, BlockId::new(2))),
+            Err(Error::Corrupt)
+        );
     }
 }

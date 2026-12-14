@@ -104,7 +104,10 @@ pub(crate) trait Index: Send + Sync {
     ) -> impl Future<Output = Result<Self::Loaded, Error>> + Send;
 
     /// Adds the `loaded` part, unless the index changed since the part was missing.
-    fn add_loaded(&mut self, loaded: Self::Loaded);
+    ///
+    /// # Errors
+    /// - [Error::Corrupt] if the loaded part violates the index invariants.
+    fn add_loaded(&mut self, loaded: Self::Loaded) -> Result<(), Error>;
 
     /// Gets the time that the read which stopped at the `missing` part marked its uses with.
     ///

@@ -187,8 +187,7 @@ impl<I: Index> IndexStore<I> {
     /// - The error of the load.
     pub(crate) async fn load(&self, file: &I::File, missing: I::Missing) -> Result<(), Error> {
         let loaded: I::Loaded = I::load(file, missing).await?;
-        self.write().add_loaded(loaded);
-        Ok(())
+        self.write().add_loaded(loaded)
     }
 
     /// Makes the `attempt` again until it doesn't stop at a missing part of the index.

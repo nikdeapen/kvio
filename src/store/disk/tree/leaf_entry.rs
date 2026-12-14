@@ -52,6 +52,9 @@ impl LeafEntry {
 
     /// The longest value in a leaf. A longer one is large, and has a run of blocks of its own.
     pub(crate) const MAX_INLINE: usize = Page::MAX_LEN / 4;
+
+    /// The fewest bytes an encoded entry can occupy.
+    pub(crate) const MIN_ENCODED_LEN: usize = Self::OVERHEAD + Self::VERSION_OVERHEAD;
 }
 
 impl Version {
@@ -307,11 +310,15 @@ impl LeafEntry {
     pub(crate) fn decode(bytes: &mut &[u8]) -> Option<Self> {
         let key: Vec<u8> = Encoding::take_bytes(bytes)?;
         let count: u64 = Encoding::take_number(bytes)?;
-        let versions: Vec<Version> = (0..count)
-            .map(|_| Version::decode(bytes))
-            .collect::<Option<Vec<Version>>>()?;
+        if count == 0 || count > (bytes.len() / Self::VERSION_OVERHEAD) as u64 {
+            return None;
+        }
+        let mut versions: Vec<Version> = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            versions.push(Version::decode(bytes)?);
+        }
         let is_ordered: bool = versions.is_sorted_by(|left, right| left.version > right.version);
-        (!versions.is_empty() && is_ordered).then_some(Self { key, versions })
+        is_ordered.then_some(Self { key, versions })
     }
 }
 
@@ -578,8 +585,12 @@ mod tests {
         Encoding::put_number(&mut oversized_inline, 1);
         oversized_inline.push(Version::VALUE);
         Encoding::put_bytes(&mut oversized_inline, &vec![0; LeafEntry::MAX_INLINE + 1]);
+        let mut huge_count: Vec<u8> = Vec::default();
+        Encoding::put_bytes(&mut huge_count, b"k");
+        Encoding::put_number(&mut huge_count, u64::MAX);
         let test_cases: &[(&str, &[u8])] = &[
             ("no versions", &no_versions),
+            ("huge version count", &huge_count),
             ("bad tag", &bad_tag),
             ("unsorted versions", &bad_order),
             ("oversized inline value", &oversized_inline),

@@ -22,6 +22,9 @@ impl InnerPage {
 
     /// The bytes of an encoded key besides the key: its length.
     pub(crate) const KEY_OVERHEAD: usize = 8;
+
+    /// The fewest bytes one key and its trailing child occupy.
+    const MIN_ITEM_LEN: usize = Self::KEY_OVERHEAD + Self::CHILD_LEN;
 }
 
 impl InnerPage {
@@ -234,11 +237,25 @@ impl InnerPage {
     /// - It gives the page without its children, and the first block of each child.
     /// - It gives `None` if the bytes don't start with a whole page whose keys rise.
     pub(crate) fn decode(bytes: &mut &[u8], level: u8, count: u64) -> Option<(Self, Vec<BlockId>)> {
-        let mut children: Vec<BlockId> = vec![Self::take_block(bytes)?];
-        let mut keys: Vec<Vec<u8>> = Vec::default();
+        let first: BlockId = Self::take_block(bytes)?;
+        if count > (bytes.len() / Self::MIN_ITEM_LEN) as u64 {
+            return None;
+        }
+        let count: usize = count as usize;
+        let mut children: Vec<BlockId> = Vec::with_capacity(count + 1);
+        children.push(first);
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(count);
         for _ in 0..count {
             keys.push(Encoding::take_bytes(bytes)?);
             children.push(Self::take_block(bytes)?);
+        }
+        if !keys.is_sorted_by(|left, right| left < right) {
+            return None;
+        }
+        let mut sorted: Vec<BlockId> = children.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
         }
         let keys_encoded_len: usize = Self::sum_keys_len(&keys);
         let page: Self = Self {
@@ -247,8 +264,7 @@ impl InnerPage {
             children: Vec::default(),
             keys_encoded_len,
         };
-        let is_sorted: bool = page.keys.is_sorted_by(|left, right| left < right);
-        is_sorted.then_some((page, children))
+        Some((page, children))
     }
 
     /// Takes a block from the front of the `bytes`, unless a file can't have it past the header.
@@ -390,12 +406,21 @@ mod tests {
     #[test]
     fn decode_keys_out_of_order() {
         let mut buffer: Vec<u8> = Vec::default();
-        page(&[b"b", b"def"]).encode(&[BlockId::new(2); 3], &mut buffer);
+        let distinct: [BlockId; 3] = [BlockId::new(2), BlockId::new(3), BlockId::new(4)];
+        page(&[b"b", b"def"]).encode(&distinct, &mut buffer);
         buffer[16] = b'x';
         assert!(InnerPage::decode(&mut &buffer[..], 1, 2).is_none());
         let mut header_child: Vec<u8> = Vec::default();
         page(&[b"b"]).encode(&[BlockId::new(1), BlockId::new(2)], &mut header_child);
         assert!(InnerPage::decode(&mut &header_child[..], 1, 1).is_none());
+        let mut duplicate: Vec<u8> = Vec::default();
+        page(&[b"b", b"def"]).encode(
+            &[BlockId::new(2), BlockId::new(3), BlockId::new(2)],
+            &mut duplicate,
+        );
+        assert!(InnerPage::decode(&mut &duplicate[..], 1, 2).is_none());
+        let mut short: &[u8] = &buffer[..8];
+        assert!(InnerPage::decode(&mut short, 1, u64::MAX).is_none());
     }
 
     #[test]

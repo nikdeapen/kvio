@@ -297,7 +297,6 @@ impl PageTable {
     ///
     /// # Panics
     /// - If the table never had a page with the `id`.
-    #[cfg(test)]
     pub(crate) fn peek(&self, id: PageId) -> Option<&Page> {
         self.slots[id.index()].page()
     }

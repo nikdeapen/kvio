@@ -107,7 +107,7 @@ impl Index for MemoryIndex {
         match missing {}
     }
 
-    fn add_loaded(&mut self, loaded: Infallible) {
+    fn add_loaded(&mut self, loaded: Infallible) -> Result<(), Error> {
         match loaded {}
     }
 

@@ -25,6 +25,17 @@ impl BlockChange {
 }
 
 impl BlockChange {
+    //! Properties
+
+    /// Gets the block range affected by the change.
+    pub(crate) fn run(&self) -> &Range<u64> {
+        match self {
+            Self::Taken(run) | Self::Freed(run) => run,
+        }
+    }
+}
+
+impl BlockChange {
     //! Apply
 
     /// Applies the change to the `free` blocks.
