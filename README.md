@@ -26,7 +26,7 @@ use kvio::memory::{MemorySnapshot, MemoryStore, MemoryTransaction};
 use kvio::transact::{Durability, Isolation, Savepoint, Transaction};
 use kvio::{
     CountRange, Delete, DeleteRange, Direction, Error, Exists, Get, GetMany, KeyValue, Scan,
-    ScanKeys, Set, SetStamped, Store,
+    ScanCursor, ScanKeys, Set, SetStamped, Store,
 };
 use std::ops::Bound;
 
@@ -60,10 +60,23 @@ async fn usage() -> Result<(), Error> {
     store.delete_range(Bound::Included(b"a"), Bound::Excluded(b"b")).await?;
     assert_eq!(store.get(b"apple").await?, None);
 
-    // Many keys can be read at once, and a key can be checked without reading its value.
+    // Many keys can be written atomically, read at once, or scanned by prefix.
+    store.set_many(&[(b"log/1", b"a"), (b"log/2", b"b")]).await?;
     let values: Vec<Option<Vec<u8>>> = store.get_many(&[b"apple", b"cherry"]).await?;
     assert_eq!(values, vec![None, Some(b"red".to_vec())]);
     assert!(store.exists(b"cherry").await?);
+    assert_eq!(store.count_prefix(b"log/").await?, 2);
+
+    // A cursor paginates large ranges or prefixes without buffering every entry in memory.
+    let prefix_snapshot: MemorySnapshot = store.snapshot();
+    let mut cursor: ScanCursor<'_, MemorySnapshot> =
+        ScanCursor::prefix(&prefix_snapshot, b"log/", Direction::Forward, 64);
+    let mut seen: usize = 0;
+    while let Some((_key, _value)) = cursor.next().await? {
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+    store.delete_prefix(b"log/").await?;
 
     // A scan reads a range in key order, with or without the values. A count only counts it.
     let entries: Vec<KeyValue> = store
@@ -118,14 +131,17 @@ async fn usage() -> Result<(), Error> {
     transaction.set(b"plum", b"purple").await?;
     transaction.commit_with_durability(Durability::Deferred).await?;
 
-    // Inspect runtime statistics or write a consistent online backup to a new file.
+    // Inspect runtime statistics, verify integrity, compact free space, or take an online backup.
     let stats: DiskStats = store.stats();
     assert!(stats.sequence >= stats.durable_sequence);
+    store.verify().await?;
+    store.compact().await?;
     let _backup_sequence: u64 = store.backup("fruit-backup.kvio").await?;
 
     // A checkpoint writes the changed pages while commits go on, and frees the log before them.
     store.checkpoint().await?;
     store.close().await?;
+    DiskStore::verify_file("fruit.kvio").await?;
 
     // Opening the file again replays its log.
     let store: DiskStore = DiskStore::open("fruit.kvio").await?;
