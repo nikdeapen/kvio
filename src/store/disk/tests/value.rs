@@ -213,3 +213,56 @@ fn reads_keep_their_values_in_the_file_until_they_read_them() {
         assert!(!store.tree().is_pinned(), "read: {name}");
     }
 }
+
+/// Creates stores with and without compressed values, sets the same large values, and closes them.
+///
+/// # Note
+/// - It gives the files, and the values that each store has.
+#[cfg(feature = "lz4")]
+fn compressed_and_plain() -> (FaultFile, FaultFile, Model) {
+    use crate::disk::DiskOptions;
+
+    let model: Model = (0..30u64)
+        .map(|number| {
+            let value = (0..20_000).map(|index| (index % 11) as u8 ^ number as u8);
+            (key(number), value.collect())
+        })
+        .collect();
+    let (compressed, plain): (FaultFile, FaultFile) = (FaultFile::new(), FaultFile::new());
+    for (file, compress_values) in [(&compressed, true), (&plain, false)] {
+        let options: DiskOptions = DiskOptions {
+            compress_values,
+            ..DiskOptions::default()
+        };
+        let store = DiskStore::create_in_with(StoreFile::Fault(file.clone()), options);
+        let store: DiskStore = block_on(store).unwrap();
+        for (key, value) in &model {
+            assert_eq!(block_on(store.set(key, value)), Ok(()));
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        assert_eq!(block_on(store.compact()), Ok(()));
+        assert_eq!(block_on(store.verify()), Ok(()));
+        assert_eq!(all_entries(&store), model);
+        assert_eq!(block_on(store.close()), Ok(()));
+    }
+    (compressed, plain, model)
+}
+
+#[cfg(feature = "lz4")]
+#[test]
+fn compressed_values_take_fewer_blocks_and_read_back() {
+    use crate::disk::BlockFile;
+
+    let (compressed, plain, model): (FaultFile, FaultFile, Model) = compressed_and_plain();
+    let compressed_blocks: u64 = block_on(compressed.blocks()).unwrap();
+    let plain_blocks: u64 = block_on(plain.blocks()).unwrap();
+    // Each value takes 5 blocks plain. Compressed, it fits in 1 or 2.
+    let saved: u64 = model.len() as u64 * 3;
+    assert!(
+        compressed_blocks + saved <= plain_blocks,
+        "{compressed_blocks} {plain_blocks}"
+    );
+    let store: DiskStore = block_on(DiskStore::open_in(StoreFile::Fault(compressed))).unwrap();
+    assert_eq!(all_entries(&store), model);
+    assert_eq!(block_on(store.verify()), Ok(()));
+}

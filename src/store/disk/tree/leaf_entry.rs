@@ -68,6 +68,9 @@ impl Version {
 
     /// The tag of a version with a large value.
     const LARGE: u8 = 2;
+
+    /// The tag of a version with a large value that is compressed in its run.
+    const COMPRESSED: u8 = 3;
 }
 
 impl LeafEntry {
@@ -358,19 +361,24 @@ impl Version {
         Encoding::put_number(buffer, self.version);
         match &self.value {
             Some(Value::Bytes(bytes)) if bytes.len() > LeafEntry::MAX_INLINE => {
-                buffer.push(Self::LARGE);
-                new_run(key, self.version, bytes).encode(buffer);
+                Self::encode_run(new_run(key, self.version, bytes), buffer);
             }
             Some(Value::Bytes(bytes)) => {
                 buffer.push(Self::VALUE);
                 Encoding::put_bytes(buffer, bytes);
             }
-            Some(Value::Stored(run)) => {
-                buffer.push(Self::LARGE);
-                run.encode(buffer);
-            }
+            Some(Value::Stored(run)) => Self::encode_run(*run, buffer),
             None => buffer.push(Self::DELETE),
         }
+    }
+
+    /// Appends the tag of the `run`, then the run, to the `buffer`.
+    fn encode_run(run: ValueRun, buffer: &mut Vec<u8>) {
+        buffer.push(match run.is_compressed() {
+            true => Self::COMPRESSED,
+            false => Self::LARGE,
+        });
+        run.encode(buffer);
     }
 
     /// Takes an encoded version from the front of the `bytes`.
@@ -387,6 +395,7 @@ impl Version {
             }
             Self::DELETE => None,
             Self::LARGE => Some(Value::Stored(Self::take_run(bytes)?)),
+            Self::COMPRESSED => Some(Value::Stored(Self::take_compressed_run(bytes)?)),
             _ => return None,
         };
         Some(Self { version, value })
@@ -399,6 +408,15 @@ impl Version {
     fn take_run(bytes: &mut &[u8]) -> Option<ValueRun> {
         let run: ValueRun = ValueRun::decode(bytes)?;
         (run.len() > LeafEntry::MAX_INLINE as u64).then_some(run)
+    }
+
+    /// Takes the run of a large value that is compressed in it from the front of the `bytes`.
+    ///
+    /// # Note
+    /// - It gives `None` if the bytes don't start with a whole run, with more than a length.
+    fn take_compressed_run(bytes: &mut &[u8]) -> Option<ValueRun> {
+        let run: ValueRun = ValueRun::decode(bytes)?;
+        (run.len() > 4).then_some(run.to_compressed())
     }
 }
 
@@ -585,6 +603,21 @@ mod tests {
         assert!(replaced.prune(2, &mut Vec::default()));
         assert_eq!(versions(&replaced), [(4, Some(b"4".as_slice()))]);
         assert_eq!(replaced.stale_version(), None);
+    }
+
+    #[test]
+    fn encode_then_decode_a_compressed_run() {
+        let run: ValueRun = ValueRun::of_bytes(BlockId::new(9), &[1; 5000], true);
+        let mut new_run = |_: &[u8], _: u64, _: &[u8]| run;
+        let entry: LeafEntry = LeafEntry::new(b"key".to_vec(), 1, vec![2; 9000]);
+        let mut buffer: Vec<u8> = Vec::default();
+        entry.encode(&mut buffer, &mut new_run);
+        assert_eq!(buffer.len(), entry.encoded_len());
+        let entry: LeafEntry = LeafEntry::decode(&mut buffer.as_slice()).unwrap();
+        assert_eq!(entry.runs().collect::<Vec<ValueRun>>(), [run]);
+        let mut again: Vec<u8> = Vec::default();
+        entry.encode(&mut again, &mut no_run);
+        assert_eq!(again, buffer);
     }
 
     #[test]

@@ -12,6 +12,6 @@ pub(crate) struct ValueImage {
     /// The new run of the value.
     pub(crate) run: ValueRun,
 
-    /// The value.
+    /// The bytes of the run, which are the value, or it compressed.
     pub(crate) bytes: Vec<u8>,
 }

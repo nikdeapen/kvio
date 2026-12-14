@@ -25,12 +25,14 @@ module_inception = "allow"
 [dependencies]
 crc32c = "0.6"
 getrandom = { version = "0.4", features = ["std"] }
+lz4_flex = { version = "0.14", optional = true, default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7", optional = true }
 
 [features]
 io-uring = ["dep:io-uring"]
+lz4 = ["dep:lz4_flex"]
 
 [dev-dependencies]
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time"] }

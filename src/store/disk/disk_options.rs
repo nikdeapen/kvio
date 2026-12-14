@@ -24,6 +24,14 @@ pub struct DiskOptions {
     /// - The log's length is its blocks in the file, and its records that are yet to be written.
     /// - Must be at least [DiskOptions::MIN_CHECKPOINT_LOG_BYTES].
     pub checkpoint_log_bytes: u64,
+
+    /// Whether large values are compressed with LZ4 in their runs of blocks.
+    ///
+    /// # Note
+    /// - A value is compressed only if that saves at least a block. Values in leaves never are.
+    /// - Needs the `lz4` feature. A store reads compressed values only with it.
+    /// - It's `false` by default.
+    pub compress_values: bool,
 }
 
 impl DiskOptions {
@@ -46,6 +54,7 @@ impl DiskOptions {
     pub(crate) const SMALL_CACHE: Self = Self {
         cache_bytes: 8 * 1024,
         checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
+        compress_values: false,
     };
 }
 
@@ -56,9 +65,11 @@ impl DiskOptions {
     ///
     /// # Errors
     /// - [Error::InvalidOptions] if any option is below its minimum.
+    /// - [Error::InvalidOptions] if values are to be compressed without the `lz4` feature.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.cache_bytes < Self::MIN_CACHE_BYTES
             || self.checkpoint_log_bytes < Self::MIN_CHECKPOINT_LOG_BYTES
+            || (self.compress_values && !cfg!(feature = "lz4"))
         {
             return Err(Error::InvalidOptions);
         }
@@ -71,6 +82,7 @@ impl Default for DiskOptions {
         Self {
             cache_bytes: Self::DEFAULT_CACHE_BYTES,
             checkpoint_log_bytes: Self::DEFAULT_CHECKPOINT_LOG_BYTES,
+            compress_values: false,
         }
     }
 }
@@ -94,6 +106,7 @@ mod tests {
         let valid: DiskOptions = DiskOptions {
             cache_bytes: DiskOptions::MIN_CACHE_BYTES,
             checkpoint_log_bytes: DiskOptions::MIN_CHECKPOINT_LOG_BYTES,
+            compress_values: false,
         };
         assert_eq!(valid.validate(), Ok(()));
         assert_eq!(DiskOptions::default().validate(), Ok(()));
@@ -119,5 +132,18 @@ mod tests {
         for options in invalid {
             assert_eq!(options.validate(), Err(Error::InvalidOptions));
         }
+    }
+
+    #[test]
+    fn compressed_values_need_the_lz4_feature() {
+        let compressed: DiskOptions = DiskOptions {
+            compress_values: true,
+            ..DiskOptions::default()
+        };
+        let expected: Result<(), Error> = match cfg!(feature = "lz4") {
+            true => Ok(()),
+            false => Err(Error::InvalidOptions),
+        };
+        assert_eq!(compressed.validate(), expected);
     }
 }
