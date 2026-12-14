@@ -5,6 +5,10 @@ pub(crate) use block_file::*;
 pub(crate) use block_id::*;
 pub(crate) use block_runs::*;
 pub(crate) use encoding::*;
+pub(crate) use in_flight::*;
+pub(crate) use io_pool::*;
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub(crate) use io_ring::*;
 pub(crate) use std_file::*;
 pub(crate) use store_file::*;
 
@@ -15,6 +19,10 @@ mod block_file;
 mod block_id;
 mod block_runs;
 mod encoding;
+mod in_flight;
+mod io_pool;
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+mod io_ring;
 mod std_file;
 mod store_file;
 
