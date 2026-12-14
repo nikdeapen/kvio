@@ -1,4 +1,4 @@
-use crate::disk::{BlockId, Encoding, Page, PageId, StoreHeader};
+use crate::disk::{BlockId, Encoding, KeyHints, Page, PageId, StoreHeader};
 
 /// A page of a [Tree](crate::disk::Tree) that leads each key to one of its child pages.
 ///
@@ -10,6 +10,7 @@ use crate::disk::{BlockId, Encoding, Page, PageId, StoreHeader};
 pub(crate) struct InnerPage {
     level: u8,
     keys: Vec<Vec<u8>>,
+    hints: KeyHints,
     children: Vec<PageId>,
     keys_encoded_len: usize,
 }
@@ -40,9 +41,15 @@ impl InnerPage {
         Self {
             level,
             keys: Vec::default(),
+            hints: KeyHints::default(),
             children: vec![child],
             keys_encoded_len: 0,
         }
+    }
+
+    /// Gets the `key` as a slice.
+    fn key_of(key: &Vec<u8>) -> &[u8] {
+        key
     }
 
     /// Sums the encoded byte length of all separator `keys`.
@@ -71,16 +78,15 @@ impl InnerPage {
 
     /// Gets the index of the child that the `key` goes to.
     pub(crate) fn child_index(&self, key: &[u8]) -> usize {
-        self.keys
-            .partition_point(|separator| separator.as_slice() <= key)
+        match self.hints.search(&self.keys, Self::key_of, key) {
+            Ok(index) => index + 1,
+            Err(index) => index,
+        }
     }
 
     /// Gets the length of the start that the keys share.
     pub(crate) fn prefix_len(&self) -> usize {
-        match (self.keys.first(), self.keys.last()) {
-            (Some(first), Some(last)) => Page::common_len(first, last),
-            _ => 0,
-        }
+        self.hints.prefix_len()
     }
 
     /// Gets the start that the keys share.
@@ -172,6 +178,7 @@ impl InnerPage {
         let (keys, children): (Vec<Vec<u8>>, Vec<PageId>) = children.into_iter().unzip();
         self.keys_encoded_len += Self::sum_keys_len(&keys);
         self.keys.splice(index..index, keys);
+        self.hints = KeyHints::of(&self.keys, Self::key_of);
         self.children.splice(index + 1..index + 1, children);
     }
 
@@ -189,6 +196,7 @@ impl InnerPage {
     /// - If there is no child after the `index`.
     pub(crate) fn remove(&mut self, index: usize) -> (Vec<u8>, PageId) {
         let key: Vec<u8> = self.keys.remove(index);
+        self.hints.remove(&self.keys, index, Self::key_of);
         self.keys_encoded_len -= Self::KEY_OVERHEAD + key.len();
         (key, self.children.remove(index + 1))
     }
@@ -215,17 +223,20 @@ impl InnerPage {
             let key: Vec<u8> = self.keys.pop().unwrap_or_default();
             let level: u8 = self.level;
             let keys_encoded_len: usize = Self::sum_keys_len(&keys);
+            let hints: KeyHints = KeyHints::of(&keys, Self::key_of);
             pages.push((
                 key,
                 InnerPage {
                     level,
                     keys,
+                    hints,
                     children,
                     keys_encoded_len,
                 },
             ));
         }
         self.keys_encoded_len = Self::sum_keys_len(&self.keys);
+        self.hints = KeyHints::of(&self.keys, Self::key_of);
         pages.reverse();
         pages
     }
@@ -240,6 +251,7 @@ impl InnerPage {
         self.keys_encoded_len += Self::KEY_OVERHEAD + key.len() + right.keys_encoded_len;
         self.keys.push(key);
         self.keys.extend(right.keys);
+        self.hints = KeyHints::of(&self.keys, Self::key_of);
         self.children.extend(right.children);
     }
 }
@@ -299,9 +311,11 @@ impl InnerPage {
             return None;
         }
         let keys_encoded_len: usize = Self::sum_keys_len(&keys);
+        let hints: KeyHints = KeyHints::of(&keys, Self::key_of);
         let page: Self = Self {
             level,
             keys,
+            hints,
             children: Vec::default(),
             keys_encoded_len,
         };

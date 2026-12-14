@@ -1,10 +1,11 @@
-use crate::disk::{BlockId, InnerPage, LeafEntry, NewRun, Page, ValueRun};
+use crate::disk::{BlockId, InnerPage, KeyHints, LeafEntry, NewRun, Page, ValueRun};
 use std::ops::Bound;
 
 /// A page of a [Tree](crate::disk::Tree) that holds entries, in key order.
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
 pub(crate) struct LeafPage {
     entries: Vec<LeafEntry>,
+    hints: KeyHints,
     entries_encoded_len: usize,
     large_len: usize,
 }
@@ -14,6 +15,7 @@ impl LeafPage {
     fn from_entries(entries: Vec<LeafEntry>) -> Self {
         let mut page: Self = Self {
             entries,
+            hints: KeyHints::default(),
             entries_encoded_len: 0,
             large_len: 0,
         };
@@ -21,8 +23,14 @@ impl LeafPage {
         page
     }
 
-    /// Recomputes cached encoded and large-value byte lengths in a single pass.
+    /// Gets the key of the `entry`.
+    fn key_of(entry: &LeafEntry) -> &[u8] {
+        &entry.key
+    }
+
+    /// Recomputes the key hints, and the cached encoded and large-value byte lengths.
     fn recount(&mut self) {
+        self.hints = KeyHints::of(&self.entries, Self::key_of);
         let mut encoded: usize = 0;
         let mut large: usize = 0;
         for entry in &self.entries {
@@ -62,8 +70,7 @@ impl LeafPage {
 
     /// Gets the index of the entry of the `key`, or the index where it would go.
     fn search(&self, key: &[u8]) -> Result<usize, usize> {
-        self.entries
-            .binary_search_by(|entry| entry.key.as_slice().cmp(key))
+        self.hints.search(&self.entries, Self::key_of, key)
     }
 
     /// Gets the index of the entry of the `key`, if the key was written in key order.
@@ -105,10 +112,7 @@ impl LeafPage {
 
     /// Gets the length of the start that the keys share.
     pub(crate) fn prefix_len(&self) -> usize {
-        match (self.entries.first(), self.entries.last()) {
-            (Some(first), Some(last)) => Page::common_len(&first.key, &last.key),
-            _ => 0,
-        }
+        self.hints.prefix_len()
     }
 
     /// Gets the start that the keys share.
@@ -208,6 +212,7 @@ impl LeafPage {
                 entry.write(version, value, horizon, retired);
                 if entry.is_empty() {
                     self.entries.remove(index);
+                    self.hints.remove(&self.entries, index, Self::key_of);
                     Some((false, None))
                 } else {
                     self.entries_encoded_len += entry.encoded_len();
@@ -220,6 +225,7 @@ impl LeafPage {
                 self.entries_encoded_len += entry.encoded_len();
                 self.large_len += entry.large_len();
                 self.entries.insert(index, entry);
+                self.hints.insert(&self.entries, index, Self::key_of);
                 Some((true, None))
             }
             (Err(_), None) => None,
@@ -307,6 +313,7 @@ impl LeafPage {
         let is_pruned: bool = entry.prune(horizon, retired);
         if entry.is_empty() {
             self.entries.remove(index);
+            self.hints.remove(&self.entries, index, Self::key_of);
         } else {
             self.entries_encoded_len += entry.encoded_len();
             self.large_len += entry.large_len();
@@ -403,6 +410,7 @@ impl LeafPage {
         self.entries_encoded_len += right.entries_encoded_len;
         self.large_len += right.large_len;
         self.entries.extend(right.entries);
+        self.hints = KeyHints::of(&self.entries, Self::key_of);
     }
 }
 
