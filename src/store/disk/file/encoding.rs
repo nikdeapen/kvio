@@ -32,10 +32,15 @@ impl Encoding {
 
     /// Takes bytes from the front of the `bytes`, after their length.
     pub(crate) fn take_bytes(bytes: &mut &[u8]) -> Option<Vec<u8>> {
+        Self::take_slice(bytes).map(<[u8]>::to_vec)
+    }
+
+    /// Takes bytes from the front of the `bytes`, after their length, without a copy.
+    pub(crate) fn take_slice<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
         let len: usize = usize::try_from(Self::take_number(bytes)?).ok()?;
         let (taken, rest): (&[u8], &[u8]) = bytes.split_at_checked(len)?;
         *bytes = rest;
-        Some(taken.to_vec())
+        Some(taken)
     }
 
     /// Takes a tag from the front of the `bytes`.

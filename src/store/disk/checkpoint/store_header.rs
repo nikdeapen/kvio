@@ -48,7 +48,7 @@ impl StoreHeader {
     const MARK: [u8; 4] = *b"kvio";
 
     /// The version of the file's format.
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
 
     /// The length of a header without its checksum.
     const LEN: usize = 8 + 8 * 8;
@@ -230,7 +230,7 @@ mod tests {
     fn encode() {
         let bytes: Vec<u8> = header(1).encode();
         assert_eq!(bytes.len(), 76);
-        assert_eq!(&bytes[..8], b"kvio\x05\0\0\0");
+        assert_eq!(&bytes[..8], b"kvio\x06\0\0\0");
         assert_eq!(bytes[8..16], 1u64.to_le_bytes());
         assert_eq!(bytes[32..40], 6u64.to_le_bytes());
         assert_eq!(bytes[56..64], 9u64.to_le_bytes());

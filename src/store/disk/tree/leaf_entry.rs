@@ -321,21 +321,25 @@ impl LeafEntry {
     ///
     /// # Note
     /// - It's the key, the number of versions, then each version, newest first.
+    /// - The key is without its first `prefix` bytes, which its page stores once.
     /// - A large value without a run gets one from the `new_run`.
-    pub(crate) fn encode(&self, buffer: &mut Vec<u8>, new_run: &mut NewRun<'_>) {
-        Encoding::put_bytes(buffer, &self.key);
+    ///
+    /// # Panics
+    /// - If the key is shorter than the `prefix`.
+    pub(crate) fn encode(&self, prefix: usize, buffer: &mut Vec<u8>, new_run: &mut NewRun<'_>) {
+        Encoding::put_bytes(buffer, &self.key[prefix..]);
         Encoding::put_number(buffer, self.versions.len() as u64);
         for version in &self.versions {
             version.encode(&self.key, buffer, new_run);
         }
     }
 
-    /// Takes an encoded entry from the front of the `bytes`.
+    /// Takes an encoded entry whose key starts with the `prefix` from the front of the `bytes`.
     ///
     /// # Note
     /// - It gives `None` if the bytes don't start with a whole entry, or one with no versions.
-    pub(crate) fn decode(bytes: &mut &[u8]) -> Option<Self> {
-        let key: Vec<u8> = Encoding::take_bytes(bytes)?;
+    pub(crate) fn decode(bytes: &mut &[u8], prefix: &[u8]) -> Option<Self> {
+        let key: Vec<u8> = [prefix, Encoding::take_slice(bytes)?].concat();
         let count: u64 = Encoding::take_number(bytes)?;
         if count == 0 || count > (bytes.len() / Self::VERSION_OVERHEAD) as u64 {
             return None;
@@ -529,7 +533,7 @@ mod tests {
         let values: usize = 3 * LeafEntry::VERSION_OVERHEAD + 2 * LeafEntry::VALUE_OVERHEAD + 1 + 2;
         assert_eq!(entry.encoded_len(), LeafEntry::OVERHEAD + 1 + values);
         let mut buffer: Vec<u8> = Vec::default();
-        entry.encode(&mut buffer, &mut no_run);
+        entry.encode(0, &mut buffer, &mut no_run);
         assert_eq!(buffer.len(), entry.encoded_len());
     }
 
@@ -537,13 +541,17 @@ mod tests {
     fn encode_then_decode() {
         let entry: LeafEntry = entry(&[(2, Some(b"22")), (4, None), (6, Some(b""))]);
         let mut buffer: Vec<u8> = Vec::default();
-        entry.encode(&mut buffer, &mut no_run);
+        entry.encode(0, &mut buffer, &mut no_run);
         buffer.push(9);
         let mut rest: &[u8] = &buffer;
-        assert_eq!(LeafEntry::decode(&mut rest), Some(entry));
+        assert_eq!(LeafEntry::decode(&mut rest, &[]), Some(entry));
         assert_eq!(rest, [9]);
         for len in 0..buffer.len() - 1 {
-            assert_eq!(LeafEntry::decode(&mut &buffer[..len]), None, "len: {len}");
+            assert_eq!(
+                LeafEntry::decode(&mut &buffer[..len], &[]),
+                None,
+                "len: {len}"
+            );
         }
     }
 
@@ -555,13 +563,13 @@ mod tests {
         let run: ValueRun = ValueRun::new(BlockId::new(9), &large);
         let mut runs: Vec<(Vec<u8>, u64)> = Vec::default();
         let mut buffer: Vec<u8> = Vec::default();
-        entry.encode(&mut buffer, &mut |key, version, value| {
+        entry.encode(0, &mut buffer, &mut |key, version, value| {
             runs.push((key.to_vec(), version));
             ValueRun::new(BlockId::new(9), value)
         });
         assert_eq!(runs, [(b"k".to_vec(), 1)]);
         assert_eq!(buffer.len(), entry.encoded_len());
-        let decoded: LeafEntry = LeafEntry::decode(&mut &buffer[..]).unwrap();
+        let decoded: LeafEntry = LeafEntry::decode(&mut &buffer[..], &[]).unwrap();
         assert_eq!(entry.bytes_len(), large.len() + 1);
         assert!(entry.save_run(1, run));
         assert_eq!(entry.bytes_len(), 1);
@@ -570,7 +578,7 @@ mod tests {
         assert_eq!(found, Some(IndexValue::Stored(run)));
         assert_eq!(entry.encoded_len(), buffer.len());
         let mut again: Vec<u8> = Vec::default();
-        entry.encode(&mut again, &mut no_run);
+        entry.encode(0, &mut again, &mut no_run);
         assert_eq!(again, buffer);
     }
 
@@ -611,12 +619,12 @@ mod tests {
         let mut new_run = |_: &[u8], _: u64, _: &[u8]| run;
         let entry: LeafEntry = LeafEntry::new(b"key".to_vec(), 1, vec![2; 9000]);
         let mut buffer: Vec<u8> = Vec::default();
-        entry.encode(&mut buffer, &mut new_run);
+        entry.encode(0, &mut buffer, &mut new_run);
         assert_eq!(buffer.len(), entry.encoded_len());
-        let entry: LeafEntry = LeafEntry::decode(&mut buffer.as_slice()).unwrap();
+        let entry: LeafEntry = LeafEntry::decode(&mut buffer.as_slice(), &[]).unwrap();
         assert_eq!(entry.runs().collect::<Vec<ValueRun>>(), [run]);
         let mut again: Vec<u8> = Vec::default();
-        entry.encode(&mut again, &mut no_run);
+        entry.encode(0, &mut again, &mut no_run);
         assert_eq!(again, buffer);
     }
 
@@ -653,7 +661,11 @@ mod tests {
             ("oversized inline value", &oversized_inline),
         ];
         for (name, bytes) in test_cases {
-            assert_eq!(LeafEntry::decode(&mut &bytes[..]), None, "case: {name}");
+            assert_eq!(
+                LeafEntry::decode(&mut &bytes[..], &[]),
+                None,
+                "case: {name}"
+            );
         }
     }
 }

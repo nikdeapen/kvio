@@ -224,12 +224,13 @@ fn fuzz_decoders_on_random_and_boundary_bytes() {
     for _ in 0..1500 {
         let raw: Vec<u8> = rand_bytes(&mut random, 256);
         let _ = Page::decode(&raw);
-        let _ = LeafEntry::decode(&mut raw.as_slice());
-        let _ = LeafPage::decode(&mut raw.as_slice(), rand_u64(&mut random));
+        let _ = LeafEntry::decode(&mut raw.as_slice(), &[]);
+        let _ = LeafPage::decode(&mut raw.as_slice(), rand_u64(&mut random), &[]);
         let _ = InnerPage::decode(
             &mut raw.as_slice(),
             rand_byte(&mut random),
             rand_u64(&mut random),
+            &[],
         );
         let _ = ValueRun::decode(&mut raw.as_slice());
         let _ = BlockChange::decode(&mut raw.as_slice());

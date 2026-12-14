@@ -103,9 +103,25 @@ impl LeafPage {
         newer.count() <= (entries.len() / Self::NEWER_PART).max(1)
     }
 
+    /// Gets the length of the start that the keys share.
+    pub(crate) fn prefix_len(&self) -> usize {
+        match (self.entries.first(), self.entries.last()) {
+            (Some(first), Some(last)) => Page::common_len(&first.key, &last.key),
+            _ => 0,
+        }
+    }
+
+    /// Gets the start that the keys share.
+    pub(crate) fn prefix(&self) -> &[u8] {
+        self.entries
+            .first()
+            .map_or(&[], |first| &first.key[..self.prefix_len()])
+    }
+
     /// Gets the length of the encoded page.
     pub(crate) fn encoded_len(&self) -> usize {
-        Page::HEADER_LEN + self.entries_encoded_len
+        let (entries, prefix): (usize, usize) = (self.entries.len(), self.prefix_len());
+        Page::HEADER_LEN + Page::truncated_len(self.entries_encoded_len, entries, prefix)
     }
 
     /// Gets the number of bytes that the page counts for in memory.
@@ -113,12 +129,27 @@ impl LeafPage {
     /// # Note
     /// - It's the encoded length, and the bytes of the large values in memory.
     pub(crate) fn memory_len(&self) -> usize {
-        Page::HEADER_LEN + self.entries_encoded_len + self.large_len
+        self.encoded_len() + self.large_len
     }
 
-    /// Gets the length of each encoded entry.
+    /// Gets the length of each encoded entry, without the prefix.
     pub(crate) fn entry_lens(&self) -> Vec<usize> {
-        self.entries.iter().map(LeafEntry::encoded_len).collect()
+        let prefix: usize = self.prefix_len();
+        let lens = self.entries.iter().map(LeafEntry::encoded_len);
+        lens.map(|len| len - prefix).collect()
+    }
+
+    /// Gets the length of the encoded page that a merge of the `right` page would make.
+    pub(crate) fn merged_len(&self, right: &LeafPage) -> usize {
+        let first: Option<&LeafEntry> = self.entries.first().or(right.entries.first());
+        let last: Option<&LeafEntry> = right.entries.last().or(self.entries.last());
+        let prefix: usize = match (first, last) {
+            (Some(first), Some(last)) => Page::common_len(&first.key, &last.key),
+            _ => 0,
+        };
+        let full: usize = self.entries_encoded_len + right.entries_encoded_len;
+        let entries: usize = self.entries.len() + right.entries.len();
+        Page::HEADER_LEN + Page::truncated_len(full, entries, prefix)
     }
 
     /// Gets the runs of the large values that a checkpoint wrote.
@@ -378,28 +409,30 @@ impl LeafPage {
 impl LeafPage {
     //! Encoding
 
-    /// Appends the encoded entries to the `buffer`.
+    /// Appends the encoded entries to the `buffer`, each key without the prefix.
     ///
     /// # Note
-    /// - The page's header comes before them. See [Page::encode].
+    /// - The page's header and prefix come before them. See [Page::encode].
     /// - A large value without a run gets one from the `new_run`.
     pub(crate) fn encode(&self, buffer: &mut Vec<u8>, new_run: &mut NewRun<'_>) {
+        let prefix: usize = self.prefix_len();
         for entry in &self.entries {
-            entry.encode(buffer, new_run);
+            entry.encode(prefix, buffer, new_run);
         }
     }
 
     /// Takes the `count` encoded entries of a page from the front of the `bytes`.
     ///
     /// # Note
+    /// - Each key starts with the `prefix`.
     /// - It gives `None` if the bytes don't start with whole entries whose keys rise.
-    pub(crate) fn decode(bytes: &mut &[u8], count: u64) -> Option<Self> {
+    pub(crate) fn decode(bytes: &mut &[u8], count: u64, prefix: &[u8]) -> Option<Self> {
         if count > (bytes.len() / LeafEntry::MIN_ENCODED_LEN) as u64 {
             return None;
         }
         let mut entries: Vec<LeafEntry> = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            entries.push(LeafEntry::decode(bytes)?);
+            entries.push(LeafEntry::decode(bytes, prefix)?);
         }
         let is_sorted: bool = entries.is_sorted_by(|left, right| left.key < right.key);
         is_sorted.then(|| Self::from_entries(entries))
@@ -628,7 +661,7 @@ mod tests {
     #[test]
     fn decode_rejects_excessive_entry_count() {
         let mut bytes: &[u8] = &[0; 64];
-        assert_eq!(LeafPage::decode(&mut bytes, u64::MAX), None);
-        assert_eq!(LeafPage::decode(&mut bytes, 3), None);
+        assert_eq!(LeafPage::decode(&mut bytes, u64::MAX, &[]), None);
+        assert_eq!(LeafPage::decode(&mut bytes, 3, &[]), None);
     }
 }
