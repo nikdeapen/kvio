@@ -1,7 +1,6 @@
 use crate::Error;
 use crate::disk::{BlockBuf, BlockId, FileOp, StdFile};
 use std::collections::VecDeque;
-use std::os::unix::fs::FileExt;
 use std::panic::{self, AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -285,8 +284,7 @@ impl IoJob {
                 mut buffer,
                 slot,
             } => slot.finish_unless_cancelled(|| {
-                op.file
-                    .read_exact_at(buffer.as_bytes_mut(), first.offset())?;
+                StdFile::read_at(&op.file, buffer.as_bytes_mut(), first.offset())?;
                 drop(op);
                 Ok(buffer)
             }),
@@ -296,7 +294,7 @@ impl IoJob {
                 buffer,
                 slot,
             } => slot.finish_with(|| {
-                op.file.write_all_at(buffer.as_bytes(), first.offset())?;
+                StdFile::write_at(&op.file, buffer.as_bytes(), first.offset())?;
                 drop(op);
                 Ok(buffer)
             }),

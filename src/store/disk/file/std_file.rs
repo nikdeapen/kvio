@@ -3,6 +3,7 @@ use crate::disk::{
     BlockBuf, BlockFile, BlockId, CreateFuture, FileOp, InFlight, IoFuture, IoJob, IoPool, IoSlot,
 };
 use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -83,6 +84,9 @@ impl StdFile {
 
     /// Creates the [StdFile] of an open `file`, and locks the file for it alone.
     ///
+    /// # Note
+    /// - On Windows the lock is mandatory, so another handle can't read or write the file.
+    ///
     /// # Errors
     /// - [Error::FileInUse] if another [StdFile] has the file.
     fn locked(file: File) -> Result<Self, Error> {
@@ -97,6 +101,10 @@ impl StdFile {
     }
 
     /// Makes the names in the directory of the `path` durable.
+    ///
+    /// # Note
+    /// - On Windows it does nothing, since a directory can't be opened to sync there.
+    #[cfg(not(windows))]
     fn sync_dir(path: &Path) -> Result<(), Error> {
         let dir: &Path = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -105,10 +113,79 @@ impl StdFile {
         File::open(dir)?.sync_all()?;
         Ok(())
     }
+
+    /// Makes the names in the directory of the `path` durable.
+    ///
+    /// # Note
+    /// - On Windows it does nothing, since a directory can't be opened to sync there.
+    #[cfg(windows)]
+    fn sync_dir(_path: &Path) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 impl StdFile {
     //! Operations
+
+    /// Reads the whole `buffer` from the `file` at the `offset`.
+    ///
+    /// # Note
+    /// - On Windows it moves the file's cursor, which no other code uses.
+    pub(crate) fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset);
+        #[cfg(windows)]
+        return Self::seek_read_all(file, buffer, offset);
+    }
+
+    /// Writes the whole `buffer` to the `file` at the `offset`.
+    ///
+    /// # Note
+    /// - On Windows it moves the file's cursor, which no other code uses.
+    pub(crate) fn write_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::write_all_at(file, buffer, offset);
+        #[cfg(windows)]
+        return Self::seek_write_all(file, buffer, offset);
+    }
+
+    /// Reads the whole `buffer` from the `file` at the `offset`, a part at a time.
+    #[cfg(windows)]
+    fn seek_read_all(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+
+        while !buffer.is_empty() {
+            match file.seek_read(buffer, offset) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                Ok(read) => {
+                    buffer = &mut buffer[read..];
+                    offset += read as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the whole `buffer` to the `file` at the `offset`, a part at a time.
+    #[cfg(windows)]
+    fn seek_write_all(file: &File, mut buffer: &[u8], mut offset: u64) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+
+        while !buffer.is_empty() {
+            match file.seek_write(buffer, offset) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(written) => {
+                    buffer = &buffer[written..];
+                    offset += written as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 
     /// Makes the data of the `file` durable.
     ///
@@ -146,6 +223,19 @@ impl StdFile {
         };
         IoPool::global().push(job);
         IoFuture::new(slot)
+    }
+}
+
+impl StdFile {
+    //! Tests
+
+    /// Reads the whole file through its own handle, since another handle can't on Windows.
+    #[cfg(test)]
+    pub(crate) fn contents(&self) -> Vec<u8> {
+        let len: u64 = self.file.metadata().unwrap().len();
+        let mut contents: Vec<u8> = vec![0; len as usize];
+        Self::read_at(&self.file, &mut contents, 0).unwrap();
+        contents
     }
 }
 

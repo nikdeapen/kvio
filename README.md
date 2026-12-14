@@ -162,4 +162,3 @@ async fn usage() -> Result<(), Error> {
 
 A task that runs `DiskStore::run_checkpoints` writes a checkpoint each time the log is long, and
 stops cleanly when `DiskStore::stop_checkpoints` is called.
-`DiskStore` currently builds on Unix targets only.

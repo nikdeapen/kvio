@@ -1,9 +1,8 @@
 use crate::Error;
-use crate::disk::{BlockBuf, BlockId, FileOp, IoJob, IoSlot};
+use crate::disk::{BlockBuf, BlockId, FileOp, IoJob, IoSlot, StdFile};
 use io_uring::{IoUring, opcode, squeue, types};
 use std::cell::Cell;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -303,7 +302,7 @@ impl RingOp {
             } => slot.finish_with(|| {
                 let done: usize = Self::done(result)?;
                 let rest: &mut [u8] = &mut buffer.as_bytes_mut()[done..];
-                op.file.read_exact_at(rest, first.offset() + done as u64)?;
+                StdFile::read_at(&op.file, rest, first.offset() + done as u64)?;
                 drop(op);
                 Ok(buffer)
             }),
@@ -315,7 +314,7 @@ impl RingOp {
             } => slot.finish_with(|| {
                 let done: usize = Self::done(result)?;
                 let rest: &[u8] = &buffer.as_bytes()[done..];
-                op.file.write_all_at(rest, first.offset() + done as u64)?;
+                StdFile::write_at(&op.file, rest, first.offset() + done as u64)?;
                 drop(op);
                 Ok(buffer)
             }),

@@ -32,7 +32,6 @@ use std::path::Path;
 /// - Pages are dropped from memory past the bytes it keeps. See [DiskOptions::cache_bytes].
 /// - A page that isn't whole fails the read or commit that needs it. So does a value.
 /// - A file is open in one store at a time.
-/// - It currently builds on Unix targets only.
 /// - A failed write to the log fails the store for good. A failed store still reads.
 /// - The reads of a failed store can see the commits whose log writes failed.
 #[derive(Debug)]
@@ -1543,9 +1542,9 @@ mod tests {
         block_on(DiskStore::create_in_with(file, DiskOptions::SMALL_CACHE)).unwrap()
     }
 
-    /// Reads the number of blocks of the file at the `path`.
+    /// Gets the number of blocks of the file at the `path`.
     fn blocks(path: &TempPath) -> usize {
-        std::fs::read(path.path()).unwrap().len() / BlockBuf::BLOCK_SIZE
+        std::fs::metadata(path.path()).unwrap().len() as usize / BlockBuf::BLOCK_SIZE
     }
 
     /// Gets every entry of the `store`.
@@ -1640,7 +1639,10 @@ mod tests {
     fn create_writes_a_header_a_root_and_a_map() {
         let path: TempPath = TempPath::new("create_writes_a_header_a_root_and_a_map");
         let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
-        let bytes: Vec<u8> = std::fs::read(path.path()).unwrap();
+        let StoreFile::Std(file) = store.log().file() else {
+            panic!("the store isn't of a file on the file system");
+        };
+        let bytes: Vec<u8> = file.contents();
         assert_eq!(bytes.len(), 4 * BlockBuf::BLOCK_SIZE);
         assert_eq!(&bytes[..4], b"kvio");
         for block in [2, 3] {
