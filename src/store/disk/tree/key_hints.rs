@@ -15,23 +15,21 @@ pub(crate) struct KeyHints {
 impl KeyHints {
     //! Construction
 
-    /// Creates the hints of the keys of the `items`.
-    pub(crate) fn of<T>(items: &[T], key_of: impl Fn(&T) -> &[u8]) -> Self {
-        let prefix_len: usize = Self::prefix_len_of(items, &key_of);
-        let hints = items
-            .iter()
-            .map(|item| Self::hint(&key_of(item)[prefix_len..]));
+    /// Creates the hints of the `len` keys of a page, from the key at each index.
+    pub(crate) fn of<'a>(len: usize, key_at: impl Fn(usize) -> &'a [u8]) -> Self {
+        let prefix_len: usize = Self::prefix_len_of(len, &key_at);
+        let hints = (0..len).map(|index| Self::hint(&key_at(index)[prefix_len..]));
         Self {
             prefix_len,
             hints: hints.collect(),
         }
     }
 
-    /// Gets the length of the start that the first and last keys of the `items` share.
-    fn prefix_len_of<T>(items: &[T], key_of: impl Fn(&T) -> &[u8]) -> usize {
-        match (items.first(), items.last()) {
-            (Some(first), Some(last)) => Page::common_len(key_of(first), key_of(last)),
-            _ => 0,
+    /// Gets the length of the start that the first and last of the `len` keys share.
+    fn prefix_len_of<'a>(len: usize, key_at: impl Fn(usize) -> &'a [u8]) -> usize {
+        match len {
+            0 => 0,
+            _ => Page::common_len(key_at(0), key_at(len - 1)),
         }
     }
 
@@ -56,22 +54,32 @@ impl KeyHints {
 impl KeyHints {
     //! Changes
 
-    /// Adds the hint of the item at the `index`, which was just inserted into the `items`.
-    pub(crate) fn insert<T>(&mut self, items: &[T], index: usize, key_of: impl Fn(&T) -> &[u8]) {
-        match Self::prefix_len_of(items, &key_of) == self.prefix_len {
+    /// Adds the hint of the key at the `index`, which was just inserted to make `len` keys.
+    pub(crate) fn insert<'a>(
+        &mut self,
+        len: usize,
+        index: usize,
+        key_at: impl Fn(usize) -> &'a [u8],
+    ) {
+        match Self::prefix_len_of(len, &key_at) == self.prefix_len {
             true => {
-                let hint: u32 = Self::hint(&key_of(&items[index])[self.prefix_len..]);
+                let hint: u32 = Self::hint(&key_at(index)[self.prefix_len..]);
                 self.hints.insert(index, hint);
             }
-            false => *self = Self::of(items, key_of),
+            false => *self = Self::of(len, key_at),
         }
     }
 
-    /// Removes the hint at the `index`, whose item was just removed from the `items`.
-    pub(crate) fn remove<T>(&mut self, items: &[T], index: usize, key_of: impl Fn(&T) -> &[u8]) {
-        match Self::prefix_len_of(items, &key_of) == self.prefix_len {
+    /// Removes the hint at the `index`, whose key was just removed to leave `len` keys.
+    pub(crate) fn remove<'a>(
+        &mut self,
+        len: usize,
+        index: usize,
+        key_at: impl Fn(usize) -> &'a [u8],
+    ) {
+        match Self::prefix_len_of(len, &key_at) == self.prefix_len {
             true => _ = self.hints.remove(index),
-            false => *self = Self::of(items, key_of),
+            false => *self = Self::of(len, key_at),
         }
     }
 }
@@ -79,35 +87,35 @@ impl KeyHints {
 impl KeyHints {
     //! Search
 
-    /// Gets the index of the item of the `key` in the `items`, or the index where it would go.
+    /// Gets the index of the `key` among the `len` keys, or the index where it would go.
     ///
     /// # Note
-    /// - The hints must be of the `items`, whose keys rise.
-    pub(crate) fn search<T>(
+    /// - The hints must be of the keys, which rise.
+    pub(crate) fn search<'a>(
         &self,
-        items: &[T],
-        key_of: impl Fn(&T) -> &[u8],
+        len: usize,
+        key_at: impl Fn(usize) -> &'a [u8],
         key: &[u8],
     ) -> Result<usize, usize> {
-        debug_assert_eq!(self, &Self::of(items, &key_of));
+        debug_assert_eq!(self, &Self::of(len, &key_at));
 
-        let Some(first) = items.first() else {
+        if len == 0 {
             return Err(0);
-        };
-        let prefix: &[u8] = &key_of(first)[..self.prefix_len];
+        }
+        let prefix: &[u8] = &key_at(0)[..self.prefix_len];
         let Some((head, suffix)) = key.split_at_checked(self.prefix_len) else {
-            return Err(Self::outside(key.cmp(prefix), items.len()));
+            return Err(Self::outside(key.cmp(prefix), len));
         };
         if head != prefix {
-            return Err(Self::outside(head.cmp(prefix), items.len()));
+            return Err(Self::outside(head.cmp(prefix), len));
         }
         let hint: u32 = Self::hint(suffix);
-        let (mut low, mut high): (usize, usize) = (0, items.len());
+        let (mut low, mut high): (usize, usize) = (0, len);
         while low < high {
             let middle: usize = low + (high - low) / 2;
             let order: Ordering = self.hints[middle]
                 .cmp(&hint)
-                .then_with(|| key_of(&items[middle])[self.prefix_len..].cmp(suffix));
+                .then_with(|| key_at(middle)[self.prefix_len..].cmp(suffix));
             match order {
                 Ordering::Less => low = middle + 1,
                 Ordering::Greater => high = middle,
@@ -133,9 +141,9 @@ mod tests {
     /// The keys of a test, the key it adds, and the index the key goes to.
     type Change = (&'static [&'static [u8]], &'static [u8], usize);
 
-    /// Gets the key of the `item`.
-    fn key_of(item: &Vec<u8>) -> &[u8] {
-        item
+    /// Gets the hints of the `items`.
+    fn hints_of(items: &[Vec<u8>]) -> KeyHints {
+        KeyHints::of(items.len(), |index| &items[index])
     }
 
     #[test]
@@ -181,11 +189,12 @@ mod tests {
         ];
         for set in sets {
             let items: Vec<Vec<u8>> = set.iter().map(|key| key.to_vec()).collect();
-            let hints: KeyHints = KeyHints::of(&items, key_of);
+            let hints: KeyHints = hints_of(&items);
             for probe in probes {
                 let expected: Result<usize, usize> =
                     items.binary_search_by(|item| item[..].cmp(probe));
-                let found: Result<usize, usize> = hints.search(&items, key_of, probe);
+                let found: Result<usize, usize> =
+                    hints.search(items.len(), |index| &items[index], probe);
                 assert_eq!(found, expected, "set: {set:?}, probe: {probe:?}");
             }
         }
@@ -201,13 +210,13 @@ mod tests {
         ];
         for (name, (keys, added, index)) in test_cases {
             let mut items: Vec<Vec<u8>> = keys.iter().map(|key| key.to_vec()).collect();
-            let mut hints: KeyHints = KeyHints::of(&items, key_of);
+            let mut hints: KeyHints = hints_of(&items);
             items.insert(*index, added.to_vec());
-            hints.insert(&items, *index, key_of);
-            assert_eq!(hints, KeyHints::of(&items, key_of), "insert: {name}");
+            hints.insert(items.len(), *index, |at| &items[at]);
+            assert_eq!(hints, hints_of(&items), "insert: {name}");
             items.remove(*index);
-            hints.remove(&items, *index, key_of);
-            assert_eq!(hints, KeyHints::of(&items, key_of), "remove: {name}");
+            hints.remove(items.len(), *index, |at| &items[at]);
+            assert_eq!(hints, hints_of(&items), "remove: {name}");
         }
     }
 }

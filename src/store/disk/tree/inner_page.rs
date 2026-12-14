@@ -47,9 +47,9 @@ impl InnerPage {
         }
     }
 
-    /// Gets the `key` as a slice.
-    fn key_of(key: &Vec<u8>) -> &[u8] {
-        key
+    /// Gets the hints of the `keys`.
+    fn hints_of(keys: &[Vec<u8>]) -> KeyHints {
+        KeyHints::of(keys.len(), |index| &keys[index])
     }
 
     /// Sums the encoded byte length of all separator `keys`.
@@ -78,7 +78,10 @@ impl InnerPage {
 
     /// Gets the index of the child that the `key` goes to.
     pub(crate) fn child_index(&self, key: &[u8]) -> usize {
-        match self.hints.search(&self.keys, Self::key_of, key) {
+        match self
+            .hints
+            .search(self.keys.len(), |index| &self.keys[index], key)
+        {
             Ok(index) => index + 1,
             Err(index) => index,
         }
@@ -178,7 +181,7 @@ impl InnerPage {
         let (keys, children): (Vec<Vec<u8>>, Vec<PageId>) = children.into_iter().unzip();
         self.keys_encoded_len += Self::sum_keys_len(&keys);
         self.keys.splice(index..index, keys);
-        self.hints = KeyHints::of(&self.keys, Self::key_of);
+        self.hints = Self::hints_of(&self.keys);
         self.children.splice(index + 1..index + 1, children);
     }
 
@@ -196,7 +199,8 @@ impl InnerPage {
     /// - If there is no child after the `index`.
     pub(crate) fn remove(&mut self, index: usize) -> (Vec<u8>, PageId) {
         let key: Vec<u8> = self.keys.remove(index);
-        self.hints.remove(&self.keys, index, Self::key_of);
+        self.hints
+            .remove(self.keys.len(), index, |at| &self.keys[at]);
         self.keys_encoded_len -= Self::KEY_OVERHEAD + key.len();
         (key, self.children.remove(index + 1))
     }
@@ -223,7 +227,7 @@ impl InnerPage {
             let key: Vec<u8> = self.keys.pop().unwrap_or_default();
             let level: u8 = self.level;
             let keys_encoded_len: usize = Self::sum_keys_len(&keys);
-            let hints: KeyHints = KeyHints::of(&keys, Self::key_of);
+            let hints: KeyHints = Self::hints_of(&keys);
             pages.push((
                 key,
                 InnerPage {
@@ -236,7 +240,7 @@ impl InnerPage {
             ));
         }
         self.keys_encoded_len = Self::sum_keys_len(&self.keys);
-        self.hints = KeyHints::of(&self.keys, Self::key_of);
+        self.hints = Self::hints_of(&self.keys);
         pages.reverse();
         pages
     }
@@ -251,7 +255,7 @@ impl InnerPage {
         self.keys_encoded_len += Self::KEY_OVERHEAD + key.len() + right.keys_encoded_len;
         self.keys.push(key);
         self.keys.extend(right.keys);
-        self.hints = KeyHints::of(&self.keys, Self::key_of);
+        self.hints = Self::hints_of(&self.keys);
         self.children.extend(right.children);
     }
 }
@@ -311,7 +315,7 @@ impl InnerPage {
             return None;
         }
         let keys_encoded_len: usize = Self::sum_keys_len(&keys);
-        let hints: KeyHints = KeyHints::of(&keys, Self::key_of);
+        let hints: KeyHints = Self::hints_of(&keys);
         let page: Self = Self {
             level,
             keys,

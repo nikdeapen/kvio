@@ -1,6 +1,6 @@
 use crate::disk::{
-    BlockChain, BlockFile, BlockId, BlockRuns, CompactStep, EarlyPlan, ImagePlan, ImageSave,
-    InnerPage, LeafEntry, LeafPage, LoadedPage, MissingPage, Page, PageId, PageImage, PageTable,
+    BlockChain, BlockFile, BlockId, BlockRuns, CompactStep, EarlyPlan, EntryView, ImagePlan,
+    ImageSave, InnerPage, LeafPage, LoadedPage, MissingPage, Page, PageId, PageImage, PageTable,
     PlanNode, StoreFile, StoreHeader, TreeImage, TreeRange, ValueImage, ValueRun,
 };
 use crate::{Bounds, Direction, Error, Index, IndexEntry, KeyRange, KeyValue, KeyWrites};
@@ -627,7 +627,7 @@ impl Tree {
         let (is_pruned, next_stale): (bool, Option<u64>) = match self.pages.page_mut(id) {
             Some(Page::Leaf(leaf)) => {
                 let is_pruned: bool = leaf.prune(key, horizon, &mut retired);
-                let next_stale: Option<u64> = leaf.get(key).and_then(LeafEntry::stale_version);
+                let next_stale: Option<u64> = leaf.get(key).and_then(EntryView::stale_version);
                 (is_pruned, next_stale)
             }
             _ => (false, None),
@@ -1298,11 +1298,10 @@ impl Tree {
         }
         let (first, last, is_inner): (&[u8], &[u8], bool) = match page {
             Page::Leaf(leaf) => {
-                let (Some(first), Some(last)) = (leaf.entries().first(), leaf.entries().last())
-                else {
+                let (Some(first), Some(last)) = (leaf.first_key(), leaf.last_key()) else {
                     return true;
                 };
-                (&first.key, &last.key, false)
+                (first, last, false)
             }
             Page::Inner(inner) => {
                 let (Some(first), Some(last)) = (inner.keys().first(), inner.keys().last()) else {
@@ -1338,7 +1337,7 @@ impl Tree {
     fn add_stale(&mut self, leaf: &LeafPage) {
         for entry in leaf.entries() {
             if let Some(version) = entry.stale_version() {
-                self.queue_stale(version, &entry.key);
+                self.queue_stale(version, entry.key());
             }
         }
     }
@@ -1347,7 +1346,7 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{BlockAllocator, FreeMap, MapImage, MemoryFile, StoreHeader};
+    use crate::disk::{BlockAllocator, FreeMap, LeafEntry, MapImage, MemoryFile, StoreHeader};
     use crate::store::suite::{Random, block_on};
     use crate::{Bounds, Committed, IndexValue};
 
@@ -1368,11 +1367,7 @@ mod tests {
             |key: &[u8]| low.is_none_or(|low| key >= low) && high.is_none_or(|high| key < high);
         match page {
             Page::Leaf(leaf) => {
-                let keys: Vec<&[u8]> = leaf
-                    .entries()
-                    .iter()
-                    .map(|entry| entry.key.as_slice())
-                    .collect();
+                let keys: Vec<&[u8]> = leaf.entries().map(EntryView::key).collect();
                 assert!(keys.is_sorted_by(|a, b| a < b), "page: {id:?}");
                 assert!(keys.iter().all(|key| is_in(key)), "page: {id:?}");
                 1
@@ -1482,9 +1477,9 @@ mod tests {
     }
 
     /// Gets the entries of the leaves under the page with the `id`, in key order.
-    fn leaf_entries(tree: &Tree, id: PageId) -> Vec<&LeafEntry> {
+    fn leaf_entries(tree: &Tree, id: PageId) -> Vec<EntryView<'_>> {
         match tree.pages.page(id).unwrap() {
-            Page::Leaf(leaf) => leaf.entries().iter().collect(),
+            Page::Leaf(leaf) => leaf.entries().collect(),
             Page::Inner(inner) => {
                 let children = inner.children().iter();
                 children
@@ -1496,10 +1491,8 @@ mod tests {
 
     /// Gets the number of versions of the entries of the `tree`.
     fn versions(tree: &Tree) -> usize {
-        leaf_entries(tree, tree.root)
-            .iter()
-            .map(|entry| entry.len())
-            .sum()
+        let entries = leaf_entries(tree, tree.root).into_iter();
+        entries.map(|entry| entry.versions().count()).sum()
     }
 
     /// Applies a commit to the `model`. It deletes the `ranges`, then writes the `keys`.
@@ -1758,7 +1751,7 @@ mod tests {
             }
             assert!(audit(&tree, tree.root, None, None) >= 2);
             let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
-            let entry: usize = leaves[0].entries()[0].encoded_len();
+            let entry: usize = leaves[0].entry(0).encoded_len();
             for (index, leaf) in leaves[..leaves.len() - 1].iter().enumerate() {
                 let len: usize = leaf.encoded_len();
                 assert!(
@@ -1780,7 +1773,7 @@ mod tests {
         }
         check(&tree, &model, 2001);
         let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
-        let entry: usize = leaves[0].entries()[0].encoded_len();
+        let entry: usize = leaves[0].entry(0).encoded_len();
         let per_leaf: usize = (Page::MAX_LEN - Page::HEADER_LEN) / entry;
         let fewest: usize = model.len().div_ceil(per_leaf);
         assert!(
@@ -1800,7 +1793,7 @@ mod tests {
             }
             assert!(audit(&tree, tree.root, None, None) >= 2);
             let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
-            let entry: usize = leaves[0].entries()[0].encoded_len();
+            let entry: usize = leaves[0].entry(0).encoded_len();
             for (index, leaf) in leaves.iter().enumerate().skip(1) {
                 let len: usize = leaf.encoded_len();
                 assert!(
@@ -1825,7 +1818,7 @@ mod tests {
                 }
             }
             let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
-            let entry: usize = leaves[0].entries()[0].encoded_len();
+            let entry: usize = leaves[0].entry(0).encoded_len();
             let per_leaf: usize = (Page::MAX_LEN - Page::HEADER_LEN) / entry;
             let fewest: usize = 1000_usize.div_ceil(per_leaf);
             assert!(
@@ -1846,7 +1839,7 @@ mod tests {
         }
         check(&tree, &model, 2001);
         let leaves: Vec<&LeafPage> = leaves(&tree, tree.root);
-        let entry: usize = leaves[0].entries()[0].encoded_len();
+        let entry: usize = leaves[0].entry(0).encoded_len();
         let per_leaf: usize = (Page::MAX_LEN - Page::HEADER_LEN) / entry;
         let fewest: usize = model.len().div_ceil(per_leaf);
         assert!(
@@ -2112,7 +2105,7 @@ mod tests {
         file.finish(&mut tree);
         assert_eq!(tree.pages.retired().len(), 0);
         assert!(audit(&tree, tree.root, None, None) >= 3);
-        let entries: Vec<&LeafEntry> = leaf_entries(&tree, tree.root);
+        let entries: Vec<EntryView> = leaf_entries(&tree, tree.root);
         assert!(entries.iter().any(|entry| entry.runs().count() > 0));
         assert_eq!(
             tree.image(|count| file.allocator.alloc_run(count))

@@ -32,6 +32,9 @@ enum Value {
     Stored(ValueRun),
 }
 
+/// A version of a key, with its value. No value is a delete.
+pub(crate) type VersionOf<'a> = (u64, Option<IndexValue<'a, ValueRun>>);
+
 /// Gives a new run for the large value of a key and version that no checkpoint wrote yet.
 ///
 /// # Note
@@ -92,6 +95,16 @@ impl LeafEntry {
 impl LeafEntry {
     //! Properties
 
+    /// Gets the version at the `index`, from the newest back.
+    pub(crate) fn version_at(&self, index: usize) -> Option<VersionOf<'_>> {
+        let found: &Version = self.versions.get(index)?;
+        let value = found.value.as_ref().map(|value| match value {
+            Value::Bytes(bytes) => IndexValue::Bytes(bytes.as_slice()),
+            Value::Stored(run) => IndexValue::Stored(*run),
+        });
+        Some((found.version, value))
+    }
+
     /// Gets the value of the key as of the `version`, unless it had none then.
     pub(crate) fn at(&self, version: u64) -> Option<IndexEntry<'_, ValueRun>> {
         let found: &Version = self
@@ -112,11 +125,6 @@ impl LeafEntry {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.versions.len()
-    }
-
-    /// Gets the version of the newest commit that wrote the key, unless the entry has no versions.
-    pub(crate) fn newest(&self) -> Option<u64> {
-        self.versions.first().map(|newest| newest.version)
     }
 
     /// Gets the lowest horizon at which pruning drops a version, if any version can be dropped.
@@ -158,6 +166,7 @@ impl LeafEntry {
     }
 
     /// Gets the runs of the large values that a checkpoint wrote.
+    #[cfg(test)]
     pub(crate) fn runs(&self) -> impl Iterator<Item = ValueRun> {
         self.versions.iter().filter_map(Version::run)
     }
@@ -289,17 +298,6 @@ impl LeafEntry {
         true
     }
 
-    /// Collects stored large value runs whose first block is at or above `min_block`.
-    pub(crate) fn stored_runs_from(&self, min_block: u64, out: &mut Vec<(Vec<u8>, u64, ValueRun)>) {
-        for version in &self.versions {
-            if let Some(Value::Stored(run)) = version.value
-                && run.first().index() >= min_block
-            {
-                out.push((self.key.clone(), version.version, run));
-            }
-        }
-    }
-
     /// Replaces a stored `old` run at `version` with `new`, returning whether it was found.
     pub(crate) fn replace_run(&mut self, version: u64, old: ValueRun, new: ValueRun) -> bool {
         for entry in &mut self.versions {
@@ -338,18 +336,80 @@ impl LeafEntry {
     ///
     /// # Note
     /// - It gives `None` if the bytes don't start with a whole entry, or one with no versions.
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &mut &[u8], prefix: &[u8]) -> Option<Self> {
-        let key: Vec<u8> = [prefix, Encoding::take_slice(bytes)?].concat();
+        let (key, body): (&[u8], &[u8]) = Self::take_parts(bytes)?;
+        Some(Self::from_parts([prefix, key].concat(), body))
+    }
+
+    /// Creates the entry of the `key` with the versions of the `body`. See [LeafEntry::take_parts].
+    pub(crate) fn from_parts(key: Vec<u8>, body: &[u8]) -> Self {
+        Self::from_versions(key, Self::versions_of(body))
+    }
+
+    /// Takes an encoded entry from the front of the `bytes`, without a copy.
+    ///
+    /// # Note
+    /// - It gives the key as it is encoded, then the body, which is the number of versions and the versions.
+    /// - It gives `None` if the bytes don't start with a whole entry, or one with no versions.
+    pub(crate) fn take_parts<'a>(bytes: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let key: &[u8] = Encoding::take_slice(bytes)?;
+        let body: &[u8] = bytes;
         let count: u64 = Encoding::take_number(bytes)?;
         if count == 0 || count > (bytes.len() / Self::VERSION_OVERHEAD) as u64 {
             return None;
         }
-        let mut versions: Vec<Version> = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            versions.push(Version::decode(bytes)?);
+        let mut newer: u64 = u64::MAX;
+        for index in 0..count {
+            let (version, _): VersionOf = Self::take_version(bytes)?;
+            if index > 0 && version >= newer {
+                return None;
+            }
+            newer = version;
         }
-        let is_ordered: bool = versions.is_sorted_by(|left, right| left.version > right.version);
-        is_ordered.then_some(Self { key, versions })
+        let body_len: usize = body.len() - bytes.len();
+        Some((key, &body[..body_len]))
+    }
+
+    /// Gets the versions of the `body` of an entry from [LeafEntry::take_parts], newest first.
+    pub(crate) fn versions_of(body: &[u8]) -> impl Iterator<Item = VersionOf<'_>> {
+        let mut rest: &[u8] = body.get(8..).unwrap_or_default();
+        std::iter::from_fn(move || Self::take_version(&mut rest))
+    }
+
+    /// Creates the entry of the `key` with the `versions`, newest first.
+    fn from_versions<'a>(key: Vec<u8>, versions: impl Iterator<Item = VersionOf<'a>>) -> Self {
+        let versions = versions.map(|(version, value)| Version {
+            version,
+            value: value.map(|value| match value {
+                IndexValue::Bytes(bytes) => Value::Bytes(bytes.to_vec()),
+                IndexValue::Stored(run) => Value::Stored(run),
+            }),
+        });
+        Self {
+            key,
+            versions: versions.collect(),
+        }
+    }
+
+    /// Takes an encoded version from the front of the `bytes`, without a copy.
+    ///
+    /// # Note
+    /// - It gives `None` if the bytes don't start with a whole version.
+    /// - A large value has its run. Its bytes stay in the file.
+    pub(crate) fn take_version<'a>(bytes: &mut &'a [u8]) -> Option<VersionOf<'a>> {
+        let version: u64 = Encoding::take_number(bytes)?;
+        let value: Option<IndexValue<ValueRun>> = match Encoding::take_tag(bytes)? {
+            Version::VALUE => {
+                let value: &[u8] = Encoding::take_slice(bytes)?;
+                (value.len() <= Self::MAX_INLINE).then_some(Some(IndexValue::Bytes(value)))?
+            }
+            Version::DELETE => None,
+            Version::LARGE => Some(IndexValue::Stored(Version::take_run(bytes)?)),
+            Version::COMPRESSED => Some(IndexValue::Stored(Version::take_compressed_run(bytes)?)),
+            _ => return None,
+        };
+        Some((version, value))
     }
 }
 
@@ -383,26 +443,6 @@ impl Version {
             false => Self::LARGE,
         });
         run.encode(buffer);
-    }
-
-    /// Takes an encoded version from the front of the `bytes`.
-    ///
-    /// # Note
-    /// - It gives `None` if the bytes don't start with a whole version.
-    /// - A large value has its run. Its bytes stay in the file.
-    fn decode(bytes: &mut &[u8]) -> Option<Self> {
-        let version: u64 = Encoding::take_number(bytes)?;
-        let value: Option<Value> = match Encoding::take_tag(bytes)? {
-            Self::VALUE => {
-                let value: Vec<u8> = Encoding::take_bytes(bytes)?;
-                (value.len() <= LeafEntry::MAX_INLINE).then_some(Some(Value::Bytes(value)))?
-            }
-            Self::DELETE => None,
-            Self::LARGE => Some(Value::Stored(Self::take_run(bytes)?)),
-            Self::COMPRESSED => Some(Value::Stored(Self::take_compressed_run(bytes)?)),
-            _ => return None,
-        };
-        Some(Self { version, value })
     }
 
     /// Takes the run of a large value from the front of the `bytes`.

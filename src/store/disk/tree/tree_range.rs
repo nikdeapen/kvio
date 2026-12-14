@@ -1,6 +1,6 @@
-use crate::disk::{InnerPage, LeafEntry, LeafPage, MissingPage, Page, PageId, PageTable, ValueRun};
+use crate::disk::{EntryView, InnerPage, LeafPage, MissingPage, Page, PageId, PageTable, ValueRun};
 use crate::{Direction, IndexEntry};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 
 /// The entries of a [Tree](crate::disk::Tree) between two bounds as of a version.
 ///
@@ -15,8 +15,11 @@ pub(crate) struct TreeRange<'a> {
     /// The inner pages above the leaf, each with the index of the child the range is in.
     steps: Vec<(&'a InnerPage, usize)>,
 
-    /// The entries of the leaf that the range has yet to give, in key order.
-    entries: &'a [LeafEntry],
+    /// The leaf that the range is in, if it is in one.
+    leaf: Option<&'a LeafPage>,
+
+    /// The indexes of the entries of the leaf that the range has yet to give.
+    entries: Range<usize>,
 
     /// The bound that the range stops at.
     end: Bound<&'a [u8]>,
@@ -52,7 +55,8 @@ impl<'a> TreeRange<'a> {
         let mut range: Self = Self {
             pages,
             steps: Vec::default(),
-            entries: &[],
+            leaf: None,
+            entries: 0..0,
             end: to,
             direction,
             version,
@@ -79,6 +83,7 @@ impl<'a> TreeRange<'a> {
                     id = inner.children()[index];
                 }
                 Page::Leaf(leaf) => {
+                    self.leaf = Some(leaf);
                     self.entries = self.leaf_entries(leaf, from);
                     return Ok(());
                 }
@@ -111,7 +116,8 @@ impl<'a> TreeRange<'a> {
     /// Stops the range, so it gives nothing more.
     fn stop(&mut self) {
         self.steps.clear();
-        self.entries = &[];
+        self.leaf = None;
+        self.entries = 0..0;
     }
 }
 
@@ -131,21 +137,19 @@ impl<'a> TreeRange<'a> {
         }
     }
 
-    /// Gets the entries of the `leaf` from the `from` bound on, in the direction.
-    fn leaf_entries(&self, leaf: &'a LeafPage, from: Bound<&[u8]>) -> &'a [LeafEntry] {
-        let entries: &[LeafEntry] = leaf.entries();
-        let below = |key: &[u8], inclusive: bool| {
-            entries.partition_point(|entry| match inclusive {
-                true => entry.key.as_slice() <= key,
-                false => entry.key.as_slice() < key,
-            })
+    /// Gets the indexes of the entries of the `leaf` from the `from` bound on, in the direction.
+    fn leaf_entries(&self, leaf: &LeafPage, from: Bound<&[u8]>) -> Range<usize> {
+        let below = |key: &[u8], inclusive: bool| match leaf.search(key) {
+            Ok(index) if inclusive => index + 1,
+            Ok(index) | Err(index) => index,
         };
+        let len: usize = leaf.len();
         match (self.direction, from) {
-            (_, Bound::Unbounded) => entries,
-            (Direction::Forward, Bound::Included(key)) => &entries[below(key, false)..],
-            (Direction::Forward, Bound::Excluded(key)) => &entries[below(key, true)..],
-            (Direction::Reverse, Bound::Included(key)) => &entries[..below(key, true)],
-            (Direction::Reverse, Bound::Excluded(key)) => &entries[..below(key, false)],
+            (_, Bound::Unbounded) => 0..len,
+            (Direction::Forward, Bound::Included(key)) => below(key, false)..len,
+            (Direction::Forward, Bound::Excluded(key)) => below(key, true)..len,
+            (Direction::Reverse, Bound::Included(key)) => 0..below(key, true),
+            (Direction::Reverse, Bound::Excluded(key)) => 0..below(key, false),
         }
     }
 
@@ -182,19 +186,16 @@ impl<'a> TreeRange<'a> {
     ///
     /// # Errors
     /// - The page on the way to the next leaf that is yet to be read.
-    fn next_entry(&mut self) -> Result<Option<&'a LeafEntry>, MissingPage> {
+    fn next_entry(&mut self) -> Result<Option<EntryView<'a>>, MissingPage> {
         loop {
-            let next: Option<(&LeafEntry, &[LeafEntry])> = match self.direction {
-                Direction::Forward => self.entries.split_first(),
-                Direction::Reverse => self.entries.split_last(),
+            let next: Option<usize> = match self.direction {
+                Direction::Forward => self.entries.next(),
+                Direction::Reverse => self.entries.next_back(),
             };
-            match next {
-                Some((entry, rest)) => {
-                    self.entries = rest;
-                    return Ok(Some(entry));
-                }
-                None if self.next_leaf()? => {}
-                None => return Ok(None),
+            match (next, self.leaf) {
+                (Some(index), Some(leaf)) => return Ok(Some(leaf.entry(index))),
+                _ if self.next_leaf()? => {}
+                _ => return Ok(None),
             }
         }
     }
@@ -209,8 +210,8 @@ impl<'a> Iterator for TreeRange<'a> {
             return Some(Err(missing));
         }
         loop {
-            let entry: &LeafEntry = match self.next_entry() {
-                Ok(Some(entry)) if self.is_before_end(&entry.key) => entry,
+            let entry: EntryView = match self.next_entry() {
+                Ok(Some(entry)) if self.is_before_end(entry.key()) => entry,
                 Ok(_) => break,
                 Err(missing) => {
                     self.stop();
@@ -218,7 +219,7 @@ impl<'a> Iterator for TreeRange<'a> {
                 }
             };
             if let Some(found) = entry.at(self.version) {
-                return Some(Ok((entry.key.as_slice(), found)));
+                return Some(Ok((entry.key(), found)));
             }
         }
         self.stop();
