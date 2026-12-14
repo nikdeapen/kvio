@@ -2,7 +2,6 @@ use crate::Error;
 use crate::disk::{BlockBuf, BlockFile, BlockId};
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::slice::ChunksExactMut;
 
 /// The rules for bytes that are stored over a chain of blocks.
 ///
@@ -84,9 +83,10 @@ impl BlockChain {
     /// Makes the `len` blocks of the chain from the one at `start` in the `blocks` on.
     fn chunk(blocks: &[BlockId], start: usize, len: usize, bytes: &[u8]) -> BlockBuf {
         let mut buffer: BlockBuf = BlockBuf::new(len);
-        let chunks: ChunksExactMut<u8> =
-            buffer.as_bytes_mut().chunks_exact_mut(BlockBuf::BLOCK_SIZE);
-        for (place, block) in (start..).zip(chunks) {
+        let (chunks, _) = buffer
+            .as_bytes_mut()
+            .as_chunks_mut::<{ BlockBuf::BLOCK_SIZE }>();
+        for (place, block) in (start..).zip(chunks.iter_mut()) {
             let part_start: usize = (place * Self::PART_LEN).min(bytes.len());
             let part_end: usize = (part_start + Self::PART_LEN).min(bytes.len());
             let next: u64 = blocks.get(place + 1).map_or(Self::END, |next| next.index());
