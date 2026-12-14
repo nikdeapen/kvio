@@ -16,6 +16,9 @@ module_inception = "allow"
 crc32c = "0.6"
 getrandom = { version = "0.4", features = ["std"] }
 
+[dev-dependencies]
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time"] }
+
 [[bench]]
 name = "disk_store"
 harness = false
