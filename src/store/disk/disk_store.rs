@@ -316,6 +316,9 @@ impl DiskStore {
                 break;
             };
             let image: TreeImage = plan.encode(|count| allocator.alloc_run(count));
+            if image.has_block_conflict() {
+                return Err(Error::Corrupt);
+            }
             image.write_pages(file).await?;
             store.write().save_early(image);
         }
@@ -784,6 +787,10 @@ impl DiskStore {
             return false;
         };
         let image: TreeImage = plan.encode(|count| self.log.alloc_run(count));
+        if image.has_block_conflict() {
+            self.log.free(&image.blocks()).await;
+            return false;
+        }
         let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
         let written: Result<(), Error> = image.write_pages(self.log.file()).await;
         if written.is_ok() {
