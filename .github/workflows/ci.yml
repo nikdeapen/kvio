@@ -54,3 +54,6 @@ jobs:
 
       - name: Run tests
         run: cargo test
+
+      - name: Run tests with lz4
+        run: cargo test --features lz4

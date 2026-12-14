@@ -3,6 +3,7 @@ use crate::disk::{
     BlockChain, BlockFile, BlockId, BlockRuns, MapImage, Page, PageId, PageImage, ValueImage,
     ValueRun,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// A node in an [ImagePlan] captured under the tree's read lock.
@@ -31,6 +32,7 @@ pub(crate) struct ImagePlan {
     clock: u64,
     retired: Vec<BlockId>,
     root: PlanNode,
+    compress: bool,
 }
 
 /// A snapshot of pages for an early write, ready to encode off-lock.
@@ -39,18 +41,29 @@ pub(crate) struct EarlyPlan {
     version: u64,
     clock: u64,
     nodes: Vec<PlanNode>,
+    compress: bool,
 }
 
 impl ImagePlan {
     //! Construction & Encoding
 
     /// Creates an [ImagePlan] captured at the `version`, `clock`, `retired` blocks, and `root`.
-    pub(crate) fn new(version: u64, clock: u64, retired: Vec<BlockId>, root: PlanNode) -> Self {
+    ///
+    /// # Note
+    /// - Its large values are compressed if `compress` is set. See [ValueRun::bytes_of].
+    pub(crate) fn new(
+        version: u64,
+        clock: u64,
+        retired: Vec<BlockId>,
+        root: PlanNode,
+        compress: bool,
+    ) -> Self {
         Self {
             version,
             clock,
             retired,
             root,
+            compress,
         }
     }
 
@@ -63,7 +76,7 @@ impl ImagePlan {
     pub(crate) fn encode(self, mut alloc: impl FnMut(u64) -> BlockId) -> TreeImage {
         let mut image: TreeImage = TreeImage::new(self.version, self.clock, self.retired.len());
         image.add_freed(&self.retired);
-        let root: BlockId = encode_node(self.root, &mut alloc, &mut image);
+        let root: BlockId = encode_node(self.root, self.compress, &mut alloc, &mut image);
         image.set_root(root);
         image
     }
@@ -73,11 +86,15 @@ impl EarlyPlan {
     //! Construction & Encoding
 
     /// Creates an [EarlyPlan] captured at the `version`, `clock`, and `nodes`.
-    pub(crate) fn new(version: u64, clock: u64, nodes: Vec<PlanNode>) -> Self {
+    ///
+    /// # Note
+    /// - Its large values are compressed if `compress` is set. See [ValueRun::bytes_of].
+    pub(crate) fn new(version: u64, clock: u64, nodes: Vec<PlanNode>, compress: bool) -> Self {
         Self {
             version,
             clock,
             nodes,
+            compress,
         }
     }
 
@@ -85,15 +102,19 @@ impl EarlyPlan {
     pub(crate) fn encode(self, mut alloc: impl FnMut(u64) -> BlockId) -> TreeImage {
         let mut image: TreeImage = TreeImage::new(self.version, self.clock, 0);
         for node in self.nodes {
-            let _: BlockId = encode_node(node, &mut alloc, &mut image);
+            let _: BlockId = encode_node(node, self.compress, &mut alloc, &mut image);
         }
         image
     }
 }
 
 /// Encodes a [PlanNode] and its changed children into `image`, allocating blocks with `alloc`.
+///
+/// # Note
+/// - Its large values are compressed if `compress` is set. See [ValueRun::bytes_of].
 fn encode_node(
     node: PlanNode,
+    compress: bool,
     alloc: &mut impl FnMut(u64) -> BlockId,
     image: &mut TreeImage,
 ) -> BlockId {
@@ -107,16 +128,18 @@ fn encode_node(
         } => {
             let children: Vec<BlockId> = children
                 .into_iter()
-                .map(|child| encode_node(child, alloc, image))
+                .map(|child| encode_node(child, compress, alloc, image))
                 .collect();
             let bytes: Vec<u8> = page.encode(&children, &mut |key, version, value| {
-                let first: BlockId = alloc(ValueRun::blocks_for(value.len() as u64));
-                let run: ValueRun = ValueRun::new(first, value);
+                let (bytes, is_compressed): (Cow<'_, [u8]>, bool) =
+                    ValueRun::bytes_of(value, compress);
+                let first: BlockId = alloc(ValueRun::blocks_for(bytes.len() as u64));
+                let run: ValueRun = ValueRun::of_bytes(first, &bytes, is_compressed);
                 image.add_value(ValueImage {
                     key: key.to_vec(),
                     version,
                     run,
-                    bytes: value.to_vec(),
+                    bytes: bytes.into_owned(),
                 });
                 run
             });

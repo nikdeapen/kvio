@@ -162,3 +162,8 @@ async fn usage() -> Result<(), Error> {
 
 A task that runs `DiskStore::run_checkpoints` writes a checkpoint each time the log is long, and
 stops cleanly when `DiskStore::stop_checkpoints` is called.
+
+## Features
+
+- `lz4`: `DiskOptions::compress_values` compresses large values with LZ4 in their runs of blocks.
+- `io-uring`: on Linux, a `DiskStore` reads, writes and syncs its file through io_uring.

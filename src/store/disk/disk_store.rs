@@ -112,6 +112,7 @@ impl DiskStore {
         let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
         let store: IndexStore<Tree> = IndexStore::default();
         store.write().set_cache_bytes(options.cache_bytes);
+        store.write().set_compress_values(options.compress_values);
         let header: StoreHeader =
             Self::write_checkpoint(&file, &mut allocator, &store, 0, &[]).await?;
         Ok(Self::from_parts(store, file, allocator, header, options))
@@ -209,6 +210,7 @@ impl DiskStore {
         let map: FreeMap = FreeMap::read(&file, opened.map).await?;
         let mut tree: Tree = Tree::read(&file, opened.root, opened.sequence).await?;
         tree.set_cache_bytes(options.cache_bytes);
+        tree.set_compress_values(options.compress_values);
         let store: IndexStore<Tree> = IndexStore::new(tree);
         let segments: Vec<BlockId> =
             LogReader::read_segments(&file, opened.log, opened.salt).await?;
@@ -501,6 +503,7 @@ impl DiskStore {
         let sequence: u64 = snapshot.sequence();
         let mut tree: Tree = Tree::new(sequence, BTreeMap::default());
         tree.set_cache_bytes(self.options.cache_bytes);
+        tree.set_compress_values(self.options.compress_values);
         let backup_store: IndexStore<Tree> = IndexStore::new(tree);
         let mut allocator: BlockAllocator = BlockAllocator::new(StoreHeader::END);
         let mut cursor: Bound<Vec<u8>> = Bound::Unbounded;
@@ -637,7 +640,7 @@ impl DiskStore {
                 if !self.log.has_free_run_before(count, old_run.first()) {
                     continue;
                 }
-                old_run.read(file, &mut value_buf).await?;
+                old_run.read_bytes(file, &mut value_buf).await?;
                 let new_first: BlockId = self.log.alloc_run(count);
                 let mut pending_run: PendingRun<'_> = PendingRun {
                     store: &self.store,
@@ -648,7 +651,7 @@ impl DiskStore {
                     self.log.free(&new_first.run(count)).await;
                     continue;
                 }
-                let new_run: ValueRun = ValueRun::new(new_first, &value_buf);
+                let new_run: ValueRun = old_run.moved_to(new_first);
                 new_run.write(file, &value_buf).await?;
                 if self
                     .store

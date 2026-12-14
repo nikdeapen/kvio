@@ -125,6 +125,9 @@ pub(crate) struct Tree {
 
     /// The number of bytes that the pages in memory can count for.
     cache_bytes: usize,
+
+    /// Whether the images compress the large values. See [ValueRun::bytes_of].
+    compress_values: bool,
 }
 
 /// A step down a [Tree], as an inner page and the index of the child it goes to.
@@ -167,6 +170,7 @@ impl Tree {
             stale_keys: HashSet::default(),
             shrunk: Vec::default(),
             cache_bytes: usize::MAX,
+            compress_values: false,
         }
     }
 }
@@ -430,6 +434,11 @@ impl Tree {
     pub(crate) fn set_cache_bytes(&mut self, bytes: usize) {
         self.cache_bytes = bytes;
         self.trim();
+    }
+
+    /// Sets whether the images compress the large values. See [ValueRun::bytes_of].
+    pub(crate) fn set_compress_values(&mut self, compress: bool) {
+        self.compress_values = compress;
     }
 
     /// Checks whether the pages in memory count for more bytes than the tree keeps.
@@ -842,7 +851,7 @@ impl Tree {
         let clock: u64 = self.pages.clock();
         let retired: Vec<BlockId> = self.pages.retired().to_vec();
         let root: PlanNode = self.plan_node(self.root);
-        ImagePlan::new(self.version, clock, retired, root)
+        ImagePlan::new(self.version, clock, retired, root, self.compress_values)
     }
 
     /// Encodes each page that changed since it was saved into new blocks of the `alloc`.
@@ -1118,7 +1127,13 @@ impl Tree {
             return None;
         }
         let nodes: Vec<PlanNode> = pages.into_iter().map(|id| self.plan_node(id)).collect();
-        Some(EarlyPlan::new(self.version, self.pages.clock(), nodes))
+        let compress: bool = self.compress_values;
+        Some(EarlyPlan::new(
+            self.version,
+            self.pages.clock(),
+            nodes,
+            compress,
+        ))
     }
 
     /// Encodes changed pages into new blocks of the `alloc`, if pages are over the low mark.
