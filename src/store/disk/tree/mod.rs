@@ -1,4 +1,5 @@
 pub(crate) use chunked_vec::*;
+pub(crate) use compact_step::*;
 pub(crate) use image_save::*;
 pub(crate) use inner_page::*;
 pub(crate) use leaf_entry::*;
@@ -17,6 +18,7 @@ pub(crate) use value_image::*;
 pub(crate) use value_run::*;
 
 mod chunked_vec;
+mod compact_step;
 mod image_save;
 mod inner_page;
 mod leaf_entry;
