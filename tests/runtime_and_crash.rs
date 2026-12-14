@@ -1,12 +1,15 @@
 use kvio::disk::{DiskOptions, DiskStore};
 use kvio::transact::{Durability, Transaction};
-use kvio::{Direction, Get, Scan, Set, Store};
+use kvio::{Delete, Direction, Get, Scan, Set, Store};
+use std::future::Future;
 use std::io::{BufRead, BufReader};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 /// Temporary file path removed automatically on drop.
@@ -352,4 +355,99 @@ fn sigkill_child_process_crash_recovery() {
         });
     }
     assert!(expected_floor >= 80);
+}
+
+/// Polls an inner future up to `budget` times before cancelling it.
+struct PollBudget<F> {
+    future: F,
+    remaining: usize,
+}
+
+impl<F: Future + Unpin> Future for PollBudget<F> {
+    type Output = Option<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        self.remaining -= 1;
+        match Pin::new(&mut self.future).poll(context) {
+            Poll::Ready(output) => Poll::Ready(Some(output)),
+            Poll::Pending if self.remaining == 0 => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_and_checkpoint_poll_by_poll_cancellation_preserves_integrity() {
+    let path: TempPath = TempPath::new("poll_by_poll_cancel");
+    let store: DiskStore = DiskStore::create(path.path()).await.unwrap();
+
+    // Seed fragmented large values so compaction relocates value runs, pages, and log segments.
+    for i in 0u32..32 {
+        let key: String = format!("k{i:04}");
+        store.set(key.as_bytes(), &[i as u8; 4096]).await.unwrap();
+    }
+    store.checkpoint().await.unwrap();
+    for i in (0u32..32).step_by(2) {
+        let key: String = format!("k{i:04}");
+        store.delete(key.as_bytes()).await.unwrap();
+    }
+    store.checkpoint().await.unwrap();
+
+    for budget in 1..=35 {
+        let completed: Option<Result<(), _>> = PollBudget {
+            future: Box::pin(store.compact()),
+            remaining: budget,
+        }
+        .await;
+        if let Some(result) = completed {
+            result.unwrap();
+        }
+        store.verify().await.unwrap();
+
+        // Write one key and cancel checkpoint at the same poll budget to test header cancellation.
+        let key: String = format!("live{budget:04}");
+        store
+            .set(key.as_bytes(), &[budget as u8; 4096])
+            .await
+            .unwrap();
+        let checkpoint_done: Option<Result<(), _>> = PollBudget {
+            future: Box::pin(store.checkpoint()),
+            remaining: budget.min(12),
+        }
+        .await;
+        if let Some(result) = checkpoint_done {
+            result.unwrap();
+        }
+        store.verify().await.unwrap();
+        store.checkpoint().await.unwrap();
+        store.verify().await.unwrap();
+
+        // Delete the previous live key to keep creating free holes for subsequent compact passes.
+        if budget > 1 {
+            let old_key: String = format!("live{:04}", budget - 1);
+            store.delete(old_key.as_bytes()).await.unwrap();
+        }
+    }
+
+    store.compact().await.unwrap();
+    store.verify().await.unwrap();
+    store.close().await.unwrap();
+    DiskStore::verify_file(path.path()).await.unwrap();
+
+    let reopened: DiskStore = DiskStore::open(path.path()).await.unwrap();
+    for i in (1u32..32).step_by(2) {
+        let key: String = format!("k{i:04}");
+        assert_eq!(
+            reopened.get(key.as_bytes()).await.unwrap(),
+            Some(vec![i as u8; 4096])
+        );
+    }
+    assert_eq!(
+        reopened.get(b"live0035").await.unwrap(),
+        Some(vec![35u8; 4096])
+    );
+    reopened.close().await.unwrap();
 }

@@ -393,7 +393,10 @@ impl DiskStore {
         // The position comes before the image, so every commit after the image is after it.
         let start: LogPosition = self.log.position();
         let latest: StoreHeader = turn.header();
-        let Some(image) = self.image(latest.sequence).await? else {
+        let Some(image) = self
+            .image(latest.sequence, turn.has_unconfirmed_header())
+            .await?
+        else {
             return Ok(());
         };
         let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
@@ -557,15 +560,19 @@ impl DiskStore {
         let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
         self.log.check()?;
         let latest: StoreHeader = turn.header();
+        let next_number: u64 = turn.next_number();
         let file: &StoreFile = self.log.file();
         let on_disk: StoreHeader = StoreHeader::read(file).await.map_err(|error| match error {
             Error::UnknownFormat => Error::Corrupt,
             other => other,
         })?;
-        if on_disk != latest {
+        let is_unconfirmed: bool = on_disk.number > latest.number
+            && on_disk.number < next_number
+            && (on_disk.number - latest.number) % StoreHeader::PLACES == 1;
+        if on_disk != latest && !is_unconfirmed {
             return Err(Error::Corrupt);
         }
-        let _: BlockRuns = Self::verify_checkpoint_in(file, latest).await?;
+        let _: BlockRuns = Self::verify_checkpoint_in(file, on_disk).await?;
         Ok(())
     }
 
@@ -584,10 +591,25 @@ impl DiskStore {
         const MAX_PASSES: usize = 32;
         const PAGE_BATCH: usize = 128;
 
+        struct PendingRun<'a> {
+            store: &'a IndexStore<Tree>,
+            run: Option<(BlockId, u64)>,
+        }
+
+        impl Drop for PendingRun<'_> {
+            fn drop(&mut self) {
+                if let Some((first, count)) = self.run.take()
+                    && let Some(mut tree) = self.store.try_write()
+                {
+                    tree.retire(first.run(count));
+                }
+            }
+        }
+
         let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
         self.log.check()?;
         let file: &StoreFile = self.log.file();
-        if self.store.sequence() > turn.header().sequence {
+        if self.store.sequence() > turn.header().sequence || turn.has_unconfirmed_header() {
             self.write_compact_checkpoint(&turn, false).await?;
         }
         let mut value_buf: Vec<u8> = Vec::default();
@@ -618,22 +640,26 @@ impl DiskStore {
                 }
                 old_run.read(file, &mut value_buf).await?;
                 let new_first: BlockId = self.log.alloc_run(count);
+                let mut pending_run: PendingRun<'_> = PendingRun {
+                    store: &self.store,
+                    run: Some((new_first, count)),
+                };
                 if new_first.index() >= old_run.first().index() {
+                    pending_run.run = None;
                     self.log.free(&new_first.run(count)).await;
                     continue;
                 }
                 let new_run: ValueRun = ValueRun::new(new_first, &value_buf);
-                if let Err(error) = new_run.write(file, &value_buf).await {
-                    self.log.free(&new_run.blocks()).await;
-                    return Err(error);
-                }
+                new_run.write(file, &value_buf).await?;
                 if self
                     .store
                     .write()
                     .replace_run(&key, version, old_run, new_run)
                 {
+                    pending_run.run = None;
                     moved_values += 1;
                 } else {
+                    pending_run.run = None;
                     self.log.free(&new_run.blocks()).await;
                 }
             }
@@ -714,8 +740,10 @@ impl DiskStore {
 
         impl Drop for PendingSegment<'_> {
             fn drop(&mut self) {
-                if let Some(segment) = self.segment.take() {
-                    self.store.write().retire(segment.run(LogSegment::BLOCKS));
+                if let Some(segment) = self.segment.take()
+                    && let Some(mut tree) = self.store.try_write()
+                {
+                    tree.retire(segment.run(LogSegment::BLOCKS));
                 }
             }
         }
@@ -732,13 +760,19 @@ impl DiskStore {
                 return Ok(());
             };
             let new_segment: BlockId = self.log.alloc_run(LogSegment::BLOCKS);
+            let mut pending_segment: PendingSegment<'_> = PendingSegment {
+                store: &self.store,
+                segment: Some(new_segment),
+            };
             if segment_count == 1 && new_segment.index() >= highest.index() {
+                pending_segment.segment = None;
                 self.log.free(&new_segment.run(LogSegment::BLOCKS)).await;
                 return Ok(());
             }
             let mut image: TreeImage = plan.encode(|count| self.log.alloc_run(count));
             if image.has_block_conflict() {
                 self.log.free(&image.blocks()).await;
+                pending_segment.segment = None;
                 self.log.free(&new_segment.run(LogSegment::BLOCKS)).await;
                 return Err(Error::Corrupt);
             }
@@ -747,6 +781,7 @@ impl DiskStore {
                 Ok(map) => map,
                 Err(error) => {
                     self.log.free(&image.blocks()).await;
+                    pending_segment.segment = None;
                     self.log.free(&new_segment.run(LogSegment::BLOCKS)).await;
                     return Err(error);
                 }
@@ -756,10 +791,6 @@ impl DiskStore {
             let (new_number, new_start): (u64, LogPosition) =
                 hold.next_segment_position(new_segment, durable);
             let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
-            let mut pending_segment: PendingSegment<'_> = PendingSegment {
-                store: &self.store,
-                segment: Some(new_segment),
-            };
             // Clear the first block of the new segment so no stale header remains on disk.
             file.write(new_segment, BlockBuf::new(1)).await?;
             let header: StoreHeader = self.write_next(turn, latest, new_start, &image).await?;
@@ -972,8 +1003,8 @@ impl DiskStore {
     ///
     /// # Errors
     /// - [Error::Corrupt] if the retired blocks disagree with the block allocator.
-    async fn image(&self, latest: u64) -> Result<Option<TreeImage>, Error> {
-        let Some(mut image) = self.pages_image(latest) else {
+    async fn image(&self, latest: u64, force: bool) -> Result<Option<TreeImage>, Error> {
+        let Some(mut image) = self.pages_image(latest, force) else {
             return Ok(None);
         };
         if image.has_block_conflict() {
@@ -995,10 +1026,10 @@ impl DiskStore {
     ///
     /// # Note
     /// - Captures the changed page handles under the tree's read lock, then encodes off-lock.
-    fn pages_image(&self, latest: u64) -> Option<TreeImage> {
+    fn pages_image(&self, latest: u64, force: bool) -> Option<TreeImage> {
         let plan: ImagePlan = {
             let tree: IndexRead<Tree> = self.store.read();
-            if tree.version() == latest {
+            if !force && tree.version() == latest {
                 return None;
             }
             tree.plan_image()
