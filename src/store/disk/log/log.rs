@@ -143,6 +143,24 @@ struct Flush<'a, F: BlockFile> {
     log: &'a Log<F>,
 }
 
+/// Holds the exclusive flush turn on a [Log] for compaction and truncation.
+pub(crate) struct FlushHold<'a, F: BlockFile> {
+    log: &'a Log<F>,
+}
+
+impl<F: BlockFile> Drop for FlushHold<'_, F> {
+    fn drop(&mut self) {
+        let waiters: Waiters = {
+            let Ok(mut state) = self.log.state.lock() else {
+                return;
+            };
+            state.flushing = false;
+            state.waiters.take()
+        };
+        waiters.wake_all();
+    }
+}
+
 /// The records that a flush writes.
 #[derive(Copy, Clone, Debug)]
 struct Batch {
@@ -348,6 +366,79 @@ impl<F: BlockFile> Log<F> {
             Poll::Pending
         })
     }
+
+    /// Acquires the exclusive flush turn so no flush runs or reserves segments while held.
+    pub(crate) fn hold_flush(
+        &self,
+    ) -> impl Future<Output = Result<FlushHold<'_, F>, Error>> + Send {
+        poll_fn(move |context| {
+            let mut state: MutexGuard<LogState> = self.state();
+            self.check()?;
+            if !state.flushing {
+                state.flushing = true;
+                return Poll::Ready(Ok(FlushHold { log: self }));
+            }
+            state.waiters.add_waker(context.waker());
+            Poll::Pending
+        })
+    }
+
+    /// Flushes all pending records and returns an exclusive flush hold with the durable sequence.
+    pub(crate) async fn hold_clean(&self) -> Result<(FlushHold<'_, F>, u64), Error> {
+        loop {
+            let hold: FlushHold<'_, F> = self.hold_flush().await?;
+            let (is_clean, durable): (bool, u64) = {
+                let state: MutexGuard<LogState> = self.state();
+                (
+                    state.framed.is_empty() && state.unframed.is_empty(),
+                    state.durable,
+                )
+            };
+            if is_clean {
+                return Ok((hold, durable));
+            }
+            std::mem::forget(hold);
+            let flush: Flush<'_, F> = Flush { log: self };
+            flush.run().await?;
+        }
+    }
+}
+
+impl<F: BlockFile> FlushHold<'_, F> {
+    //! Segment Switch
+
+    /// Computes a fresh unused segment number and [LogPosition] for `new_segment` at `sequence`.
+    pub(crate) fn next_segment_position(
+        &self,
+        new_segment: BlockId,
+        sequence: u64,
+    ) -> (u64, LogPosition) {
+        let state: MutexGuard<LogState> = self.log.state();
+        let number: u64 = state.first + state.segments.len() as u64;
+        let block: u64 = number * LogSegment::RECORD_BLOCKS;
+        let position: LogPosition = LogPosition {
+            segment: new_segment,
+            block,
+            sequence,
+        };
+        (number, position)
+    }
+
+    /// Switches the log to `new_segment` at `(number, block)` and frees the old segments.
+    pub(crate) fn finish_switch(&self, new_segment: BlockId, number: u64, block: u64) {
+        let mut allocator: MutexGuard<BlockAllocator> = self.log.allocator();
+        let mut state: MutexGuard<LogState> = self.log.state();
+        let old: Vec<BlockId> = std::mem::replace(&mut state.segments, vec![new_segment]);
+        state.first = number;
+        state.end = block;
+        let grown: Waiters = state.take_grown();
+        drop(state);
+        for segment in old {
+            allocator.free_run(LogSegment::run(segment));
+        }
+        drop(allocator);
+        grown.wake_all();
+    }
 }
 
 impl<F: BlockFile> Log<F> {
@@ -506,6 +597,42 @@ impl<F: BlockFile> Log<F> {
             .reserving
     }
 
+    /// Gets the lowest free block index and total free block count.
+    pub(crate) fn free_summary(&self) -> (Option<u64>, u64) {
+        let allocator: MutexGuard<BlockAllocator> = self.allocator();
+        (allocator.lowest_free(), allocator.free_blocks())
+    }
+
+    /// Gets the block after the last block currently in use.
+    pub(crate) fn allocator_len(&self) -> u64 {
+        self.allocator().len()
+    }
+
+    /// Checks whether a free run of `count` blocks exists strictly before `block`.
+    pub(crate) fn has_free_run_before(&self, count: u64, block: BlockId) -> bool {
+        self.allocator().has_free_run_before(count, block)
+    }
+
+    /// Checks whether the saved free map holds any block above a free block.
+    pub(crate) fn map_needs_compaction(&self) -> bool {
+        let allocator: MutexGuard<BlockAllocator> = self.allocator();
+        match (allocator.lowest_free(), allocator.map_max_block()) {
+            (Some(lowest), Some(highest)) => highest > lowest,
+            _ => false,
+        }
+    }
+
+    /// Gets the active segment count and highest segment block if segments can be compacted.
+    pub(crate) fn segment_to_relocate(&self) -> Option<(usize, BlockId)> {
+        let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
+        let state: MutexGuard<LogState> = self.state();
+        let count: usize = state.segments.len();
+        let highest: BlockId = state.segments.iter().copied().max()?;
+        let can_compact: bool =
+            count > 1 || allocator.has_free_run_before(LogSegment::BLOCKS, highest);
+        can_compact.then_some((count, highest))
+    }
+
     /// Makes the image of the map of the file's blocks that are free once the `freed` ones are.
     ///
     /// # Note
@@ -517,7 +644,17 @@ impl<F: BlockFile> Log<F> {
     /// # Errors
     /// - [Error::Corrupt] if a freed block is invalid, already free, duplicated, or in the map.
     pub(crate) fn map_image(&self, freed: &[BlockId]) -> Result<MapImage, Error> {
-        match self.start_map(freed)? {
+        self.map_image_with(freed, &[], false)
+    }
+
+    /// Makes a map image as [Log::map_image] does, with extra freed runs and optional forced base.
+    pub(crate) fn map_image_with(
+        &self,
+        freed: &[BlockId],
+        extra: &[Range<u64>],
+        force_base: bool,
+    ) -> Result<MapImage, Error> {
+        match self.start_map_with(freed, extra, force_base)? {
             MapStart::Part(image) => Ok(image),
             MapStart::Base(mut base) => {
                 base.encode();
@@ -526,13 +663,19 @@ impl<F: BlockFile> Log<F> {
         }
     }
 
-    /// Starts the image of the map that [Log::map_image] makes.
-    fn start_map(&self, freed: &[BlockId]) -> Result<MapStart, Error> {
+    /// Starts the image of the map that [Log::map_image_with] makes.
+    fn start_map_with(
+        &self,
+        freed: &[BlockId],
+        extra: &[Range<u64>],
+        force_base: bool,
+    ) -> Result<MapStart, Error> {
         let mut allocator: MutexGuard<BlockAllocator> = self.allocator();
         let segments: Vec<BlockId> = self.state().segments.clone();
         let segments = segments.iter().map(|segment| LogSegment::run(*segment));
         let freed = freed.iter().map(|block| block.index()..block.index() + 1);
-        allocator.try_start_map(freed.chain(segments))
+        let extra = extra.iter().cloned();
+        allocator.try_start_map_with(freed.chain(segments).chain(extra), force_base)
     }
 
     /// Saves the map of the last image made, once its checkpoint is on disk.

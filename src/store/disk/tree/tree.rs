@@ -1016,6 +1016,75 @@ impl Tree {
         }
         runs
     }
+
+    /// Touches up to `budget` highest-block unchanged pages above `min_block` and collects runs.
+    ///
+    /// # Errors
+    /// - The next [MissingPage] that must be loaded to continue scanning the tree.
+    pub(crate) fn compact_step(
+        &mut self,
+        min_block: u64,
+        budget: usize,
+        runs: &mut Vec<(Vec<u8>, u64, ValueRun)>,
+    ) -> Result<usize, MissingPage> {
+        let mut candidates: Vec<(u64, Vec<Step>, PageId)> = Vec::default();
+        let mut stack: Vec<(Vec<Step>, PageId)> = vec![(Vec::default(), self.root)];
+        while let Some((steps, id)) = stack.pop() {
+            let page: &Page = self.pages.page(id)?;
+            if let Some(max_block) = self.pages.blocks(id).iter().map(|b| b.index()).max()
+                && max_block > min_block
+                && !self.pages.is_changed(id)
+            {
+                candidates.push((max_block, steps.clone(), id));
+            }
+            match page {
+                Page::Leaf(leaf) => leaf.stored_runs_from(min_block + 1, runs),
+                Page::Inner(inner) => {
+                    for (index, child) in inner.children().iter().enumerate().rev() {
+                        let mut child_steps: Vec<Step> = steps.clone();
+                        child_steps.push(Step { page: id, index });
+                        stack.push((child_steps, *child));
+                    }
+                }
+            }
+        }
+        candidates.sort_unstable_by_key(|entry| Reverse(entry.0));
+        candidates.truncate(budget);
+        runs.sort_unstable_by_key(|entry| Reverse(entry.2.first()));
+        runs.truncate(budget.max(1));
+        let touched: usize = candidates.len();
+        for (_, steps, id) in candidates {
+            self.touch(&steps, id);
+        }
+        Ok(touched)
+    }
+
+    /// Gets the height of the tree, in pages from the root to a leaf.
+    pub(crate) fn height(&self) -> usize {
+        self.pages.level(self.root) as usize + 1
+    }
+
+    /// Replaces a stored `old` run of `key` at `version` with `new`, retiring `old`.
+    pub(crate) fn replace_run(
+        &mut self,
+        key: &[u8],
+        version: u64,
+        old: ValueRun,
+        new: ValueRun,
+    ) -> bool {
+        let Ok((steps, id)) = self.path(key) else {
+            return false;
+        };
+        let replaced: bool = match self.pages.page_mut(id) {
+            Some(Page::Leaf(leaf)) => leaf.replace_run(key, version, old, new),
+            _ => false,
+        };
+        if replaced {
+            self.pages.retire(old.blocks());
+            self.touch(&steps, id);
+        }
+        replaced
+    }
 }
 
 impl Tree {

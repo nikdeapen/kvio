@@ -54,6 +54,11 @@ impl ImagePlan {
         }
     }
 
+    /// Gets the version that this plan captures.
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+
     /// Encodes all changed pages and large values into new blocks from `alloc`.
     pub(crate) fn encode(self, mut alloc: impl FnMut(u64) -> BlockId) -> TreeImage {
         let mut image: TreeImage = TreeImage::new(self.version, self.clock, self.retired.len());

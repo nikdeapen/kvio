@@ -299,6 +299,27 @@ impl LeafPage {
         self.large_len += entry.large_len();
         saved
     }
+
+    /// Collects stored large value runs whose first block is at or above `min_block`.
+    pub(crate) fn stored_runs_from(&self, min_block: u64, out: &mut Vec<(Vec<u8>, u64, ValueRun)>) {
+        for entry in &self.entries {
+            entry.stored_runs_from(min_block, out);
+        }
+    }
+
+    /// Replaces a stored `old` run of `key` at `version` with `new`.
+    pub(crate) fn replace_run(
+        &mut self,
+        key: &[u8],
+        version: u64,
+        old: ValueRun,
+        new: ValueRun,
+    ) -> bool {
+        let Ok(index) = self.search(key) else {
+            return false;
+        };
+        self.entries[index].replace_run(version, old, new)
+    }
 }
 
 impl LeafPage {

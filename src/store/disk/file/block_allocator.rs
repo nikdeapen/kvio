@@ -132,6 +132,16 @@ impl BlockAllocator {
     pub(crate) fn is_free_or_past(&self, run: &Range<u64>) -> bool {
         run.start >= run.end || run.end > self.len || self.free.is_overlapping(run)
     }
+
+    /// Gets the lowest free block index, if any block is free.
+    pub(crate) fn lowest_free(&self) -> Option<u64> {
+        self.free.runs().next().map(|run| run.start)
+    }
+
+    /// Gets the highest block index held by the saved free map.
+    pub(crate) fn map_max_block(&self) -> Option<u64> {
+        self.map.blocks().map(BlockId::index).max()
+    }
 }
 
 impl BlockAllocator {
@@ -252,6 +262,18 @@ impl BlockAllocator {
         &mut self,
         freed: impl IntoIterator<Item = Range<u64>>,
     ) -> Result<MapStart, Error> {
+        self.try_start_map_with(freed, false)
+    }
+
+    /// Starts a map image, forcing a fresh base when `force_base` is true.
+    ///
+    /// # Errors
+    /// - [Error::Corrupt] if a freed run is invalid, already free, duplicated, or in the map.
+    pub(crate) fn try_start_map_with(
+        &mut self,
+        freed: impl IntoIterator<Item = Range<u64>>,
+        force_base: bool,
+    ) -> Result<MapStart, Error> {
         let mut runs: BlockRuns = BlockRuns::default();
         for run in freed {
             if self.is_free_or_past(&run) || runs.is_overlapping(&run) {
@@ -267,7 +289,7 @@ impl BlockAllocator {
         }
         self.unsaved.append(&mut self.changes);
         let len: usize = FreeMap::encoded_len(self.unsaved.len(), runs.len());
-        match self.map.is_due(BlockChain::blocks_for(len)) {
+        match force_base || self.map.is_due(BlockChain::blocks_for(len)) {
             true => Ok(MapStart::Base(self.start_base(runs))),
             false => Ok(MapStart::Part(self.part_image(runs))),
         }

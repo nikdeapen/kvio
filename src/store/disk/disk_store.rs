@@ -1,8 +1,8 @@
 use crate::disk::{
     BlockAllocator, BlockBuf, BlockFile, BlockId, BlockRuns, CheckpointTurn, Checkpoints,
-    DiskOptions, DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log,
-    LogPosition, LogReader, LogRecord, LogSegment, MapImage, Page, PendingImage, StdFile,
-    StoreFile, StoreHeader, Tree, TreeImage, ValueRun,
+    DiskOptions, DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan, FlushHold, FreeMap,
+    ImagePlan, Log, LogPosition, LogReader, LogRecord, LogSegment, MapImage, Page, PendingImage,
+    StdFile, StoreFile, StoreHeader, Tree, TreeImage, ValueRun,
 };
 use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
 use crate::{
@@ -566,6 +566,211 @@ impl DiskStore {
             return Err(Error::Corrupt);
         }
         let _: BlockRuns = Self::verify_checkpoint_in(file, latest).await?;
+        Ok(())
+    }
+
+    /// Compacts fragmented free space online and shrinks the file on disk.
+    ///
+    /// # Note
+    /// - Reads and commits continue concurrently while compaction runs.
+    /// - Relocates live pages, large values, free map parts, and log segments into lower blocks.
+    /// - Truncates trailing free blocks off the end of the file when done.
+    ///
+    /// # Errors
+    /// - The error that failed the store.
+    /// - [Error::Corrupt] if a page, value, or allocator invariant is violated.
+    /// - An I/O error if reading, writing, or truncating the file fails.
+    pub async fn compact(&self) -> Result<(), Error> {
+        const MAX_PASSES: usize = 32;
+        const PAGE_BATCH: usize = 128;
+
+        let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
+        self.log.check()?;
+        let file: &StoreFile = self.log.file();
+        if self.store.sequence() > turn.header().sequence {
+            self.write_compact_checkpoint(&turn, false).await?;
+        }
+        let mut value_buf: Vec<u8> = Vec::default();
+        for _ in 0..MAX_PASSES {
+            let (Some(min_block), free_blocks): (Option<u64>, u64) = self.log.free_summary() else {
+                break;
+            };
+            let height: usize = self.store.read().height();
+            let budget: usize = (free_blocks as usize)
+                .saturating_sub(height)
+                .min(PAGE_BATCH);
+            let mut runs: Vec<(Vec<u8>, u64, ValueRun)> = Vec::default();
+            let touched: usize = self
+                .store
+                .retry(file, || {
+                    runs.clear();
+                    self.store
+                        .write()
+                        .compact_step(min_block, budget, &mut runs)
+                        .map_err(ReadStop::Missing)
+                })
+                .await?;
+            let mut moved_values: usize = 0;
+            for (key, version, old_run) in runs {
+                let count: u64 = ValueRun::blocks_for(old_run.len());
+                if !self.log.has_free_run_before(count, old_run.first()) {
+                    continue;
+                }
+                old_run.read(file, &mut value_buf).await?;
+                let new_first: BlockId = self.log.alloc_run(count);
+                if new_first.index() >= old_run.first().index() {
+                    self.log.free(&new_first.run(count)).await;
+                    continue;
+                }
+                let new_run: ValueRun = ValueRun::new(new_first, &value_buf);
+                if let Err(error) = new_run.write(file, &value_buf).await {
+                    self.log.free(&new_run.blocks()).await;
+                    return Err(error);
+                }
+                if self
+                    .store
+                    .write()
+                    .replace_run(&key, version, old_run, new_run)
+                {
+                    moved_values += 1;
+                } else {
+                    self.log.free(&new_run.blocks()).await;
+                }
+            }
+            if touched == 0 && moved_values == 0 {
+                break;
+            }
+            let before_len: u64 = self.log.allocator_len();
+            self.write_compact_checkpoint(&turn, false).await?;
+            let (after_min, _): (Option<u64>, u64) = self.log.free_summary();
+            let after_len: u64 = self.log.allocator_len();
+            if after_len >= before_len && after_min <= Some(min_block) {
+                break;
+            }
+        }
+        if self.log.segment_to_relocate().is_some() {
+            for _ in 0..2 {
+                if self.log.segment_to_relocate().is_none() {
+                    break;
+                }
+                self.relocate_log_and_map(&turn).await?;
+            }
+        } else if self.log.map_needs_compaction() {
+            self.write_compact_checkpoint(&turn, true).await?;
+            for _ in 0..2 {
+                if self.log.segment_to_relocate().is_none() {
+                    break;
+                }
+                self.relocate_log_and_map(&turn).await?;
+            }
+        }
+        let _hold: FlushHold<'_, StoreFile> = self.log.hold_flush().await?;
+        let len: u64 = self.log.allocator_len();
+        if file.blocks().await? > len {
+            file.truncate(BlockId::new(len)).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes a compaction checkpoint, optionally forcing a fresh free map base.
+    async fn write_compact_checkpoint(
+        &self,
+        turn: &CheckpointTurn<'_>,
+        force_base: bool,
+    ) -> Result<(), Error> {
+        let start: LogPosition = self.log.position();
+        let latest: StoreHeader = turn.header();
+        let plan: ImagePlan = self.store.read().plan_image();
+        let mut image: TreeImage = plan.encode(|count| self.log.alloc_run(count));
+        if image.has_block_conflict() {
+            self.log.free(&image.blocks()).await;
+            return Err(Error::Corrupt);
+        }
+        let map: MapImage = match self.log.map_image_with(image.freed(), &[], force_base) {
+            Ok(map) => map,
+            Err(error) => {
+                self.log.free(&image.blocks()).await;
+                return Err(error);
+            }
+        };
+        image.add_map(map);
+        let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
+        self.log.flush_to(image.version()).await?;
+        let header: StoreHeader = self.write_next(turn, latest, start, &image).await?;
+        let freed: Vec<BlockId> = pending.save(image);
+        self.log.save_map();
+        turn.replace(header);
+        self.log.trim(start);
+        self.log.free(&freed).await;
+        Ok(())
+    }
+
+    /// Relocates the active log segment and free map base into lower blocks atomically.
+    async fn relocate_log_and_map(&self, turn: &CheckpointTurn<'_>) -> Result<(), Error> {
+        struct PendingSegment<'a> {
+            store: &'a IndexStore<Tree>,
+            segment: Option<BlockId>,
+        }
+
+        impl Drop for PendingSegment<'_> {
+            fn drop(&mut self) {
+                if let Some(segment) = self.segment.take() {
+                    self.store.write().retire(segment.run(LogSegment::BLOCKS));
+                }
+            }
+        }
+
+        const MAX_ATTEMPTS: usize = 3;
+        let file: &StoreFile = self.log.file();
+        for _ in 0..MAX_ATTEMPTS {
+            let (hold, durable): (FlushHold<'_, StoreFile>, u64) = self.log.hold_clean().await?;
+            let plan: ImagePlan = self.store.read().plan_image();
+            if plan.version() != durable {
+                continue;
+            }
+            let Some((segment_count, highest)) = self.log.segment_to_relocate() else {
+                return Ok(());
+            };
+            let new_segment: BlockId = self.log.alloc_run(LogSegment::BLOCKS);
+            if segment_count == 1 && new_segment.index() >= highest.index() {
+                self.log.free(&new_segment.run(LogSegment::BLOCKS)).await;
+                return Ok(());
+            }
+            let mut image: TreeImage = plan.encode(|count| self.log.alloc_run(count));
+            if image.has_block_conflict() {
+                self.log.free(&image.blocks()).await;
+                self.log.free(&new_segment.run(LogSegment::BLOCKS)).await;
+                return Err(Error::Corrupt);
+            }
+            let extra: [Range<u64>; 1] = [LogSegment::run(new_segment)];
+            let map: MapImage = match self.log.map_image_with(image.freed(), &extra, true) {
+                Ok(map) => map,
+                Err(error) => {
+                    self.log.free(&image.blocks()).await;
+                    self.log.free(&new_segment.run(LogSegment::BLOCKS)).await;
+                    return Err(error);
+                }
+            };
+            image.add_map(map);
+            let latest: StoreHeader = turn.header();
+            let (new_number, new_start): (u64, LogPosition) =
+                hold.next_segment_position(new_segment, durable);
+            let pending: PendingImage<'_> = PendingImage::new(&self.store, &image);
+            let mut pending_segment: PendingSegment<'_> = PendingSegment {
+                store: &self.store,
+                segment: Some(new_segment),
+            };
+            // Clear the first block of the new segment so no stale header remains on disk.
+            file.write(new_segment, BlockBuf::new(1)).await?;
+            let header: StoreHeader = self.write_next(turn, latest, new_start, &image).await?;
+            pending_segment.segment = None;
+            let freed: Vec<BlockId> = pending.save(image);
+            self.log.save_map();
+            turn.replace(header);
+            hold.finish_switch(new_segment, new_number, new_start.block);
+            self.log.free(&freed).await;
+            return Ok(());
+        }
         Ok(())
     }
 
@@ -2433,6 +2638,115 @@ mod tests {
         block_on(file.write(value_block, saved_val)).unwrap();
         block_on(file.sync()).unwrap();
         assert_eq!(block_on(store.verify()), Ok(()));
+    }
+
+    #[test]
+    fn compact_shrinks_fragmented_file_and_preserves_data() {
+        let path: TempPath = TempPath::new("compact_shrinks");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        // Insert many inline keys and large values so the file grows significantly.
+        for i in 0u32..400 {
+            let key: String = format!("k{i:04}");
+            let value: Vec<u8> = if i % 20 == 0 {
+                vec![(i % 251) as u8; 12 * 1024]
+            } else {
+                vec![(i % 251) as u8; 100]
+            };
+            assert_eq!(block_on(store.set(key.as_bytes(), &value)), Ok(()));
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        // Append one more large value near the tail and delete almost everything before it.
+        let tail_val: Vec<u8> = vec![0xEE; 16 * 1024];
+        assert_eq!(block_on(store.set(b"zzzz_tail", &tail_val)), Ok(()));
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        assert_eq!(
+            block_on(store.delete_range(Bound::Included(b"k0000"), Bound::Included(b"k0389"))),
+            Ok(())
+        );
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        let before_len: u64 = std::fs::metadata(path.path()).unwrap().len();
+        let before_stats: DiskStats = store.stats();
+        assert!(before_stats.free_bytes > 0);
+
+        assert_eq!(block_on(store.compact()), Ok(()));
+        let after_len: u64 = std::fs::metadata(path.path()).unwrap().len();
+        let after_stats: DiskStats = store.stats();
+        assert!(
+            after_len < before_len,
+            "before: {before_len}, after: {after_len}"
+        );
+        assert!(
+            after_stats.file_bytes < before_stats.file_bytes,
+            "before: {:?}, after: {:?}",
+            before_stats,
+            after_stats
+        );
+        assert_eq!(block_on(store.verify()), Ok(()));
+
+        // Writes after compaction continue working cleanly into the relocated log segment.
+        assert_eq!(block_on(store.set(b"after_compact", b"ok")), Ok(()));
+        assert_eq!(
+            block_on(store.get(b"zzzz_tail")),
+            Ok(Some(tail_val.clone()))
+        );
+        assert_eq!(block_on(store.verify()), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+
+        assert_eq!(block_on(DiskStore::verify_file(path.path())), Ok(()));
+        let reopened: DiskStore = block_on(DiskStore::open(path.path())).unwrap();
+        assert_eq!(block_on(reopened.get(b"zzzz_tail")), Ok(Some(tail_val)));
+        assert_eq!(
+            block_on(reopened.get(b"after_compact")),
+            Ok(Some(b"ok".to_vec()))
+        );
+        assert_eq!(block_on(reopened.get(b"k0000")), Ok(None));
+        assert_eq!(
+            block_on(reopened.get(b"k0395")),
+            Ok(Some(vec![(395 % 251) as u8; 100]))
+        );
+        assert_eq!(block_on(reopened.close()), Ok(()));
+    }
+
+    #[test]
+    fn compact_is_safe_during_concurrent_writes() {
+        let path: TempPath = TempPath::new("compact_concurrent");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        for i in 0u32..300 {
+            let key: String = format!("init{i:04}");
+            assert_eq!(block_on(store.set(key.as_bytes(), &[1; 120])), Ok(()));
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        assert_eq!(
+            block_on(
+                store.delete_range(Bound::Included(b"init0000"), Bound::Included(b"init0280"))
+            ),
+            Ok(())
+        );
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+
+        thread::scope(|scope| {
+            let store_ref: &DiskStore = &store;
+            let writer = scope.spawn(move || {
+                for i in 0u32..60 {
+                    let key: String = format!("live{i:04}");
+                    block_on(store_ref.set(key.as_bytes(), &[2; 64])).unwrap();
+                }
+            });
+            block_on(store_ref.compact()).unwrap();
+            writer.join().unwrap();
+        });
+        assert_eq!(block_on(store.verify()), Ok(()));
+        assert_eq!(block_on(store.close()), Ok(()));
+        assert_eq!(block_on(DiskStore::verify_file(path.path())), Ok(()));
+        let reopened: DiskStore = block_on(DiskStore::open(path.path())).unwrap();
+        for i in 0u32..60 {
+            let key: String = format!("live{i:04}");
+            assert_eq!(
+                block_on(reopened.get(key.as_bytes())),
+                Ok(Some(vec![2; 64]))
+            );
+        }
+        assert_eq!(block_on(reopened.close()), Ok(()));
     }
 
     crate::store::suite::store_suite!(new_store());

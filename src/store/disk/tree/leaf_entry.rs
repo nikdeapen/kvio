@@ -285,6 +285,30 @@ impl LeafEntry {
         found.value = Some(Value::Stored(run));
         true
     }
+
+    /// Collects stored large value runs whose first block is at or above `min_block`.
+    pub(crate) fn stored_runs_from(&self, min_block: u64, out: &mut Vec<(Vec<u8>, u64, ValueRun)>) {
+        for version in &self.versions {
+            if let Some(Value::Stored(run)) = version.value
+                && run.first().index() >= min_block
+            {
+                out.push((self.key.clone(), version.version, run));
+            }
+        }
+    }
+
+    /// Replaces a stored `old` run at `version` with `new`, returning whether it was found.
+    pub(crate) fn replace_run(&mut self, version: u64, old: ValueRun, new: ValueRun) -> bool {
+        for entry in &mut self.versions {
+            if entry.version == version
+                && matches!(entry.value, Some(Value::Stored(run)) if run == old)
+            {
+                entry.value = Some(Value::Stored(new));
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl LeafEntry {
