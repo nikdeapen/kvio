@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// - The pages to drop are picked from the ones in memory that are as their copy.
 /// - The table keeps those apart from the changed ones, so a pick looks at no other page.
 /// - A pick looks at some of them, from where the last pick ended, and not at each one.
-/// - It takes the least recently used of those. So a drop of a few pages takes a short time.
+/// - It takes the leaves of those before inner pages, least recently used first.
+/// - So a drop of a few pages takes a short time, and the upper levels of the tree stay.
 /// - A pick that finds no page to drop isn't made again until a page may be one to drop.
 /// - The slots stay where they are as the table grows, so an add never copies them.
 #[derive(Debug, Default)]
@@ -679,12 +680,14 @@ impl PageTable {
     /// # Note
     /// - It looks at `window` of the pages in memory that are as their copy.
     /// - It starts where the last pick ended. After the last page it goes on from the first one.
-    /// - It takes the least recently used ones of those that can be dropped: one in a few of them.
+    /// - It takes one in a few of those that can be dropped. Lower levels go first, so leaves do.
+    /// - Within a level, the least recently used go first.
     /// - So a few pages are dropped least recently used first, and many are so by the window.
     /// - Of the pages used at one time, the ones with the lower ids go first.
     fn pick(&mut self, window: usize, held: u64) {
         let (mut picks, hand): (Vec<(u64, PageId)>, usize) = self.droppable(window, held);
-        picks.sort_unstable_by_key(|(used, id)| Reverse((*used, id.index())));
+        let level = |id: &PageId| self.slots[id.index()].level();
+        picks.sort_unstable_by_key(|(used, id)| Reverse((level(id), *used, id.index())));
         let count: usize = picks.len().div_ceil(Self::PICK_PART);
         self.picks = picks.split_off(picks.len() - count);
         self.hand = hand;
@@ -1252,6 +1255,20 @@ mod tests {
     }
 
     #[test]
+    fn leaves_are_dropped_before_inner_pages_used_longer_ago() {
+        let mut table: PageTable = PageTable::default();
+        let child: MissingPage = table.add_unread(BlockId::new(1), 0);
+        let inner: Page = Page::Inner(InnerPage::new(child.id, 1));
+        let inner: PageId = add_read_page(&mut table, inner, 0);
+        table.tick();
+        let leaf: PageId = add_read_page(&mut table, leaf(b"a"), 2);
+        table.drop_pages(table.memory_len() - 1);
+        assert_eq!(in_memory(&table, &[inner, leaf]), [true, false]);
+        table.drop_pages(0);
+        assert_eq!(in_memory(&table, &[inner, leaf]), [false, false]);
+    }
+
+    #[test]
     fn a_dropped_inner_page_frees_its_children() {
         let mut table: PageTable = PageTable::default();
         let child: MissingPage = table.add_unread(BlockId::new(1), 0);
@@ -1581,7 +1598,8 @@ mod tests {
                 picks.push((table.slots[id.index()].used(), id));
             }
         }
-        picks.sort_unstable_by_key(|(used, id)| (*used, id.index()));
+        let level = |id: &PageId| table.slots[id.index()].level();
+        picks.sort_unstable_by_key(|(used, id)| (level(id), *used, id.index()));
         picks.truncate(picks.len().div_ceil(PageTable::PICK_PART));
         picks.reverse();
         (picks, end)
