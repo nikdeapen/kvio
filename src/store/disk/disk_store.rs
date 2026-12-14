@@ -1071,12 +1071,10 @@ impl DiskStore {
                 if leaf.max_version().is_some_and(|max| max > max_version) {
                     return false;
                 }
-                let (Some(first), Some(last)) = (leaf.entries().first(), leaf.entries().last())
-                else {
+                let (Some(first), Some(last)) = (leaf.first_key(), leaf.last_key()) else {
                     return true;
                 };
-                low.is_none_or(|low| first.key.as_slice() >= low)
-                    && high.is_none_or(|high| last.key.as_slice() < high)
+                low.is_none_or(|low| first >= low) && high.is_none_or(|high| last < high)
             }
             Page::Inner(inner) => {
                 let (Some(first), Some(last)) = (inner.keys().first(), inner.keys().last()) else {

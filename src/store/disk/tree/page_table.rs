@@ -800,7 +800,7 @@ impl PageTable {
     /// - It takes an inner page once no child of it is in memory, so each child is as its copy.
     fn is_written_early(&self, id: PageId) -> bool {
         match self.slots[id.index()].page() {
-            Some(Page::Leaf(leaf)) => !leaf.entries().is_empty(),
+            Some(Page::Leaf(leaf)) => !leaf.is_empty(),
             Some(Page::Inner(_)) => !self.has_child_in_memory(id),
             None => false,
         }
@@ -1528,7 +1528,7 @@ mod tests {
     ) -> (Vec<(u64, PageId)>, usize) {
         let is_in_memory = |child: &PageId| table.slots[child.index()].memory().is_some();
         let is_written_early = |slot: &Slot| match slot.page() {
-            Some(Page::Leaf(leaf)) => !leaf.entries().is_empty(),
+            Some(Page::Leaf(leaf)) => !leaf.is_empty(),
             Some(Page::Inner(inner)) => !inner.children().iter().any(is_in_memory),
             None => false,
         };

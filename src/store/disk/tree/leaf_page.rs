@@ -1,44 +1,61 @@
-use crate::disk::{BlockId, InnerPage, KeyHints, LeafEntry, NewRun, Page, ValueRun};
+use crate::disk::{
+    BlockId, EntryView, InnerPage, KeyHints, LeafEntry, NewRun, PackedLeaf, Page, ValueRun,
+};
 use std::ops::Bound;
 
 /// A page of a [Tree](crate::disk::Tree) that holds entries, in key order.
-#[derive(Clone, Eq, PartialEq, Debug, Default)]
+///
+/// # Note
+/// - A page that is read stays packed until it changes. See [PackedLeaf].
+/// - Only one of its two forms has entries.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct LeafPage {
     entries: Vec<LeafEntry>,
+    packed: PackedLeaf,
     hints: KeyHints,
     entries_encoded_len: usize,
     large_len: usize,
 }
 
 impl LeafPage {
+    //! Construction
+
     /// Creates a leaf page from `entries` and computes its cached lengths.
     fn from_entries(entries: Vec<LeafEntry>) -> Self {
         let mut page: Self = Self {
             entries,
-            hints: KeyHints::default(),
-            entries_encoded_len: 0,
-            large_len: 0,
+            ..Self::default()
         };
         page.recount();
         page
     }
 
-    /// Gets the key of the `entry`.
-    fn key_of(entry: &LeafEntry) -> &[u8] {
-        &entry.key
+    /// Creates a leaf page from the `packed` entries and computes its cached lengths.
+    fn from_packed(packed: PackedLeaf) -> Self {
+        let mut page: Self = Self {
+            packed,
+            ..Self::default()
+        };
+        page.recount();
+        page
     }
 
     /// Recomputes the key hints, and the cached encoded and large-value byte lengths.
     fn recount(&mut self) {
-        self.hints = KeyHints::of(&self.entries, Self::key_of);
+        self.hints = KeyHints::of(self.len(), |index| self.key(index));
         let mut encoded: usize = 0;
-        let mut large: usize = 0;
-        for entry in &self.entries {
-            encoded += entry.encoded_len();
-            large += entry.large_len();
+        for index in 0..self.len() {
+            encoded += self.entry(index).encoded_len();
         }
         self.entries_encoded_len = encoded;
-        self.large_len = large;
+        self.large_len = self.entries.iter().map(LeafEntry::large_len).sum();
+    }
+
+    /// Moves the packed entries, if the page has them, to their changeable form.
+    fn unpack(&mut self) {
+        if !self.packed.is_empty() {
+            self.entries = std::mem::take(&mut self.packed).unpack();
+        }
     }
 }
 
@@ -57,20 +74,58 @@ impl LeafPage {
 impl LeafPage {
     //! Properties
 
-    /// Gets the entries.
-    pub(crate) fn entries(&self) -> &[LeafEntry] {
-        &self.entries
+    /// Gets the number of entries.
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len() + self.packed.len()
+    }
+
+    /// Checks whether there are no entries.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Checks whether the page is packed.
+    #[cfg(test)]
+    pub(crate) fn is_packed(&self) -> bool {
+        !self.packed.is_empty()
+    }
+
+    /// Gets the entry at the `index`.
+    ///
+    /// # Panics
+    /// - If there is no entry at the `index`.
+    pub(crate) fn entry(&self, index: usize) -> EntryView<'_> {
+        match self.packed.is_empty() {
+            true => EntryView::Entry(&self.entries[index]),
+            false => self.packed.entry(index),
+        }
+    }
+
+    /// Gets the key of the entry at the `index`.
+    ///
+    /// # Panics
+    /// - If there is no entry at the `index`.
+    pub(crate) fn key(&self, index: usize) -> &[u8] {
+        match self.packed.is_empty() {
+            true => &self.entries[index].key,
+            false => self.packed.key(index),
+        }
+    }
+
+    /// Gets the entries, in key order.
+    pub(crate) fn entries(&self) -> impl DoubleEndedIterator<Item = EntryView<'_>> {
+        (0..self.len()).map(|index| self.entry(index))
     }
 
     /// Gets the entry of the `key`.
-    pub(crate) fn get(&self, key: &[u8]) -> Option<&LeafEntry> {
+    pub(crate) fn get(&self, key: &[u8]) -> Option<EntryView<'_>> {
         let index: usize = self.search(key).ok()?;
-        Some(&self.entries[index])
+        Some(self.entry(index))
     }
 
     /// Gets the index of the entry of the `key`, or the index where it would go.
-    fn search(&self, key: &[u8]) -> Result<usize, usize> {
-        self.hints.search(&self.entries, Self::key_of, key)
+    pub(crate) fn search(&self, key: &[u8]) -> Result<usize, usize> {
+        self.hints.search(self.len(), |index| self.key(index), key)
     }
 
     /// Gets the index of the entry of the `key`, if the key was written in key order.
@@ -81,10 +136,10 @@ impl LeafPage {
     /// - So the last entry can be, and the first one wasn't.
     pub(crate) fn ordered_index(&self, key: &[u8]) -> Option<usize> {
         let index: usize = self.search(key).ok()?;
-        let (before, after): (&[LeafEntry], &[LeafEntry]) = self.entries.split_at(index);
-        let last: Option<u64> = before.last()?.newest();
-        let is_below: bool = after[1..].iter().all(|entry| entry.newest() < last);
-        (is_below && self.is_newer_than_most(before, last)).then_some(index)
+        let last: Option<u64> = self.entry(index.checked_sub(1)?).newest();
+        let mut after = (index + 1..self.len()).map(|at| self.entry(at));
+        let is_below: bool = after.all(|entry| entry.newest() < last);
+        (is_below && self.is_newer_than_most(0..index, last)).then_some(index)
     }
 
     /// Gets the index of the entry of the `key`, if the key was written in reverse key order.
@@ -95,19 +150,21 @@ impl LeafPage {
     /// - So the first entry can be, and the last one wasn't.
     pub(crate) fn reverse_index(&self, key: &[u8]) -> Option<usize> {
         let index: usize = self.search(key).ok()?;
-        let (before, after): (&[LeafEntry], &[LeafEntry]) = self.entries.split_at(index);
-        let next: Option<u64> = after.get(1)?.newest();
-        let is_above: bool = before.iter().all(|entry| entry.newest() < next);
-        (is_above && self.is_newer_than_most(&after[1..], next)).then_some(index)
+        let next: Option<u64> = (index + 1 < self.len())
+            .then(|| self.entry(index + 1))?
+            .newest();
+        let is_above: bool = (0..index).all(|at| self.entry(at).newest() < next);
+        (is_above && self.is_newer_than_most(index + 1..self.len(), next)).then_some(index)
     }
 
-    /// Checks whether few of the `entries` are from a later commit than the `version`.
+    /// Checks whether few of the entries of the `indexes` are from a later commit than the `version`.
     ///
     /// # Note
     /// - One of them can be, and so can a part of them. See [LeafPage::NEWER_PART].
-    fn is_newer_than_most(&self, entries: &[LeafEntry], version: Option<u64>) -> bool {
-        let newer = entries.iter().filter(|entry| entry.newest() > version);
-        newer.count() <= (entries.len() / Self::NEWER_PART).max(1)
+    fn is_newer_than_most(&self, indexes: std::ops::Range<usize>, version: Option<u64>) -> bool {
+        let len: usize = indexes.len();
+        let newer = indexes.filter(|index| self.entry(*index).newest() > version);
+        newer.count() <= (len / Self::NEWER_PART).max(1)
     }
 
     /// Gets the length of the start that the keys share.
@@ -117,14 +174,15 @@ impl LeafPage {
 
     /// Gets the start that the keys share.
     pub(crate) fn prefix(&self) -> &[u8] {
-        self.entries
-            .first()
-            .map_or(&[], |first| &first.key[..self.prefix_len()])
+        match self.is_empty() {
+            true => &[],
+            false => &self.key(0)[..self.prefix_len()],
+        }
     }
 
     /// Gets the length of the encoded page.
     pub(crate) fn encoded_len(&self) -> usize {
-        let (entries, prefix): (usize, usize) = (self.entries.len(), self.prefix_len());
+        let (entries, prefix): (usize, usize) = (self.len(), self.prefix_len());
         Page::HEADER_LEN + Page::truncated_len(self.entries_encoded_len, entries, prefix)
     }
 
@@ -139,37 +197,52 @@ impl LeafPage {
     /// Gets the length of each encoded entry, without the prefix.
     pub(crate) fn entry_lens(&self) -> Vec<usize> {
         let prefix: usize = self.prefix_len();
-        let lens = self.entries.iter().map(LeafEntry::encoded_len);
+        let lens = self.entries().map(EntryView::encoded_len);
         lens.map(|len| len - prefix).collect()
     }
 
     /// Gets the length of the encoded page that a merge of the `right` page would make.
     pub(crate) fn merged_len(&self, right: &LeafPage) -> usize {
-        let first: Option<&LeafEntry> = self.entries.first().or(right.entries.first());
-        let last: Option<&LeafEntry> = right.entries.last().or(self.entries.last());
+        let first: Option<&[u8]> = self.first_key().or(right.first_key());
+        let last: Option<&[u8]> = right.last_key().or(self.last_key());
         let prefix: usize = match (first, last) {
-            (Some(first), Some(last)) => Page::common_len(&first.key, &last.key),
+            (Some(first), Some(last)) => Page::common_len(first, last),
             _ => 0,
         };
         let full: usize = self.entries_encoded_len + right.entries_encoded_len;
-        let entries: usize = self.entries.len() + right.entries.len();
+        let entries: usize = self.len() + right.len();
         Page::HEADER_LEN + Page::truncated_len(full, entries, prefix)
+    }
+
+    /// Gets the first key, unless the page is empty.
+    pub(crate) fn first_key(&self) -> Option<&[u8]> {
+        (!self.is_empty()).then(|| self.key(0))
+    }
+
+    /// Gets the last key, unless the page is empty.
+    pub(crate) fn last_key(&self) -> Option<&[u8]> {
+        self.len().checked_sub(1).map(|last| self.key(last))
     }
 
     /// Gets the runs of the large values that a checkpoint wrote.
     pub(crate) fn runs(&self) -> impl Iterator<Item = ValueRun> {
-        self.entries.iter().flat_map(LeafEntry::runs)
+        self.entries().flat_map(EntryView::runs)
     }
 
     /// Gets the newest commit version across all entries.
     pub(crate) fn max_version(&self) -> Option<u64> {
-        self.entries.iter().filter_map(LeafEntry::newest).max()
+        self.entries().filter_map(EntryView::newest).max()
     }
 
     /// Gets the number of bytes of the values in memory.
     #[cfg(test)]
     pub(crate) fn bytes_len(&self) -> usize {
-        self.entries.iter().map(LeafEntry::bytes_len).sum()
+        let values = self.entries().flat_map(EntryView::versions);
+        let bytes = values.filter_map(|(_, value)| match value? {
+            crate::IndexValue::Bytes(bytes) => Some(bytes.len()),
+            crate::IndexValue::Stored(_) => None,
+        });
+        bytes.sum()
     }
 }
 
@@ -204,6 +277,7 @@ impl LeafPage {
         horizon: u64,
         retired: &mut Vec<BlockId>,
     ) -> Option<(bool, Option<u64>)> {
+        self.unpack();
         match (self.search(key), value) {
             (Ok(index), value) => {
                 let entry: &mut LeafEntry = &mut self.entries[index];
@@ -212,7 +286,8 @@ impl LeafPage {
                 entry.write(version, value, horizon, retired);
                 if entry.is_empty() {
                     self.entries.remove(index);
-                    self.hints.remove(&self.entries, index, Self::key_of);
+                    self.hints
+                        .remove(self.entries.len(), index, |at| &self.entries[at].key);
                     Some((false, None))
                 } else {
                     self.entries_encoded_len += entry.encoded_len();
@@ -225,7 +300,8 @@ impl LeafPage {
                 self.entries_encoded_len += entry.encoded_len();
                 self.large_len += entry.large_len();
                 self.entries.insert(index, entry);
-                self.hints.insert(&self.entries, index, Self::key_of);
+                self.hints
+                    .insert(self.entries.len(), index, |at| &self.entries[at].key);
                 Some((true, None))
             }
             (Err(_), None) => None,
@@ -248,6 +324,7 @@ impl LeafPage {
         retired: &mut Vec<BlockId>,
         stale: &mut Vec<(u64, Vec<u8>)>,
     ) -> Option<Vec<u8>> {
+        self.unpack();
         let first: usize = match start {
             Bound::Unbounded => 0,
             Bound::Included(key) => self
@@ -307,13 +384,15 @@ impl LeafPage {
         let Ok(index) = self.search(key) else {
             return false;
         };
+        self.unpack();
         let entry: &mut LeafEntry = &mut self.entries[index];
         self.entries_encoded_len -= entry.encoded_len();
         self.large_len -= entry.large_len();
         let is_pruned: bool = entry.prune(horizon, retired);
         if entry.is_empty() {
             self.entries.remove(index);
-            self.hints.remove(&self.entries, index, Self::key_of);
+            self.hints
+                .remove(self.entries.len(), index, |at| &self.entries[at].key);
         } else {
             self.entries_encoded_len += entry.encoded_len();
             self.large_len += entry.large_len();
@@ -329,6 +408,7 @@ impl LeafPage {
         let Ok(index) = self.search(key) else {
             return false;
         };
+        self.unpack();
         let entry: &mut LeafEntry = &mut self.entries[index];
         self.entries_encoded_len -= entry.encoded_len();
         self.large_len -= entry.large_len();
@@ -340,7 +420,7 @@ impl LeafPage {
 
     /// Collects stored large value runs whose first block is at or above `min_block`.
     pub(crate) fn stored_runs_from(&self, min_block: u64, out: &mut Vec<(Vec<u8>, u64, ValueRun)>) {
-        for entry in &self.entries {
+        for entry in self.entries() {
             entry.stored_runs_from(min_block, out);
         }
     }
@@ -356,6 +436,7 @@ impl LeafPage {
         let Ok(index) = self.search(key) else {
             return false;
         };
+        self.unpack();
         self.entries[index].replace_run(version, old, new)
     }
 }
@@ -379,6 +460,7 @@ impl LeafPage {
         cuts: &[usize],
         added: Option<&[u8]>,
     ) -> Vec<(Vec<u8>, LeafPage)> {
+        self.unpack();
         let reverse: Option<usize> = added.and_then(|key| self.reverse_index(key));
         let mut pages: Vec<(Vec<u8>, LeafPage)> = Vec::default();
         for cut in cuts.iter().rev() {
@@ -401,16 +483,18 @@ impl LeafPage {
     ///
     /// # Panics
     /// - If a key of the `right` page isn't above every key of this one.
-    pub(crate) fn merge(&mut self, right: LeafPage) {
-        debug_assert!(match (self.entries.last(), right.entries.first()) {
-            (Some(last), Some(first)) => last.key < first.key,
+    pub(crate) fn merge(&mut self, mut right: LeafPage) {
+        debug_assert!(match (self.last_key(), right.first_key()) {
+            (Some(last), Some(first)) => last < first,
             _ => true,
         });
 
+        self.unpack();
+        right.unpack();
         self.entries_encoded_len += right.entries_encoded_len;
         self.large_len += right.large_len;
         self.entries.extend(right.entries);
-        self.hints = KeyHints::of(&self.entries, Self::key_of);
+        self.hints = KeyHints::of(self.entries.len(), |index| &self.entries[index].key);
     }
 }
 
@@ -424,7 +508,7 @@ impl LeafPage {
     /// - A large value without a run gets one from the `new_run`.
     pub(crate) fn encode(&self, buffer: &mut Vec<u8>, new_run: &mut NewRun<'_>) {
         let prefix: usize = self.prefix_len();
-        for entry in &self.entries {
+        for entry in self.entries() {
             entry.encode(prefix, buffer, new_run);
         }
     }
@@ -434,18 +518,19 @@ impl LeafPage {
     /// # Note
     /// - Each key starts with the `prefix`.
     /// - It gives `None` if the bytes don't start with whole entries whose keys rise.
+    /// - The page is packed. See [PackedLeaf].
     pub(crate) fn decode(bytes: &mut &[u8], count: u64, prefix: &[u8]) -> Option<Self> {
-        if count > (bytes.len() / LeafEntry::MIN_ENCODED_LEN) as u64 {
-            return None;
-        }
-        let mut entries: Vec<LeafEntry> = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            entries.push(LeafEntry::decode(bytes, prefix)?);
-        }
-        let is_sorted: bool = entries.is_sorted_by(|left, right| left.key < right.key);
-        is_sorted.then(|| Self::from_entries(entries))
+        PackedLeaf::decode(bytes, count, prefix).map(Self::from_packed)
     }
 }
+
+impl PartialEq for LeafPage {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.entries().eq(other.entries())
+    }
+}
+
+impl Eq for LeafPage {}
 
 #[cfg(test)]
 mod tests {
@@ -463,10 +548,7 @@ mod tests {
 
     /// Gets the keys of the `page`.
     fn keys(page: &LeafPage) -> Vec<&[u8]> {
-        page.entries()
-            .iter()
-            .map(|entry| entry.key.as_slice())
-            .collect()
+        page.entries().map(EntryView::key).collect()
     }
 
     #[test]
@@ -496,7 +578,10 @@ mod tests {
         assert!(page.prune(b"b", 2, &mut Vec::default()));
         assert!(!page.prune(b"c", 2, &mut Vec::default()));
         assert_eq!(keys(&page), [b"b"]);
-        assert_eq!(page.get(b"b").map(LeafEntry::len), Some(1));
+        assert_eq!(
+            page.get(b"b").map(|entry| entry.versions().count()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -671,5 +756,100 @@ mod tests {
         let mut bytes: &[u8] = &[0; 64];
         assert_eq!(LeafPage::decode(&mut bytes, u64::MAX, &[]), None);
         assert_eq!(LeafPage::decode(&mut bytes, 3, &[]), None);
+    }
+
+    /// Gives a run for a large value, which the test has none of.
+    fn no_run(_: &[u8], _: u64, _: &[u8]) -> ValueRun {
+        panic!("a large value");
+    }
+
+    /// Encodes the `page`, then decodes it, which packs it.
+    fn pack(page: &LeafPage) -> LeafPage {
+        let mut bytes: Vec<u8> = Vec::default();
+        page.encode(&mut bytes, &mut no_run);
+        let mut rest: &[u8] = &bytes;
+        let packed: LeafPage =
+            LeafPage::decode(&mut rest, page.len() as u64, page.prefix()).unwrap();
+        assert!(rest.is_empty());
+        packed
+    }
+
+    /// Makes a page whose keys share a prefix, with deletes and versions for snapshots.
+    fn versioned_page() -> LeafPage {
+        let mut page: LeafPage = LeafPage::default();
+        for number in 0..40_u8 {
+            let key: Vec<u8> = [b"user/".as_slice(), &[number]].concat();
+            for version in 1..=u64::from(number % 4) + 1 {
+                let value: Option<Vec<u8>> =
+                    (version % 3 != 0).then(|| vec![number; version as usize]);
+                page.write(&key, version, value, 0, &mut Vec::default());
+            }
+        }
+        page
+    }
+
+    #[test]
+    fn a_packed_page_reads_as_its_entries() {
+        let page: LeafPage = versioned_page();
+        let packed: LeafPage = pack(&page);
+        assert!(packed.is_packed() && !page.is_packed());
+        assert_eq!(packed, page);
+        assert_eq!(packed.encoded_len(), page.encoded_len());
+        assert_eq!(packed.entry_lens(), page.entry_lens());
+        assert_eq!(packed.prefix(), page.prefix());
+        assert_eq!(packed.max_version(), page.max_version());
+        for index in 0..page.len() {
+            let (entry, view): (EntryView, EntryView) = (page.entry(index), packed.entry(index));
+            let key: &[u8] = entry.key();
+            assert_eq!(view.stale_version(), entry.stale_version(), "key: {key:?}");
+            assert_eq!(view.encoded_len(), entry.encoded_len(), "key: {key:?}");
+            for version in 0..6 {
+                assert_eq!(
+                    view.at(version),
+                    entry.at(version),
+                    "key: {key:?}, version: {version}"
+                );
+            }
+        }
+        for probe in [
+            b"a".as_slice(),
+            b"user/",
+            b"user/\x05",
+            b"user/\x05\0",
+            b"z",
+        ] {
+            assert_eq!(packed.search(probe), page.search(probe), "probe: {probe:?}");
+        }
+        let mut again: Vec<u8> = Vec::default();
+        packed.encode(&mut again, &mut no_run);
+        let mut bytes: Vec<u8> = Vec::default();
+        page.encode(&mut bytes, &mut no_run);
+        assert_eq!(again, bytes);
+    }
+
+    #[test]
+    fn a_change_unpacks_a_packed_page() {
+        let mut page: LeafPage = versioned_page();
+        let mut packed: LeafPage = pack(&page);
+        for leaf in [&mut page, &mut packed] {
+            assert!(leaf.write(
+                b"user/\x07",
+                9,
+                Some(b"new".to_vec()),
+                0,
+                &mut Vec::default()
+            ));
+        }
+        assert!(!packed.is_packed());
+        assert_eq!(packed, page);
+
+        let mut packed: LeafPage = pack(&page);
+        let right: LeafPage = pack(&page_of(200, 1..5));
+        let cuts: Vec<usize> = vec![page.len() / 2];
+        let parts: Vec<(Vec<u8>, LeafPage)> = packed.split(&cuts, None);
+        assert_eq!(packed.len() + parts[0].1.len(), page.len());
+        packed.merge(right);
+        assert!(!packed.is_packed());
+        assert_eq!(packed.len(), page.len() - parts[0].1.len() + 4);
     }
 }

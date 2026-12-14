@@ -323,7 +323,7 @@ fn a_broken_leaf_fails_only_its_reads() {
     let Page::Leaf(leaf) = page else {
         panic!("not a leaf");
     };
-    let first: Vec<u8> = leaf.entries()[0].key.clone();
+    let first: Vec<u8> = leaf.key(0).to_vec();
     tear(&file, block);
     let store: DiskStore = open(&file);
     assert_eq!(block_on(store.get(&key(0))), Ok(Some(value(0))));

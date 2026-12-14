@@ -326,7 +326,7 @@ impl Page {
         match self {
             Self::Leaf(leaf) => {
                 buffer.extend_from_slice(&[Self::LEAF, 0]);
-                Encoding::put_number(&mut buffer, leaf.entries().len() as u64);
+                Encoding::put_number(&mut buffer, leaf.len() as u64);
                 Encoding::put_bytes(&mut buffer, leaf.prefix());
                 leaf.encode(&mut buffer, new_run);
             }
@@ -369,7 +369,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{LeafEntry, PageId, ValueRun};
+    use crate::disk::{EntryView, PageId, ValueRun};
 
     /// Gives a run for a large value, which the test has none of.
     fn no_run(_: &[u8], _: u64, _: &[u8]) -> ValueRun {
@@ -589,7 +589,7 @@ mod tests {
     #[test]
     fn a_page_stores_the_prefix_of_its_keys_once() {
         let leaf: LeafPage = leaf_of(&keys(b"table/users/", 0..40));
-        let full: usize = leaf.entries().iter().map(LeafEntry::encoded_len).sum();
+        let full: usize = leaf.entries().map(EntryView::encoded_len).sum();
         assert_eq!(leaf.prefix(), b"table/users/");
         assert_eq!(leaf.encoded_len(), Page::HEADER_LEN + 12 + full - 40 * 12);
         let inner: InnerPage = inner_of(&keys(b"table/users/", 1..9), 0);
@@ -637,7 +637,7 @@ mod tests {
     fn a_leaf_with_a_long_prefix_is_cut_into_full_pages() {
         let prefix: Vec<u8> = vec![9; 300];
         let leaf: LeafPage = leaf_of(&keys(&prefix, 0..90));
-        let full: usize = leaf.entries().iter().map(LeafEntry::encoded_len).sum();
+        let full: usize = leaf.entries().map(EntryView::encoded_len).sum();
         assert!(full > 6 * Page::MAX_LEN && leaf.encoded_len() > Page::MAX_LEN);
         let mut page: Page = Page::Leaf(leaf);
         let cuts: Vec<usize> = page.cuts(None);
