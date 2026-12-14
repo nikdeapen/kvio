@@ -127,6 +127,17 @@ impl CheckpointTurn<'_> {
         self.checkpoints.state().latest
     }
 
+    /// Checks whether a dropped header write may have landed without being confirmed.
+    pub(crate) fn has_unconfirmed_header(&self) -> bool {
+        let state: MutexGuard<CheckpointsState> = self.checkpoints.state();
+        state.next_number != state.latest.number + 1
+    }
+
+    /// Gets the next header number to assign.
+    pub(crate) fn next_number(&self) -> u64 {
+        self.checkpoints.state().next_number
+    }
+
     /// Reserves the number for a header write attempt, advancing `next_number` on the same slot.
     pub(crate) fn take_number(&self) -> u64 {
         let mut state: MutexGuard<CheckpointsState> = self.checkpoints.state();
