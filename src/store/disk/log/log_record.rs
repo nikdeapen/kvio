@@ -82,6 +82,7 @@ impl LogRecord {
     /// # Note
     /// - The commit deletes the `ranges`, then writes the `keys`.
     /// - The record is for the log with the `salt`.
+    #[cfg(test)]
     pub(crate) fn encode(
         buffer: &mut Vec<u8>,
         salt: u64,
@@ -193,8 +194,30 @@ impl LogRecord {
         Ok(Some(records))
     }
 
+    /// Gets the length of the body of a record that deletes the `ranges` and writes the `keys`.
+    pub(super) fn body_len(ranges: &[KeyRange], keys: &KeyWrites) -> usize {
+        let bound = |bound: &Bound<Vec<u8>>| match bound {
+            Bound::Unbounded => 1,
+            Bound::Included(key) | Bound::Excluded(key) => 1 + 8 + key.len(),
+        };
+        let ranges: usize = ranges
+            .iter()
+            .map(|(start, end)| bound(start) + bound(end))
+            .sum();
+        let key = |(key, value): (&Vec<u8>, &Option<Vec<u8>>)| {
+            8 + key.len() + 1 + value.as_ref().map_or(0, |value| 8 + value.len())
+        };
+        let keys: usize = keys.iter().map(key).sum();
+        8 + 8 + ranges + 8 + keys
+    }
+
     /// Appends the body of a record to the `buffer`.
-    fn encode_body(buffer: &mut Vec<u8>, sequence: u64, ranges: &[KeyRange], keys: &KeyWrites) {
+    pub(super) fn encode_body(
+        buffer: &mut Vec<u8>,
+        sequence: u64,
+        ranges: &[KeyRange],
+        keys: &KeyWrites,
+    ) {
         Encoding::put_number(buffer, sequence);
         Encoding::put_number(buffer, ranges.len() as u64);
         for (start, end) in ranges {

@@ -126,6 +126,8 @@ impl Transaction for MemoryTransaction<'_> {
     }
 
     async fn commit_with_durability(self, _durability: Durability) -> Result<u64, Error> {
-        self.transaction.commit_logged(|_, _, _| Ok(())).await
+        self.transaction
+            .commit_logged(|_, _| (), |_, ()| Ok(()))
+            .await
     }
 }

@@ -347,6 +347,12 @@ impl Writes {
         !self.stamped.is_empty()
     }
 
+    /// Gets the deleted ranges and the written keys, unless a stamped key needs the sequence number.
+    pub(super) fn unsequenced_parts(&self) -> Option<(Vec<KeyRange>, &KeyWrites)> {
+        let parts = || (self.ranges.key_ranges(), &self.keys);
+        self.stamped.is_empty().then(parts)
+    }
+
     /// Builds a conflict set covering every key and range written, resolving stamped keys if given.
     pub(super) fn conflict_set(&self, sequence: Option<u64>) -> Reads {
         let mut written: Reads = Reads::default();
