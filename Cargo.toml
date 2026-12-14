@@ -1,12 +1,23 @@
 [package]
 name = "kvio"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 description = "This library provides a single node transactional key-value store."
 readme = "README.md"
 repository = "https://github.com/nikdeapen/kvio"
 authors = ["Nik Deapen <nik@deapen.com>"]
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
+keywords = ["kv", "database", "storage", "transactional", "async"]
+categories = ["database-implementations", "asynchronous"]
+exclude = [
+    ".github/",
+    ".gitignore",
+    ".idea/",
+    "CONTRIBUTING.md",
+    "FUTURE.md",
+    "ISSUES.md",
+]
 
 [lints.clippy]
 module_inception = "allow"
