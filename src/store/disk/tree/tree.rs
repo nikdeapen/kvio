@@ -135,7 +135,7 @@ struct Step {
 }
 
 /// A page read from a file, with the first block of each of its children, and its own blocks.
-type ReadPage = (Page, Vec<BlockId>, Vec<BlockId>);
+pub(crate) type ReadPage = (Page, Vec<BlockId>, Vec<BlockId>);
 
 impl Tree {
     //! Construction
@@ -1165,7 +1165,10 @@ impl Tree {
     ///
     /// # Errors
     /// - [Error::Corrupt] if the page isn't whole.
-    async fn read_page(file: &impl BlockFile, first: BlockId) -> Result<ReadPage, Error> {
+    pub(crate) async fn read_page(
+        file: &impl BlockFile,
+        first: BlockId,
+    ) -> Result<ReadPage, Error> {
         if first.index() < StoreHeader::END {
             return Err(Error::Corrupt);
         }

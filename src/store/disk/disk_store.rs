@@ -1,8 +1,8 @@
 use crate::disk::{
     BlockAllocator, BlockBuf, BlockFile, BlockId, BlockRuns, CheckpointTurn, Checkpoints,
     DiskOptions, DiskSnapshot, DiskStats, DiskTransaction, EarlyPlan, FreeMap, ImagePlan, Log,
-    LogPosition, LogReader, LogRecord, LogSegment, MapImage, PendingImage, StdFile, StoreFile,
-    StoreHeader, Tree, TreeImage, ValueRun,
+    LogPosition, LogReader, LogRecord, LogSegment, MapImage, Page, PendingImage, StdFile,
+    StoreFile, StoreHeader, Tree, TreeImage, ValueRun,
 };
 use crate::transact::{self, Isolation, TransactGuard, TransactOptions};
 use crate::{
@@ -541,6 +541,200 @@ impl DiskStore {
             Self::write_checkpoint(file, &mut allocator, &backup_store, 0, &[]).await?;
         Self::truncate_free(file, &allocator).await?;
         Ok(sequence)
+    }
+
+    /// Verifies the on-disk integrity of the latest durable checkpoint of this store.
+    ///
+    /// # Note
+    /// - Reads and commits continue concurrently while verification runs.
+    /// - Checks the header, free map, every tree page, every large value checksum, and block map.
+    ///
+    /// # Errors
+    /// - The error that failed the store.
+    /// - [Error::Corrupt] if any header, page, large value, or free map invariant is violated.
+    /// - An I/O error if reading the store file fails.
+    pub async fn verify(&self) -> Result<(), Error> {
+        let turn: CheckpointTurn<'_> = self.checkpoints.turn().await;
+        self.log.check()?;
+        let latest: StoreHeader = turn.header();
+        let file: &StoreFile = self.log.file();
+        let on_disk: StoreHeader = StoreHeader::read(file).await.map_err(|error| match error {
+            Error::UnknownFormat => Error::Corrupt,
+            other => other,
+        })?;
+        if on_disk != latest {
+            return Err(Error::Corrupt);
+        }
+        let _: BlockRuns = Self::verify_checkpoint_in(file, latest).await?;
+        Ok(())
+    }
+
+    /// Verifies the integrity of a closed store file at `path` without modifying it.
+    ///
+    /// # Note
+    /// - Checks the header, free map, every tree page, every large value checksum, and the WAL.
+    /// - Acquires an exclusive lock on the file so it does not race with an open store.
+    ///
+    /// # Errors
+    /// - [Error::FileInUse] if another store holds the file open.
+    /// - [Error::UnknownFormat] if the file does not contain a valid store header.
+    /// - [Error::Corrupt] if any page, large value, free map, or log record is corrupt.
+    /// - An I/O error if opening or reading the file fails.
+    pub async fn verify_file(path: impl AsRef<Path>) -> Result<(), Error> {
+        let file: StdFile = StdFile::open_async(path.as_ref().to_path_buf()).await?;
+        let file: StoreFile = StoreFile::Std(file);
+        let result: Result<(), Error> = Self::verify_in(&file).await;
+        file.drain().await;
+        result
+    }
+
+    /// Verifies every on-disk structure of `file`, including its WAL, without modifying it.
+    pub(crate) async fn verify_in(file: &StoreFile) -> Result<(), Error> {
+        let header: StoreHeader = StoreHeader::read(file).await?;
+        let used: BlockRuns = Self::verify_checkpoint_in(file, header).await?;
+        let segments: Vec<BlockId> =
+            LogReader::read_segments(file, header.log, header.salt).await?;
+        let mut log_runs: BlockRuns = BlockRuns::default();
+        for segment in &segments {
+            if segment.index() < StoreHeader::END {
+                return Err(Error::Corrupt);
+            }
+            let run: Range<u64> = LogSegment::run(*segment);
+            if run.end > BlockId::MAX_INDEX + 1
+                || log_runs.is_overlapping(&run)
+                || used.is_overlapping(&run)
+            {
+                return Err(Error::Corrupt);
+            }
+            log_runs.insert(run);
+        }
+        let mut reader: LogReader<StoreFile> =
+            LogReader::new(file, header.log, header.salt).await?;
+        while reader.next_record().await?.is_some() {}
+        if reader.sequence() < header.sequence {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Verifies the free map, full tree, large values, and exact block partition of `header`.
+    async fn verify_checkpoint_in(
+        file: &StoreFile,
+        header: StoreHeader,
+    ) -> Result<BlockRuns, Error> {
+        struct VerifyFrame {
+            block: BlockId,
+            level: Option<u8>,
+            low: Option<Vec<u8>>,
+            high: Option<Vec<u8>>,
+        }
+
+        let map: FreeMap = FreeMap::read(file, header.map).await?;
+        let mut used: BlockRuns = BlockRuns::default();
+        for block in map.parts().blocks() {
+            let run: Range<u64> = block.index()..block.index() + 1;
+            if block.index() < StoreHeader::END || used.is_overlapping(&run) {
+                return Err(Error::Corrupt);
+            }
+            used.insert(run);
+        }
+        let allocator: BlockAllocator = BlockAllocator::from_map(map, Vec::default());
+        let mut stack: Vec<VerifyFrame> = vec![VerifyFrame {
+            block: header.root,
+            level: None,
+            low: None,
+            high: None,
+        }];
+        let mut value_buf: Vec<u8> = Vec::default();
+        while let Some(frame) = stack.pop() {
+            let (page, children, blocks) = Tree::read_page(file, frame.block).await?;
+            if frame.level.is_some_and(|expected| page.level() != expected) {
+                return Err(Error::Corrupt);
+            }
+            if !Self::page_fits_bounds(
+                &page,
+                frame.low.as_deref(),
+                frame.high.as_deref(),
+                header.sequence,
+            ) {
+                return Err(Error::Corrupt);
+            }
+            for block in blocks {
+                let run: Range<u64> = block.index()..block.index() + 1;
+                if allocator.is_free_or_past(&run) || used.is_overlapping(&run) {
+                    return Err(Error::Corrupt);
+                }
+                used.insert(run);
+            }
+            match page {
+                Page::Leaf(leaf) => {
+                    for run in leaf.runs() {
+                        let start: u64 = run.first().index();
+                        let end: u64 = start
+                            .checked_add(ValueRun::blocks_for(run.len()))
+                            .ok_or(Error::Corrupt)?;
+                        let range: Range<u64> = start..end;
+                        if allocator.is_free_or_past(&range) || used.is_overlapping(&range) {
+                            return Err(Error::Corrupt);
+                        }
+                        used.insert(range);
+                        run.read(file, &mut value_buf).await?;
+                    }
+                }
+                Page::Inner(inner) => {
+                    let child_level: u8 = inner.level() - 1;
+                    let keys: &[Vec<u8>] = inner.keys();
+                    for index in (0..children.len()).rev() {
+                        let low: Option<Vec<u8>> = index
+                            .checked_sub(1)
+                            .map_or_else(|| frame.low.clone(), |at| Some(keys[at].clone()));
+                        let high: Option<Vec<u8>> = keys
+                            .get(index)
+                            .map_or_else(|| frame.high.clone(), |key| Some(key.clone()));
+                        stack.push(VerifyFrame {
+                            block: children[index],
+                            level: Some(child_level),
+                            low,
+                            high,
+                        });
+                    }
+                }
+            }
+        }
+        let total: u64 = allocator.len() - StoreHeader::END;
+        if used.blocks() + allocator.free_blocks() != total {
+            return Err(Error::Corrupt);
+        }
+        Ok(used)
+    }
+
+    /// Checks whether a verified `page` lies within `[low, high)` and `max_version`.
+    fn page_fits_bounds(
+        page: &Page,
+        low: Option<&[u8]>,
+        high: Option<&[u8]>,
+        max_version: u64,
+    ) -> bool {
+        match page {
+            Page::Leaf(leaf) => {
+                if leaf.max_version().is_some_and(|max| max > max_version) {
+                    return false;
+                }
+                let (Some(first), Some(last)) = (leaf.entries().first(), leaf.entries().last())
+                else {
+                    return true;
+                };
+                low.is_none_or(|low| first.key.as_slice() >= low)
+                    && high.is_none_or(|high| last.key.as_slice() < high)
+            }
+            Page::Inner(inner) => {
+                let (Some(first), Some(last)) = (inner.keys().first(), inner.keys().last()) else {
+                    return true;
+                };
+                low.is_none_or(|low| first.as_slice() > low)
+                    && high.is_none_or(|high| last.as_slice() < high)
+            }
+        }
     }
 
     /// Runs `action` in a transaction, retrying on [Error::Conflict].
@@ -1084,7 +1278,7 @@ impl CountRange for DiskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{BlockBuf, BlockChain, FaultFile, Page, TempPath, ValueRun};
+    use crate::disk::{BlockBuf, BlockChain, FaultFile, TempPath, ValueRun};
     use crate::store::suite::block_on;
     use crate::transact::{Durability, Transaction};
     use crate::{
@@ -2144,6 +2338,101 @@ mod tests {
         // Modifying a key in the victim leaf and checkpointing must return Corrupt, not panic.
         assert_eq!(block_on(store.set(b"k0000", b"updated")), Ok(()));
         assert_eq!(block_on(store.checkpoint()), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn verify_and_verify_file_detect_cold_page_value_map_and_wal_corruption() {
+        // Build a multi-level store with large values and uncheckpointed WAL writes.
+        let path: TempPath = TempPath::new("verify_file");
+        let store: DiskStore = block_on(DiskStore::create(path.path())).unwrap();
+        for i in 0u32..200 {
+            let key: String = format!("k{i:04}");
+            let value: Vec<u8> = if i == 50 {
+                vec![0xAB; 6000]
+            } else {
+                vec![(i % 251) as u8; 80]
+            };
+            assert_eq!(block_on(store.set(key.as_bytes(), &value)), Ok(()));
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        assert_eq!(block_on(store.verify()), Ok(()));
+        // Uncheckpointed writes stay valid alongside online verify.
+        assert_eq!(block_on(store.set(b"wal_key", b"wal_value")), Ok(()));
+        assert_eq!(block_on(store.verify()), Ok(()));
+        // verify_file refuses to race with an open store.
+        assert_eq!(
+            block_on(DiskStore::verify_file(path.path())),
+            Err(Error::FileInUse)
+        );
+        // Drop without closing so WAL records remain for offline verification.
+        drop(store);
+        let original: Vec<u8> = std::fs::read(path.path()).unwrap();
+        assert_eq!(block_on(DiskStore::verify_file(path.path())), Ok(()));
+        // Offline verification must not modify the file.
+        assert_eq!(std::fs::read(path.path()).unwrap(), original);
+
+        // Now test corruption detection on an in-memory FaultFile.
+        let file: FaultFile = FaultFile::new();
+        let store: DiskStore =
+            block_on(DiskStore::create_in(StoreFile::Fault(file.clone()))).unwrap();
+        for i in 0u32..200 {
+            let key: String = format!("k{i:04}");
+            let value: Vec<u8> = if i == 50 {
+                vec![0xCD; 6000]
+            } else {
+                vec![(i % 251) as u8; 80]
+            };
+            assert_eq!(block_on(store.set(key.as_bytes(), &value)), Ok(()));
+        }
+        assert_eq!(block_on(store.checkpoint()), Ok(()));
+        assert_eq!(block_on(store.verify()), Ok(()));
+
+        // Corrupt a cold child leaf block on disk while store is open.
+        let header: StoreHeader = block_on(StoreHeader::read(&file)).unwrap();
+        let (root_bytes, _): (Vec<u8>, Vec<BlockId>) =
+            block_on(BlockChain::read(&file, header.root)).unwrap();
+        let (_, children): (Page, Vec<BlockId>) = Page::decode(&root_bytes).unwrap();
+        let cold: BlockId = children[children.len() - 1];
+        let saved: BlockBuf = block_on(file.read(cold, BlockBuf::new(1))).unwrap();
+        let mut damaged: BlockBuf = BlockBuf::new(1);
+        damaged.as_bytes_mut().copy_from_slice(saved.as_bytes());
+        damaged.as_bytes_mut()[32] ^= 0xff;
+        block_on(file.write(cold, damaged)).unwrap();
+        block_on(file.sync()).unwrap();
+        assert_eq!(block_on(store.verify()), Err(Error::Corrupt));
+        assert_eq!(
+            block_on(DiskStore::verify_in(&StoreFile::Fault(file.clone()))),
+            Err(Error::Corrupt)
+        );
+
+        // Restore the cold leaf and corrupt a stored ValueRun block instead.
+        block_on(file.write(cold, saved)).unwrap();
+        block_on(file.sync()).unwrap();
+        assert_eq!(block_on(store.verify()), Ok(()));
+        let mut value_block: Option<BlockId> = None;
+        for child in &children {
+            let (leaf_bytes, _): (Vec<u8>, Vec<BlockId>) =
+                block_on(BlockChain::read(&file, *child)).unwrap();
+            if let Some((Page::Leaf(leaf), _)) = Page::decode(&leaf_bytes)
+                && let Some(run) = leaf.runs().next()
+            {
+                value_block = Some(run.first());
+                break;
+            }
+        }
+        let value_block: BlockId = value_block.expect("expected a stored large value");
+        let saved_val: BlockBuf = block_on(file.read(value_block, BlockBuf::new(1))).unwrap();
+        let mut damaged_val: BlockBuf = BlockBuf::new(1);
+        damaged_val
+            .as_bytes_mut()
+            .copy_from_slice(saved_val.as_bytes());
+        damaged_val.as_bytes_mut()[10] ^= 0xff;
+        block_on(file.write(value_block, damaged_val)).unwrap();
+        block_on(file.sync()).unwrap();
+        assert_eq!(block_on(store.verify()), Err(Error::Corrupt));
+        block_on(file.write(value_block, saved_val)).unwrap();
+        block_on(file.sync()).unwrap();
+        assert_eq!(block_on(store.verify()), Ok(()));
     }
 
     crate::store::suite::store_suite!(new_store());
